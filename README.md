@@ -54,7 +54,7 @@ The SQLite database and archived images live in the application's local data dir
 
 The Windows library lives in `%LOCALAPPDATA%\tech.sxyicheng.pagehub\library` and uses `pagehub.sqlite3`. Close the previous app and MCP processes before upgrading. First launch copies the existing library, offline images, backups, and provider settings. The installer migrates the WebView2 reading profile. Copy the new stdio configuration and reload the updated browser extension after upgrading.
 
-WebDAV uses `app/pagehub/pagehub.db`. Baidu uses `/apps/PageHub/pagehub.db` and `pagehub.sync.json`. On first sync the app checks accessible legacy backups and respects timestamps and sync direction. New snapshots go in the PageHub directory. The Baidu application must be authorized to write to `/apps/PageHub`. If the new authorization cannot read the previous directory, move the old database, clock file and assets into the authorized directory, retaining their original names.
+The first location is the primary. Additional locations receive upload-only copies after the primary syncs. Promoting a replica enables two-way sync and demotes the previous primary. Manual sync includes all locations. Automatic sync requires an enabled primary and runs only for enabled locations. Each location stores `pagehub.db`, `pagehub.sync.json` and referenced `assets/` under `app/pagehub/` (WebDAV) or `/apps/PageHub/` (Baidu). Use distinct Baidu accounts because each account has a fixed directory. On first sync the app checks accessible legacy backups and respects timestamps and sync direction. New snapshots go in the PageHub directory. The Baidu application must be authorized to write to `/apps/PageHub`. If the new authorization cannot read the previous directory, move the old database, clock file and assets into the authorized directory, retaining their original names.
 
 Microsoft account synchronization is not yet implemented. Data from the former hosted service is not automatically migrated.
 
@@ -74,9 +74,9 @@ The AI diagnostics popup is off by default and can be enabled in AI settings. Pr
 
 On first use after upgrading, the app moves legacy image payloads into `assets/<first two hash digits>/<SHA-256>`, verifies the files, and compacts the database. Baidu Netdisk and WebDAV each upload missing images before publishing the article snapshot. A restored library opens immediately after the articles are downloaded. Images are fetched as they enter the viewport and cached for offline use. Upgrade all devices sharing the cloud library.
 
-Local recovery snapshots reference the asset directory or the configured cloud provider. For a portable offline copy, use Export Backup to include one copy of every referenced image. Older full backups can still be restored. Removing an article preserves immutable image files for historical snapshots.
+Local recovery snapshots reference the asset directory or the configured cloud provider. For a portable offline copy, use Export Backup to create a ZIP containing `pagehub.db`, `pagehub.sync.json` and one copy of each referenced image in `assets/`. Older full backups can still be restored. Removing an article preserves immutable image files for historical snapshots.
 
-Before a cloud upload or restore, the app replaces `backups/pagehub-cloud-sync-latest.sqlite3` with a local recovery copy. This copy includes AI and MCP settings and keys; manual exports exclude agent settings by default, with an option to include them. The stdio MCP log at `logs/pagehub-mcp.log` omits URL queries and fragments but can contain paths.
+Before a cloud upload or restore, the app replaces `backups/pagehub-cloud-sync-latest.sqlite3` with a local recovery copy. This copy includes AI and MCP settings and keys; manual ZIP exports contain the same database settings as cloud sync, without the separate API key file. The stdio MCP log at `logs/pagehub-mcp.log` omits URL queries and fragments but can contain paths.
 
 ## Project structure
 

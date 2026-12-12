@@ -330,8 +330,13 @@ fn start(app: &tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     }
     *server = None;
-    let listener = std::net::TcpListener::bind(ADDRESS)
-        .map_err(|error| format!("无法监听 {ADDRESS}：{error}"))?;
+    let listener = std::net::TcpListener::bind(ADDRESS).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AddrInUse {
+            format!("{ADDRESS} 已被占用。请关闭其他 PageHub 实例或占用端口的程序，再启用服务并保存。")
+        } else {
+            format!("无法监听 {ADDRESS}：{error}")
+        }
+    })?;
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;

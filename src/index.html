@@ -126,7 +126,7 @@
   <div class="dialog-head"><h2 id="annotation-heading">添加批注</h2><button id="close-annotation" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <form id="annotation-form" class="stack"><div><p class="hint">选中内容</p><blockquote id="annotation-quote" class="annotation-quote"></blockquote></div><label>批注<textarea id="annotation-input" maxlength="10000" rows="5" placeholder="可留空，仅收藏原文"></textarea></label><div><button type="submit">保存批注</button></div></form><p id="annotation-message" role="status"></p>
 </dialog>
-<dialog id="bookmark-import-dialog" aria-labelledby="bookmark-import-heading">
+<dialog class="preferences" id="bookmark-import-dialog" aria-labelledby="bookmark-import-heading">
   <div class="dialog-head"><div><h2 id="bookmark-import-heading">批量收录</h2><p>将已有的收藏带到 PageHub</p></div><button id="close-bookmark-import" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="bulk-layout">
     <nav class="bulk-sources" aria-label="选择收藏来源">
@@ -140,18 +140,19 @@
         <h3>浏览器书签</h3><p class="bulk-description">从 Chrome、Edge 或 Firefox 导出的书签文件中导入链接。</p>
         <label>书签 HTML 文件<input id="bookmark-file" type="file" accept=".html,.htm,text/html" required></label>
         <label class="bulk-check"><input id="bookmark-folders" type="checkbox"><span>按照文件夹创建标签<small>每一级文件夹分别作为一个标签</small></span></label>
-        <button class="bulk-submit" id="bookmark-import-submit" type="submit">开始收录</button>
       </form>
       <form id="online-import-form" class="bulk-form" hidden>
         <h3 id="online-import-title"></h3><p id="online-import-description" class="bulk-description"></p>
         <label><span id="online-import-label"></span><input id="online-import-input" type="text" required autocomplete="off"></label>
         <label id="youtube-key-field" hidden>YouTube Data API 密钥<input id="youtube-api-key" type="password" autocomplete="off"><small>需要启用 YouTube Data API v3。密钥仅用于本次请求，不会保存。</small></label>
-        <button class="bulk-submit" id="online-import-submit" type="submit">开始收录</button>
       </form>
-      <p class="bulk-footnote">只保存标题和链接；已有链接会自动跳过，不会覆盖原收藏。</p>
-      <p id="bookmark-import-message" class="bulk-message" role="status" aria-live="polite"></p>
     </div>
   </div>
+  <footer class="settings-foot">
+    <p class="hint bulk-footnote">只保存标题和链接，自动跳过已有收藏。</p>
+    <p id="bookmark-import-message" class="bulk-message" role="status" aria-live="polite"></p>
+    <button class="primary" id="bulk-submit" form="bookmark-import-form" type="submit">开始收录</button>
+  </footer>
 </dialog>
 <dialog id="add-dialog" aria-labelledby="add-heading">
   <div class="dialog-head"><h2 id="add-heading">添加收藏</h2><button id="close-add" class="text-button" type="button" aria-label="关闭">✕</button></div>
@@ -184,87 +185,129 @@
     <div><button type="submit">保存修改</button></div>
   </form><p id="edit-tags-message" role="status"></p>
 </dialog>
-<dialog id="backup-dialog" aria-labelledby="backup-heading">
+<dialog class="preferences" id="backup-dialog" aria-labelledby="backup-heading">
   <div class="dialog-head"><h2 id="backup-heading">备份与同步</h2><button id="close-backup" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="backup-body">
-    <fieldset class="backup-providers"><legend>选择要配置的备份位置（各位置可同时启用）</legend>
-      <label class="backup-provider"><input type="radio" name="backup-provider" value="baidu"><span class="provider-icon provider-baidu" aria-hidden="true"><svg viewBox="0 0 32 32"><circle cx="8" cy="10" r="3"/><circle cx="15" cy="7" r="3.2"/><circle cx="22" cy="9" r="3"/><circle cx="26" cy="15" r="2.6"/><path d="M6 21c0-4 4-7 8-7s5 2 7 4c2 1 5 2 5 5 0 4-4 5-8 4-3-1-5-1-8 0-3 0-4-3-4-6z"/></svg></span><span class="provider-copy"><strong>百度网盘</strong><small id="baidu-provider-state">连接后自动同步</small></span><span class="provider-badge" id="baidu-provider-badge">未连接</span></label>
-      <label class="backup-provider is-disabled"><input type="radio" name="backup-provider" value="onedrive" disabled><span class="provider-icon provider-onedrive" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M5 23h20a5 5 0 0 0 0-10 9 9 0 0 0-16-1A6 6 0 0 0 5 23z"/></svg></span><span class="provider-copy"><strong>OneDrive</strong></span><span class="provider-soon">即将支持</span></label>
-      <label class="backup-provider is-disabled"><input type="radio" name="backup-provider" value="dropbox" disabled><span class="provider-icon provider-dropbox" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M9 5 2 10l7 5 7-5-7-5zm14 0-7 5 7 5 7-5-7-5zM2 20l7 5 7-5-7-5-7 5zm21-5-7 5 7 5 7-5-7-5zM9 27l7 4 7-4-7-5-7 5z"/></svg></span><span class="provider-copy"><strong>Dropbox</strong></span><span class="provider-soon">即将支持</span></label>
-      <label class="backup-provider is-disabled"><input type="radio" name="backup-provider" value="google" disabled><span class="provider-icon provider-google" aria-hidden="true"><svg viewBox="0 0 32 32"><path fill="#4285f4" d="M10 24h17l-3 5H7z"/><path fill="#34a853" d="M2 23 13 4h6L8 23l-2 4z"/><path fill="#fbbc04" d="M13 4h6l11 19h-6z"/></svg></span><span class="provider-copy"><strong>Google Drive</strong></span><span class="provider-soon">即将支持</span></label>
-      <label class="backup-provider"><input type="radio" name="backup-provider" value="webdav"><span class="provider-icon provider-webdav" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M6 6h20v7H6zm0 9h20v7H6zm0 9h20v4H6z"/><circle cx="23" cy="9.5" r="1" fill="#fff"/><circle cx="23" cy="18.5" r="1" fill="#fff"/></svg></span><span class="provider-copy"><strong>WebDAV</strong><small id="webdav-provider-state">配置后自动同步</small></span><span class="provider-badge" id="webdav-provider-badge">未连接</span></label>
-      <label class="backup-provider"><input type="radio" name="backup-provider" value="manual" checked><span class="provider-icon provider-manual" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M5 7h22v17H5zM10 11h12M10 16h12M10 21h7"/></svg></span><span class="provider-copy"><strong>本地备份</strong><small>手动导出或还原备份文件</small></span><span class="provider-badge provider-badge-neutral">本地备份</span></label>
-    </fieldset>
-    <form id="backup-form" class="backup-actions"><div class="backup-action-heading"><div><strong>手工备份</strong><p class="hint">导出包含正文和全部文章图片的备份。缺少的图片会先从已配置的云盘下载。</p></div></div><label class="mcp-switch backup-agent"><input id="backup-agent" type="checkbox">导出时包含 Agent 配置</label><p class="hint backup-agent-hint">包括 AI 模型、API 密钥和本地 MCP 设置。</p><div class="backup-buttons"><button id="submit-backup" class="backup-primary" type="submit">导出备份</button><button id="restore-backup" class="backup-secondary" type="button">从备份还原</button></div><div id="backup-result" class="backup-result" role="status" aria-live="polite" hidden><span class="backup-result-icon" aria-hidden="true">✓</span><div class="backup-result-content"><strong>备份导出成功</strong><span class="backup-result-label">保存位置</span><span id="backup-path" class="backup-result-path"></span></div></div><p id="backup-message" class="backup-error" role="alert" hidden></p></form>
-    <form id="webdav-form" class="backup-actions" hidden>
-      <div class="backup-action-heading"><div><strong>WebDAV 同步</strong><p class="hint">填写已有的 WebDAV 目录地址，启动时和之后每小时同步。缺少的图片单独上传，还原后阅读时按需加载。服务器须支持强 ETag 和条件写入。</p></div></div>
-      <label class="mcp-switch"><input id="webdav-enabled" type="checkbox">启用 WebDAV 自动备份</label>
-      <label>同步方式<select id="webdav-mode"><option value="push">只写：推送到 WebDAV</option><option value="pull">只读：从 WebDAV 获取</option><option value="bidirectional">读写：双向同步</option></select></label>
-      <label>服务器目录地址<input id="webdav-url" type="url" placeholder="https://example.com/dav/" required></label>
-      <label>用户名<input id="webdav-username" autocomplete="username" required></label>
-      <label>密码或应用专用密码<input id="webdav-password" type="password" autocomplete="new-password" placeholder="已保存时留空可沿用"></label>
-      <label class="mcp-switch"><input id="webdav-insecure" type="checkbox">允许不受信任的 HTTPS 证书（仅限可信内网）</label>
-      <p class="hint">开启后不会验证服务器身份，可能泄露密码；建议配置受信任且匹配地址的证书。</p>
-      <p class="hint">凭据保存在本机应用数据目录；建议使用 HTTPS 和应用专用密码。同步文件保存在所填地址下的 app/pagehub/pagehub.db，缺失的目录会自动创建。</p>
-      <div class="backup-buttons"><button class="backup-primary" type="submit">测试并保存</button><button id="webdav-sync" class="backup-secondary" type="button" disabled>立即同步</button></div>
-      <p id="webdav-status" class="backup-cloud-status" role="status" aria-live="polite"></p>
+    <div class="segmented" id="backup-tabs" role="group" aria-label="备份方式">
+      <button type="button" id="tab-cloud">云端同步</button>
+      <button type="button" id="tab-local">本地备份</button>
+    </div>
+    <section id="cloud-panel" class="backup-actions" hidden>
+      <section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪份更新。选择本地会先备份已有的云端数据库。选择云端会先备份本地并校验云端数据库。缺少云端数据库时只能选择本地。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section>
+      <div><h3 id="location-title">备份位置</h3>
+        <p class="hint">主库按设定方向同步，从库只接收备份。自动同步在启动时及之后每小时运行。</p>
+      </div>
+      <div id="locations"></div>
+      <p id="cloud-progress-text" role="status"></p>
+      <div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="百度网盘同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div>
+      <p id="sync-result" role="status"></p>
+      <footer class="settings-foot"><button type="button" id="add-location">添加位置</button><button type="button" class="primary" id="sync-all">同步全部</button></footer>
+    </section>
+    <form id="backup-form" class="backup-actions">
+      <p class="hint">导出与云端同步内容一致的 ZIP，包含数据库、同步记录和文章图片。缺少的图片会先从已配置的云盘下载。</p>
+      <div id="backup-result" class="backup-result" role="status" aria-live="polite" hidden><span class="backup-result-icon" aria-hidden="true">✓</span><div class="backup-result-content"><strong>备份导出成功</strong><span class="backup-result-label">保存位置</span><span id="backup-path" class="backup-result-path"></span></div></div>
+      <p id="backup-message" class="backup-error" role="alert" hidden></p>
+      <footer class="settings-foot"><button id="restore-backup" type="button">从备份还原</button><button id="submit-backup" class="primary" type="submit">导出备份</button></footer>
     </form>
-    <form id="cloud-auth-form" class="backup-actions" hidden><div class="backup-action-heading"><div><strong>百度网盘同步</strong><p class="hint">备份保存在 /apps/PageHub/pagehub.db。启动时和之后每小时同步，先上传缺少的图片，再发布正文。</p></div></div><label class="mcp-switch"><input id="baidu-enabled" type="checkbox">启用百度网盘自动同步</label><label>同步方式<select id="baidu-mode"><option value="bidirectional">读写：双向同步</option><option value="pull">只读：从百度网盘获取</option><option value="push">只写：推送到百度网盘</option></select></label><p class="hint">同步采用较新快照；只读和只写不会用较旧的数据覆盖较新数据。</p><div class="backup-buttons"><button id="cloud-authorize" class="backup-primary" type="submit">连接百度网盘</button><button id="cloud-upload" class="backup-secondary" type="button" disabled>立即同步</button></div><div id="cloud-auth-step" hidden><details class="backup-help"><summary>授权窗口无法使用？</summary><p class="hint">可在系统浏览器完成授权，然后粘贴结果地址。</p><button id="cloud-auth-external" class="backup-secondary" type="button">使用系统浏览器</button><label>授权结果地址<input id="cloud-callback" type="password" autocomplete="off"></label><button id="cloud-auth-finish" class="backup-secondary" type="button">完成授权</button></details></div><div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="百度网盘同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div><p id="cloud-auth-status" class="backup-cloud-status" role="status" aria-live="polite"></p><section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪一份更新。请选择数据来源：以本地为准会保留云端数据库备份；以云端为准会先备份本地并校验云端数据库。若云端数据库不存在，无法以云端为准。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section></form>
+    <div id="location-editor" hidden>
+      <div class="location-header"><h3 id="location-heading"></h3><div id="location-actions"></div></div>
+      <div class="segmented" id="location-types" role="group" aria-label="云端服务">
+        <button type="button" data-provider="baidu">百度网盘</button>
+        <button type="button" data-provider="webdav">WebDAV</button>
+      </div>
+      <form id="webdav-form" class="backup-actions" hidden>
+      <p class="hint">服务器须支持强 ETag 和条件写入。备份目录 app/pagehub 将自动创建。</p>
+      <label>位置名称<input id="webdav-name" maxlength="64" required></label>
+      <label class="mcp-switch"><input role="switch" id="webdav-enabled" type="checkbox">自动同步</label>
+      <label>主库同步方式<select id="webdav-mode"><option value="push">只写：推送到 WebDAV</option><option value="pull">只读：从 WebDAV 获取</option><option value="bidirectional">读写：双向同步</option></select></label>
+      <label>服务器目录地址<input id="webdav-url" type="url" placeholder="https://example.com/dav/" required></label>
+      <div class="field-pair">
+      <label>用户名<input id="webdav-username" autocomplete="username" required></label>
+      <label>密码或应用专用密码<input id="webdav-password" type="password" autocomplete="new-password"></label></div>
+      <details class="backup-help" id="webdav-options"><summary>高级设置</summary>
+      <label class="mcp-switch"><input id="webdav-insecure" aria-describedby="cert-warning" type="checkbox">允许不受信任的 HTTPS 证书（仅限可信内网）</label>
+      <p id="cert-warning" class="hint">开启后不会验证服务器身份，可能泄露密码。</p></details>
+      <p class="hint">凭据保存在本机。建议使用 HTTPS 和应用专用密码。</p>
+
+      <p id="webdav-status" class="backup-cloud-status" role="status" aria-live="polite"></p>
+
+      <footer class="settings-foot"><button type="button" data-backup-cancel>取消</button><button class="primary" type="submit">测试并保存</button></footer>
+    </form>
+      <form id="cloud-auth-form" class="backup-actions" hidden>
+      <p class="hint">数据保存在 /apps/PageHub/pagehub.db，缺少的图片会先上传。</p>
+      <label>位置名称<input id="baidu-name" maxlength="64" required></label>
+      <label class="mcp-switch"><input role="switch" id="baidu-enabled" type="checkbox">自动同步</label>
+      <label>主库同步方式<select id="baidu-mode"><option value="bidirectional">读写：双向同步</option><option value="pull">只读：从百度网盘获取</option><option value="push">只写：推送到百度网盘</option></select></label>
+      <p class="hint">同步时保留较新版本，旧数据不会覆盖新数据。</p><div id="cloud-auth-step" hidden><details class="backup-help"><summary>授权窗口无法使用？</summary>
+      <p class="hint">可在系统浏览器完成授权，然后粘贴结果地址。</p><button id="cloud-auth-external" class="backup-secondary" type="button">使用系统浏览器</button>
+      <label>授权结果地址<input id="cloud-callback" type="password" autocomplete="off"></label><button id="cloud-auth-finish" class="backup-secondary" type="button">完成授权</button></details></div>
+      <p id="cloud-auth-status" class="backup-cloud-status" role="status" aria-live="polite"></p>
+      <footer class="settings-foot"><button type="button" data-backup-cancel>取消</button><button id="cloud-authorize" type="button">连接百度网盘</button><button id="baidu-save" type="submit" class="primary">保存设置</button></footer>
+    </form>
+    </div>
   </div>
 </dialog>
-<dialog id="extension-dialog" aria-labelledby="extension-heading">
+<dialog class="preferences" id="extension-dialog" aria-labelledby="extension-heading">
   <div class="dialog-head"><h2 id="extension-heading">浏览器插件</h2><button id="close-extension" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <div class="stack"><p>在 Chrome 或 Edge 中点击插件图标，或在网页右键菜单选择“收录”，即可将当前网页交给 PageHub。</p><p class="hint">插件调用本机收录程序，无需启动客户端或启用 MCP 服务。首次使用前请安装最新版 PageHub。</p><p class="hint">下载 ZIP 后解压到固定文件夹。在 Edge 打开 edge://extensions，或在 Chrome 打开 chrome://extensions，开启开发者模式，点击“加载解压缩的扩展”，选择包含 manifest.json 的文件夹。安装后请保留该文件夹，并可将插件固定到工具栏。</p><div><button id="export-extension" type="button">下载 ZIP 插件包</button></div><p id="extension-status" role="status"></p></div>
+  <div class="stack">
+    <p>在 Chrome 或 Edge 中，点击 PageHub 图标或右键选择“收录”即可保存网页。</p>
+    <ol class="extension-steps">
+      <li>下载插件包，解压到固定文件夹。安装后请保留该文件夹。</li>
+      <li>在地址栏打开 <code>chrome://extensions</code> 或 <code>edge://extensions</code>。</li>
+      <li>开启开发者模式，加载已解压的扩展程序，选择含 manifest.json 的目录。</li>
+    </ol>
+    <p class="hint">请先安装最新版 PageHub。收录时无需打开客户端或启用 MCP 服务。</p>
+    <p id="extension-status" role="status"></p>
+  </div>
+  <footer class="settings-foot"><button id="export-extension" class="primary" type="button">下载插件包（ZIP）</button></footer>
 </dialog>
-<dialog id="reader-settings-dialog" aria-labelledby="reader-settings-heading">
+<dialog class="preferences" id="reader-settings-dialog" aria-labelledby="reader-settings-heading">
   <div class="dialog-head"><h2 id="reader-settings-heading">阅读设置</h2><button id="close-reader-settings" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="reading-settings">
     <label>字体<select id="reader-font" class="sr-only"><option value="serif">宋体</option><option value="sans">黑体</option><option value="kai">楷体</option></select><span class="segmented" role="group" aria-label="字体"><button type="button" data-reader-font="serif">宋体</button><button type="button" data-reader-font="sans">黑体</button><button type="button" data-reader-font="kai">楷体</button></span></label>
-    <label>字号 <span id="size-value">15 px</span><input id="reader-size" type="range" min="14" max="30" step="1" value="15"></label>
-    <label>文字颜色<input id="reader-color" type="color" value="#242b27"><span class="reader-colors"><button type="button" data-reader-color="#1f3738" aria-label="墨色"></button><button type="button" data-reader-color="#242b27" aria-label="默认"></button><button type="button" data-reader-color="#5c6b25" aria-label="橄榄"></button><button type="button" data-reader-color="#7a6a5c" aria-label="暖灰"></button></span></label>
+    <label><span>字号　<output id="size-value" for="reader-size">15 px</output></span><input id="reader-size" type="range" min="14" max="30" step="1" value="15"></label>
+    <div>文字颜色<span class="reader-colors"><button type="button" data-reader-color="#1f3738" aria-label="墨色"></button><button type="button" data-reader-color="#242b27" aria-label="默认"></button><button type="button" data-reader-color="#5c6b25" aria-label="橄榄"></button><button type="button" data-reader-color="#7a6a5c" aria-label="暖灰"></button><input aria-label="自定义文字颜色" title="自定义文字颜色" id="reader-color" type="color" value="#242b27"></span></div>
     <label>背景<select id="reader-theme" class="sr-only"><option value="white">纯白</option><option value="eye">护眼</option><option value="paper">纸张</option><option value="kindle">Kindle 电子屏</option></select><span class="reader-swatches" role="group" aria-label="背景"><button type="button" data-reader-theme="white"><i></i>纯白</button><button type="button" data-reader-theme="eye"><i></i>护眼</button><button type="button" data-reader-theme="paper"><i></i>纸张</button><button type="button" data-reader-theme="kindle"><i></i>Kindle</button></span></label>
   </div>
-  <div class="reading-settings-footer"><button id="finish-reader-settings" type="button">完成</button></div>
+  <div class="settings-foot"><button class="primary" id="finish-reader-settings" type="button">完成</button></div>
 </dialog>
-<dialog id="ai-dialog" aria-labelledby="ai-heading">
-  <div class="dialog-head"><h2 id="ai-heading">AI 设置</h2><button id="close-ai" class="text-button" type="button" aria-label="关闭">✕</button></div>
+<dialog class="preferences" id="ai-dialog" aria-labelledby="ai-heading">
+  <div class="dialog-head"><div><h2 id="ai-heading">AI 设置</h2><p>用于生成摘要、挑选标签和整理正文排版。</p></div><button id="close-ai" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <form id="ai-form" class="stack">
     <label>API 地址前缀<input name="apiUrl" type="url" placeholder="https://api.openai.com/v1" required></label>
-    <label>API Key<input name="apiKey" type="password" autocomplete="off" placeholder="输入 API Key" aria-describedby="ai-key-hint"></label><span id="ai-key-hint" class="sr-only">本机 Ollama 等本地服务可留空；远程服务请填写对应的 API Key。</span>
-    <div><button id="fetch-models" type="button">获取可用模型</button></div><p id="models-message" class="hint" role="status"></p>
-    <label>模型<select id="ai-model-select" required><option value="">请选择模型</option><option value="__manual__">手动输入模型</option></select></label>
+    <label>API Key<input name="apiKey" type="password" autocomplete="off" placeholder="输入 API Key" aria-describedby="ai-key-hint"></label><span id="ai-key-hint" class="hint">使用本机 Ollama 等本地服务时可留空。</span>
+    <p id="models-message" class="hint" role="status"></p>
+    <div class="field-action"><label>模型<select id="ai-model-select" required><option value="">请选择模型</option><option value="__manual__">手动输入模型</option></select></label><button id="fetch-models" type="button">获取可用模型</button></div>
     <label id="manual-model-label" hidden>模型名称<input id="manual-model" placeholder="输入模型名称" autocomplete="off"></label>
-    <label>系统提示词<textarea name="systemPrompt" id="ai-system-prompt" rows="5" maxlength="2000" aria-describedby="ai-system-prompt-hint"></textarea></label><span id="ai-system-prompt-hint" class="sr-only">系统会附加必要的 JSON 输出格式；留空使用默认提示词。</span><div><button id="reset-ai-prompt" type="button">恢复默认提示词</button></div>
-    <section class="ai-diagnostics-settings"><label class="mcp-switch"><input id="ai-diagnostics-enabled" type="checkbox" aria-describedby="ai-diagnostics-hint">启用 AI 诊断</label><span id="ai-diagnostics-hint" class="sr-only">勾选后立即生效，AI 调用时显示提示词和响应内容；详细内容仅保留在当前会话。</span><button id="open-ai-trace" type="button" hidden>查看本次调用详情</button><p id="ai-diagnostics-status" class="hint" role="status"></p></section>
-    <div><button type="submit">保存设置</button></div>
-    <div id="settings-success" class="backup-result" role="status" aria-live="polite" hidden><span class="backup-result-icon" aria-hidden="true">✓</span><div class="backup-result-content"><strong>设置已保存</strong></div></div><p id="settings-message" class="backup-error" role="alert" hidden></p>
+    <div class="prompt-field"><label>系统提示词<textarea name="systemPrompt" id="ai-system-prompt" rows="3" maxlength="2000" aria-describedby="ai-system-prompt-hint"></textarea></label><span id="ai-system-prompt-hint" class="sr-only">系统会附加必要的 JSON 输出格式；留空使用默认提示词。</span><button id="reset-ai-prompt" type="button">恢复默认</button></div>
+    <section class="ai-diagnostics-settings"><label class="mcp-switch"><input role="switch" id="ai-diagnostics-enabled" type="checkbox" aria-describedby="ai-diagnostics-hint">启用 AI 诊断</label><span id="ai-diagnostics-hint" class="hint">立即生效。提示词和响应内容仅在本次会话中可见。</span><button id="open-ai-trace" type="button" hidden>查看本次调用详情</button><p id="ai-diagnostics-status" class="hint" role="status"></p></section>
+
+    <footer class="settings-foot"><div id="settings-success" class="backup-result" role="status" aria-live="polite" hidden><strong>设置已保存</strong></div><p id="settings-message" class="backup-error" role="alert" hidden></p><button class="primary" type="submit">保存设置</button></footer>
   </form>
 </dialog>
-<dialog id="ai-trace-dialog" aria-labelledby="ai-trace-heading">
+<dialog class="preferences" id="ai-trace-dialog" aria-labelledby="ai-trace-heading">
   <div class="dialog-head"><div><h2 id="ai-trace-heading">AI 调用详情</h2><p class="hint">完整内容仅保留在当前会话，关闭窗口不会停止调用。</p></div><button id="close-ai-trace" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <div class="ai-trace-body"><label>调用记录<select id="ai-trace-select" aria-label="选择 AI 调用"></select></label><p id="ai-trace-status" class="ai-trace-status" role="status"></p><label>完整提示词<textarea id="ai-trace-prompt" readonly rows="8" spellcheck="false"></textarea></label><label>思考记录<textarea id="ai-trace-reasoning" readonly rows="5" spellcheck="false"></textarea></label><label>模型结果或错误<textarea id="ai-trace-result" readonly rows="8" spellcheck="false"></textarea></label><button id="clear-ai-trace" type="button">清空本次会话记录</button></div>
+  <div class="ai-trace-body"><label>调用记录<select id="ai-trace-select" aria-label="选择 AI 调用"></select></label><p id="ai-trace-status" class="ai-trace-status" role="status"></p><label>完整提示词<textarea id="ai-trace-prompt" readonly rows="8" spellcheck="false"></textarea></label><label>思考记录<textarea id="ai-trace-reasoning" readonly rows="5" spellcheck="false"></textarea></label><label>模型结果或错误<textarea id="ai-trace-result" readonly rows="8" spellcheck="false"></textarea></label></div><footer class="settings-foot"><button id="clear-ai-trace" type="button">清空本次会话记录</button></footer>
 </dialog>
-<dialog id="mcp-dialog" aria-labelledby="mcp-heading">
+<dialog class="preferences" id="mcp-dialog" aria-labelledby="mcp-heading">
   <div class="dialog-head"><h2 id="mcp-heading">本地 MCP 服务</h2><button id="close-mcp" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <form id="mcp-form" class="stack">
-    <label class="mcp-switch"><input id="mcp-enabled" type="checkbox">启动时启用本地 MCP 服务</label>
-    <p class="hint">此开关仅控制 HTTP 服务。stdio 由 MCP 客户端启动，不需要启动 PageHub 或启用 HTTP 服务。</p>
+    <label class="mcp-switch"><input role="switch" id="mcp-enabled" type="checkbox">启动时启用本地 HTTP 服务</label>
+    <p class="hint">使用 stdio 时无需开启，MCP 客户端会自行启动服务。</p>
     <label>当前数据目录<input id="mcp-data-dir" readonly></label>
-    <div><button type="submit">保存设置</button></div>
-    <div id="mcp-success" class="backup-result" role="status" aria-live="polite" hidden><span class="backup-result-icon" aria-hidden="true">✓</span><div class="backup-result-content"><strong>设置已保存</strong></div></div><p id="mcp-message" class="backup-error" role="alert" hidden></p>
-    <section class="mcp-transport" aria-labelledby="mcp-http-heading">
-      <h3 id="mcp-http-heading">HTTP 连接</h3>
-      <p class="hint">适合支持 Streamable HTTP 的 MCP 客户端。启用并保存服务后，将下方地址填入客户端的 MCP 地址字段；使用时需保持 PageHub 运行。服务仅限本机访问，无需密钥。</p>
+
+    <details class="mcp-transport" open><summary id="mcp-http-heading">HTTP 连接</summary>
+      <p class="hint">启用并保存后，将地址填入支持 Streamable HTTP 的客户端。仅限本机访问，无需密钥，使用时请保持 PageHub 运行。</p>
       <label>连接地址<input id="mcp-url" readonly></label>
-    </section>
-    <section class="mcp-transport" aria-labelledby="mcp-stdio-heading">
-      <h3 id="mcp-stdio-heading">stdio 连接</h3>
+    </details>
+    <details class="mcp-transport"><summary id="mcp-stdio-heading">stdio 连接</summary>
       <p class="hint">适合通过 command 启动 MCP 程序的客户端。将下方配置复制到客户端配置文件，客户端会按需启动 pagehub-mcp.exe，直接访问 PageHub 的本地数据。</p>
       <label>客户端配置<textarea id="mcp-stdio-config" rows="6" readonly spellcheck="false"></textarea></label>
       <p class="hint">使用 stdio 时无需运行 PageHub 主程序，也无需启用 HTTP 服务。配置中的数据目录与当前应用一致；应用更新或数据目录变更后请重新复制配置。</p>
       <label>stdio 日志文件<input id="mcp-log-path" readonly></label>
       <p class="hint">记录进程启动、工具调用和结果；网址仅记录到路径，不记录查询参数、API Key 或文章内容。若客户端未启动程序，日志中不会有该次调用。</p>
-    </section>
+    </details>
+    <footer class="settings-foot"><div id="mcp-success" class="backup-result" role="status" aria-live="polite" hidden><strong>设置已保存</strong></div><p id="mcp-message" class="backup-error" role="alert" hidden></p><button class="primary" type="submit">保存设置</button></footer>
   </form>
 </dialog>
 </body></html>

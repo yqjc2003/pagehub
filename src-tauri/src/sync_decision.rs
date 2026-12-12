@@ -1,5 +1,11 @@
 //! Decision rules for synchronizing one local database with one cloud database.
 
+pub fn snapshot_clock(time: i64, size: u64, digest: ring::digest::Digest) -> serde_json::Value {
+    let hash = digest
+        .as_ref().iter().map(|v| format!("{v:02x}")).collect::<String>();
+    serde_json::json!({"version":2,"updated_ms":time,"database_size":size,"database_sha256":hash})
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SyncDecision { Upload, Download, Unchanged }
 

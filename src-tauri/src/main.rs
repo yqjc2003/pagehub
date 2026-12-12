@@ -5,8 +5,10 @@ mod ai_diagnostics;
 mod ai_context;
 mod assets;
 mod image_store;
+mod local_backup;
 mod baidu_auth;
 mod webdav;
+mod cloud;
 mod browser_capture;
 mod bulk_sources;
 mod content_kind;
@@ -84,7 +86,7 @@ fn migrate_windows_library(parent: &std::path::Path, target: &std::path::Path) -
     let result = (|| {
         let old = parent.join("catchlinger");
         let original = parent.join("tech.sxyicheng.catchlinger");
-        for name in [".env.local", "webdav.json", "baidu-session.json", "image-provider",
+        for name in [".env.local", "cloud-locations.json", "webdav.json", "baidu-session.json", "image-provider",
                      "assets", "backups", "logs", "capture-browser"] {
             let source = old.join(name);
             if source.try_exists().map_err(|e| e.to_string())? {
@@ -1649,7 +1651,7 @@ fn save_sync_backup(
         } else {
             snapshot_database(app, &temporary)?;
         }
-        add_backup_metadata(app, &temporary, local_storage, true, false)?;
+        add_backup_metadata(app, &temporary, local_storage)?;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&temporary)
@@ -1677,17 +1679,13 @@ fn backup_filename() -> Result<String, String> {
 
 fn export_backup_path(folder: &std::path::Path, date: &str) -> std::path::PathBuf {
     let base = format!("pagehub-backup-{date}");
-    let mut path = folder.join(format!("{base}.db"));
+    let mut path = folder.join(format!("{base}.zip"));
     let mut number = 2;
     while path.exists() {
-        path = folder.join(format!("{base}-{number}.db"));
+        path = folder.join(format!("{base}-{number}.zip"));
         number += 1;
     }
     path
-}
-
-fn remove_agent_settings(snapshot: &Connection) -> Result<(), String> {
-    snapshot.execute_batch("PRAGMA secure_delete = ON; DELETE FROM settings WHERE key IN ('deepseek_model', 'ai_api_url', 'ai_key_url', 'ai_system_prompt', 'mcp_enabled');").map_err(|e| e.to_string())
 }
 
 fn snapshot_database(app: &tauri::AppHandle, path: &std::path::Path) -> Result<(), String> {
@@ -1700,8 +1698,6 @@ fn add_backup_metadata(
     app: &tauri::AppHandle,
     path: &std::path::Path,
     local_storage: &std::collections::HashMap<String, String>,
-    include_agent: bool,
-    portable: bool,
 ) -> Result<(), String> {
     let dir = data_dir(app)?;
     let snapshot = Connection::open(path).map_err(|e| e.to_string())?;
@@ -1713,7 +1709,7 @@ fn add_backup_metadata(
     snapshot
         .execute(
             "INSERT INTO backup_metadata VALUES ('format_version', ?1)",
-            [if portable { "2" } else { "3" }],
+            ["3"],
         )
         .map_err(|e| e.to_string())?;
     snapshot
@@ -1722,10 +1718,7 @@ fn add_backup_metadata(
             [serde_json::to_string(&local_storage).map_err(|e| e.to_string())?],
         )
         .map_err(|e| e.to_string())?;
-    if portable { image_store::pack(&snapshot, &dir)?; }
-    if !include_agent {
-        remove_agent_settings(&snapshot)?;
-    } else {
+    {
         let _guard = SECRET_FILE.lock().map_err(|_| "无法读取密钥")?;
         match std::fs::read(dir.join(".env.local")) {
             Ok(secret) => {
@@ -1747,13 +1740,11 @@ fn write_backup(
     app: &tauri::AppHandle,
     target: &std::path::Path,
     local_storage: &std::collections::HashMap<String, String>,
-    include_agent: bool,
-    portable: bool,
 ) -> Result<(), String> {
     let temporary = target.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<String, String> {
         snapshot_database(app, &temporary)?;
-        add_backup_metadata(app, &temporary, local_storage, include_agent, portable)?;
+        add_backup_metadata(app, &temporary, local_storage)?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1776,11 +1767,7 @@ fn write_backup(
 }
 
 #[tauri::command]
-async fn export_backup(
-    app: tauri::AppHandle,
-    local_storage: std::collections::HashMap<String, String>,
-    include_agent: bool,
-) -> Result<Option<String>, String> {
+async fn export_backup(app: tauri::AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let Some(folder) = rfd::FileDialog::new()
             .set_title("选择备份保存文件夹")
@@ -1790,7 +1777,11 @@ async fn export_backup(
         };
         let date = chrono::Local::now().format("%Y%m%d").to_string();
         let target = export_backup_path(&folder, &date);
-        write_backup(&app, &target, &local_storage, include_agent, true)?;
+        let dir = data_dir(&app)?;
+        let work = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+        let db = work.path().join("pagehub.db");
+        snapshot_database(&app, &db)?;
+        local_backup::export(&db, &dir, &target)?;
         Ok(Some(target.to_string_lossy().into_owned()))
     })
     .await
@@ -1799,41 +1790,52 @@ async fn export_backup(
 
 #[derive(Serialize)]
 struct RestoreResult {
-    local_storage: std::collections::HashMap<String, String>,
+    local_storage: Option<std::collections::HashMap<String, String>>,
     safety_backup: String,
     agent_restored: bool,
+}
+
+type LegacyBackup = (Connection, Option<std::collections::HashMap<String, String>>, Option<Vec<u8>>);
+
+fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &std::path::Path) -> Result<LegacyBackup, String> {
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("无法打开备份：{e}"))?;
+    let integrity: String = source.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| "备份文件无法校验")?;
+    if integrity != "ok" { return Err("备份数据库损坏".into()); }
+    let version: String = source.query_row("SELECT value FROM backup_metadata WHERE key='format_version'", [], |r| r.get(0)).map_err(|_| "这不是受支持的 PageHub 备份")?;
+    if !matches!(version.as_str(), "1" | "2" | "3") { return Err("不支持此备份版本".into()); }
+    for table in ["items", "settings", "reader_notes", "custom_tags", if version == "1" { "item_images" } else { "image_refs" }] {
+        let exists: bool = source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).map_err(|_| "备份结构无效")?;
+        if !exists { return Err(format!("备份缺少数据表：{table}")); }
+    }
+    let storage_json: String = source.query_row("SELECT value FROM backup_metadata WHERE key='local_storage'", [], |r| r.get(0)).map_err(|_| "备份缺少界面设置")?;
+    let restored_storage = serde_json::from_str(&storage_json).map_err(|_| "备份中的界面设置无效")?;
+    let secret: Option<Vec<u8>> = source.query_row("SELECT value FROM backup_metadata WHERE key='env_local'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("无法准备备份：{e}"))?;
+    let staged = Connection::open(temp).map_err(|e| e.to_string())?;
+    staged.execute_batch("DROP TABLE backup_metadata").map_err(|e| e.to_string())?;
+    initialize_database(&staged).map_err(|e| format!("备份数据库结构无效：{e}"))?;
+    image_store::migrate(&staged, dir)?;
+    if version == "2" { image_store::unpack(&staged, dir)?; }
+    image_store::refs(&staged, None)?;
+    Ok((staged, Some(restored_storage), secret))
 }
 
 #[tauri::command]
 async fn restore_backup(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>) -> Result<Option<RestoreResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = rfd::FileDialog::new().set_title("选择要还原的备份文件").add_filter("PageHub 备份", &["db", "sqlite3"]).pick_file() else { return Ok(None); };
+        let Some(path) = rfd::FileDialog::new().set_title("选择要还原的备份文件").add_filter("PageHub 备份", &["zip", "db", "sqlite3"]).pick_file() else { return Ok(None); };
         let dir = data_dir(&app)?;
         let temp = dir.join(format!(".restore-{}.db", uuid::Uuid::new_v4()));
         let result = (|| -> Result<RestoreResult, String> {
-            let source = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("无法打开备份：{e}"))?;
-            let integrity: String = source.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| "备份文件无法校验")?;
-            if integrity != "ok" { return Err("备份数据库损坏".into()); }
-            let version: String = source.query_row("SELECT value FROM backup_metadata WHERE key='format_version'", [], |r| r.get(0)).map_err(|_| "这不是受支持的 PageHub 备份")?;
-            if !matches!(version.as_str(), "1" | "2" | "3") { return Err("不支持此备份版本".into()); }
-            for table in ["items", "settings", "reader_notes", "custom_tags", if version == "1" { "item_images" } else { "image_refs" }] {
-                let exists: bool = source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).map_err(|_| "备份结构无效")?;
-                if !exists { return Err(format!("备份缺少数据表：{table}")); }
-            }
-            let storage_json: String = source.query_row("SELECT value FROM backup_metadata WHERE key='local_storage'", [], |r| r.get(0)).map_err(|_| "备份缺少界面设置")?;
-            let restored_storage = serde_json::from_str(&storage_json).map_err(|_| "备份中的界面设置无效")?;
-            let secret: Option<Vec<u8>> = source.query_row("SELECT value FROM backup_metadata WHERE key='env_local'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-            source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("无法准备备份：{e}"))?;
-            let staged = Connection::open(&temp).map_err(|e| e.to_string())?;
-            staged.execute_batch("DROP TABLE backup_metadata").map_err(|e| e.to_string())?;
-            initialize_database(&staged).map_err(|e| format!("备份数据库结构无效：{e}"))?;
-            image_store::migrate(&staged, &dir)?;
-            if version == "2" { image_store::unpack(&staged, &dir)?; }
-            image_store::refs(&staged, None)?;
+            let (staged, restored_storage, secret) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                (local_backup::restore(&path, &dir, &temp)?, None, None)
+            } else {
+                restore_legacy_backup(&path, &dir, &temp)?
+            };
             let backup_dir = dir.join("backups");
             std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
             let safety = backup_dir.join(backup_filename()?);
-            write_backup(&app, &safety, &local_storage, true, false)?;
+            write_backup(&app, &safety, &local_storage)?;
             let mut target = database(&app)?;
             // Backups without Agent settings must not clear the current configuration.
             for key in ["deepseek_model", "ai_api_url", "ai_system_prompt", "mcp_enabled"] {
@@ -1933,14 +1935,13 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            webdav::webdav_config,
-            webdav::webdav_save,
-            webdav::webdav_sync,
+            cloud::cloud_locations,
+            cloud::cloud_save,
+            cloud::cloud_change,
+            cloud::cloud_sync,
             baidu_auth::baidu_begin_authorization,
             baidu_auth::baidu_finish_authorization,
             baidu_auth::baidu_cancel_authorization,
-            baidu_auth::baidu_session_status,
-            baidu_auth::baidu_upload_snapshot,
             baidu_auth::baidu_recover_incomplete_snapshot,
             mark_collection_read,
             local_mcp::get_mcp_settings,
@@ -2325,32 +2326,17 @@ mod tests {
         let first = super::export_backup_path(&dir, "20261130");
         assert_eq!(
             first.file_name().unwrap(),
-            "pagehub-backup-20261130.db"
+            "pagehub-backup-20261130.zip"
         );
         std::fs::write(&first, b"existing").unwrap();
         let second = super::export_backup_path(&dir, "20261130");
         assert_eq!(
             second.file_name().unwrap(),
-            "pagehub-backup-20261130-2.db"
+            "pagehub-backup-20261130-2.zip"
         );
         assert_eq!(std::fs::read(&first).unwrap(), b"existing");
         std::fs::remove_file(first).unwrap();
         std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn backup_without_agent_removes_agent_settings_only() {
-        let conn = super::Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('deepseek_model', 'model'), ('ai_system_prompt', 'custom'), ('mcp_enabled', '1'), ('other', 'kept');").unwrap();
-        super::remove_agent_settings(&conn).unwrap();
-        let entries: Vec<String> = conn
-            .prepare("SELECT key FROM settings ORDER BY key")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        assert_eq!(entries, vec!["other"]);
     }
 
     #[test]
