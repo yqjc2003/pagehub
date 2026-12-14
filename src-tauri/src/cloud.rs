@@ -301,6 +301,7 @@ mod tests {
                 let conn = db().unwrap();
                 crate::initialize_database(&conn).unwrap();
                 crate::image_store::insert(&conn, 1, &image).unwrap();
+                conn.execute("INSERT INTO settings VALUES ('ai_system_prompt','device-only-prompt')", []).unwrap();
                 conn.execute("UPDATE sync_clock SET updated_ms=100", [])
                     .unwrap();
             }
@@ -346,6 +347,8 @@ mod tests {
                 let clock: serde_json::Value =
                     serde_json::from_slice(&map[&format!("{base}/pagehub.sync.json")]).unwrap();
                 assert_eq!(clock["updated_ms"], 100);
+                let marker = b"device-only-prompt";
+                assert!(!map[&format!("{base}/pagehub.db")].windows(marker.len()).any(|w| w == marker));
                 assert_eq!(
                     clock["database_size"],
                     map[&format!("{base}/pagehub.db")].len()
@@ -377,6 +380,7 @@ mod tests {
                     .unwrap(),
                 100
             );
+            assert_eq!(db().unwrap().query_row("SELECT value FROM settings WHERE key='ai_system_prompt'", [], |r| r.get::<_,String>(0)).unwrap(), "device-only-prompt");
             assert_eq!(
                 crate::image_store::refs(&db().unwrap(), Some(1)).unwrap()[0]
                     .bytes(&dir)

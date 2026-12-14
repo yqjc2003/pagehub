@@ -417,7 +417,7 @@ function snapshotLocalStorage() {
   const snapshot = {};
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
-    snapshot[key] = localStorage.getItem(key);
+    if (key !== AI_DIAGNOSTICS_PREFERENCE) snapshot[key] = localStorage.getItem(key);
   }
   return snapshot;
 }
@@ -449,7 +449,10 @@ document.querySelector('#restore-backup').addEventListener('click', async (event
     if (!result) return;
     await invoke('mark_collection_read');
     if (result.local_storage) {
+      const diagnostics = localStorage.getItem(AI_DIAGNOSTICS_PREFERENCE);
+      delete result.local_storage[AI_DIAGNOSTICS_PREFERENCE];
       localStorage.clear();
+      if (diagnostics !== null) localStorage.setItem(AI_DIAGNOSTICS_PREFERENCE, diagnostics);
       for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
     }
     window.alert(`备份已还原。还原前的数据保存在：${result.safety_backup}\n界面将重新加载。`);

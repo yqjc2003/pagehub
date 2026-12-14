@@ -247,7 +247,7 @@ pub(super) async fn sync_location(
                 Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
-                observer.execute("VACUUM INTO ?1", [local_path.to_string_lossy().as_ref()]).map_err(|e| format!("创建快照失败：{e}"))?;
+                crate::local_backup::snapshot(&observer, &local_path)?;
                 if crate::baidu_auth::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 if expected.is_none() { backup_local(Some(&local_path))?; }
                 ensure_directories(&client,&config).await?;
@@ -276,6 +276,7 @@ pub(super) async fn sync_location(
                 let staged = crate::image_store::prepare_restore(&remote_path,&dir)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 let mut target = database()?;
+                crate::local_backup::preserve_ai(&staged, &target)?;
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| e.to_string())?;
                 drop(backup);

@@ -18,6 +18,7 @@ mod markdown;
 mod native_capture;
 mod stdio_mcp;
 mod sync_decision;
+mod window_layout;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection};
@@ -1649,9 +1650,9 @@ fn save_sync_backup(
         if let Some(source) = upload_snapshot {
             std::fs::copy(source, &temporary).map_err(|e| e.to_string())?;
         } else {
-            snapshot_database(app, &temporary)?;
+            local_backup::snapshot(&database(app)?, &temporary)?;
         }
-        add_backup_metadata(app, &temporary, local_storage)?;
+        add_backup_metadata(&temporary, local_storage)?;
         std::fs::OpenOptions::new()
             .write(true)
             .open(&temporary)
@@ -1688,18 +1689,10 @@ fn export_backup_path(folder: &std::path::Path, date: &str) -> std::path::PathBu
     path
 }
 
-fn snapshot_database(app: &tauri::AppHandle, path: &std::path::Path) -> Result<(), String> {
-    database(app)?.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()])
-        .map_err(|e| format!("备份数据库失败：{e}"))?;
-    Ok(())
-}
-
 fn add_backup_metadata(
-    app: &tauri::AppHandle,
     path: &std::path::Path,
     local_storage: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
-    let dir = data_dir(app)?;
     let snapshot = Connection::open(path).map_err(|e| e.to_string())?;
     snapshot
         .execute_batch(
@@ -1718,21 +1711,6 @@ fn add_backup_metadata(
             [serde_json::to_string(&local_storage).map_err(|e| e.to_string())?],
         )
         .map_err(|e| e.to_string())?;
-    {
-        let _guard = SECRET_FILE.lock().map_err(|_| "无法读取密钥")?;
-        match std::fs::read(dir.join(".env.local")) {
-            Ok(secret) => {
-                snapshot
-                    .execute(
-                        "INSERT INTO backup_metadata VALUES ('env_local', ?1)",
-                        [secret],
-                    )
-                    .map_err(|e| e.to_string())?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("无法读取密钥：{e}")),
-        }
-    }
     Ok(())
 }
 
@@ -1743,8 +1721,8 @@ fn write_backup(
 ) -> Result<(), String> {
     let temporary = target.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<String, String> {
-        snapshot_database(app, &temporary)?;
-        add_backup_metadata(app, &temporary, local_storage)?;
+        local_backup::snapshot(&database(app)?, &temporary)?;
+        add_backup_metadata(&temporary, local_storage)?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1780,7 +1758,7 @@ async fn export_backup(app: tauri::AppHandle) -> Result<Option<String>, String> 
         let dir = data_dir(&app)?;
         let work = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
         let db = work.path().join("pagehub.db");
-        snapshot_database(&app, &db)?;
+        local_backup::snapshot(&database(&app)?, &db)?;
         local_backup::export(&db, &dir, &target)?;
         Ok(Some(target.to_string_lossy().into_owned()))
     })
@@ -1792,10 +1770,9 @@ async fn export_backup(app: tauri::AppHandle) -> Result<Option<String>, String> 
 struct RestoreResult {
     local_storage: Option<std::collections::HashMap<String, String>>,
     safety_backup: String,
-    agent_restored: bool,
 }
 
-type LegacyBackup = (Connection, Option<std::collections::HashMap<String, String>>, Option<Vec<u8>>);
+type LegacyBackup = (Connection, Option<std::collections::HashMap<String, String>>);
 
 fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &std::path::Path) -> Result<LegacyBackup, String> {
     let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("无法打开备份：{e}"))?;
@@ -1809,7 +1786,6 @@ fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &s
     }
     let storage_json: String = source.query_row("SELECT value FROM backup_metadata WHERE key='local_storage'", [], |r| r.get(0)).map_err(|_| "备份缺少界面设置")?;
     let restored_storage = serde_json::from_str(&storage_json).map_err(|_| "备份中的界面设置无效")?;
-    let secret: Option<Vec<u8>> = source.query_row("SELECT value FROM backup_metadata WHERE key='env_local'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("无法准备备份：{e}"))?;
     let staged = Connection::open(temp).map_err(|e| e.to_string())?;
     staged.execute_batch("DROP TABLE backup_metadata").map_err(|e| e.to_string())?;
@@ -1817,7 +1793,7 @@ fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &s
     image_store::migrate(&staged, dir)?;
     if version == "2" { image_store::unpack(&staged, dir)?; }
     image_store::refs(&staged, None)?;
-    Ok((staged, Some(restored_storage), secret))
+    Ok((staged, Some(restored_storage)))
 }
 
 #[tauri::command]
@@ -1827,8 +1803,8 @@ async fn restore_backup(app: tauri::AppHandle, local_storage: std::collections::
         let dir = data_dir(&app)?;
         let temp = dir.join(format!(".restore-{}.db", uuid::Uuid::new_v4()));
         let result = (|| -> Result<RestoreResult, String> {
-            let (staged, restored_storage, secret) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
-                (local_backup::restore(&path, &dir, &temp)?, None, None)
+            let (staged, restored_storage) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                (local_backup::restore(&path, &dir, &temp)?, None)
             } else {
                 restore_legacy_backup(&path, &dir, &temp)?
             };
@@ -1837,32 +1813,13 @@ async fn restore_backup(app: tauri::AppHandle, local_storage: std::collections::
             let safety = backup_dir.join(backup_filename()?);
             write_backup(&app, &safety, &local_storage)?;
             let mut target = database(&app)?;
-            // Backups without Agent settings must not clear the current configuration.
-            for key in ["deepseek_model", "ai_api_url", "ai_system_prompt", "mcp_enabled"] {
-                let present: bool = staged.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key=?1)", [key], |r| r.get(0)).map_err(|e| e.to_string())?;
-                if !present {
-                    let current: Option<String> = target.query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-                    if let Some(value) = current { staged.execute("INSERT INTO settings(key,value) VALUES (?1,?2)", params![key,value]).map_err(|e| e.to_string())?; }
-                }
-            }
-            // A backup without Agent credentials keeps the current key binding too.
-            // Older backups that include credentials have no binding and use their restored URL.
-            if secret.is_none() {
-                let present: bool = staged.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE key='ai_key_url')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
-                if !present {
-                    let current: Option<String> = target.query_row("SELECT value FROM settings WHERE key='ai_key_url'", [], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-                    if let Some(value) = current { staged.execute("INSERT INTO settings(key,value) VALUES ('ai_key_url',?1)", [value]).map_err(|e| e.to_string())?; }
-                }
-            }
+            local_backup::preserve_ai(&staged, &target)?;
+            staged.execute("INSERT OR IGNORE INTO settings(key,value) SELECT 'mcp_enabled', ?1 WHERE ?1 IS NOT NULL",
+                [target.query_row("SELECT value FROM settings WHERE key='mcp_enabled'", [], |r| r.get::<_, String>(0)).optional().map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
             let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法开始还原：{e}"))?;
             backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("数据库还原失败：{e}"))?;
             drop(backup);
-            let agent_restored = secret.is_some();
-            if let Some(secret) = secret {
-                let _guard = SECRET_FILE.lock().map_err(|_| "无法还原密钥")?;
-                std::fs::write(dir.join(".env.local"), secret).map_err(|e| format!("数据库已还原，但密钥还原失败；还原前备份位于 {}：{e}", safety.display()))?;
-            }
-            Ok(RestoreResult { local_storage: restored_storage, safety_backup: safety.to_string_lossy().into_owned(), agent_restored })
+            Ok(RestoreResult { local_storage: restored_storage, safety_backup: safety.to_string_lossy().into_owned() })
         })();
         let _ = std::fs::remove_file(&temp);
         result.map(Some)
@@ -1927,6 +1884,9 @@ fn main() {
     tauri::Builder::default()
         .manage(local_mcp::McpState::default())
         .setup(|app| {
+            if let Some(window) = app.get_webview_window("main") {
+                window_layout::show_main_window(window)?;
+            }
             let handle = app.handle().clone();
             watch_database_changes(handle.clone());
             tauri::async_runtime::spawn(async move {

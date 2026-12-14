@@ -555,7 +555,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
         let timestamp;
         if choice == "local" {
             report_progress(&app, "正在准备本地快照", None);
-            observer.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("创建本地快照失败：{e}"))?;
+            crate::local_backup::snapshot(&observer, &temp)?;
             timestamp = snapshot_time(&temp)?;
             crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
             upload_images(Some(&app), &dir, &client, &token, &temp, FILE_API, UPLOAD_API).await?;
@@ -564,6 +564,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
             let bytes = download_cloud(&download_client, &token, old_db.as_ref().ok_or("云端数据库不存在")?, Some(&app)).await?;
             std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
             timestamp = snapshot_time(&temp)?;
+            crate::local_backup::remove_ai(&rusqlite::Connection::open(&temp).map_err(|e| e.to_string())?)?;
             crate::save_sync_backup(&app, &local_storage, None)?;
         }
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("恢复期间本地数据发生变化，请重试".into()); }
@@ -576,6 +577,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
             let staged = crate::image_store::prepare_restore(&temp, &dir)?;
             if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("云端文件已修复，但本地数据发生变化；未覆盖本地，请重新同步".into()); }
             let mut target = crate::database(&app)?;
+            crate::local_backup::preserve_ai(&staged, &target)?;
             let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
             backup.run_to_completion(128, Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
             drop(backup);
@@ -624,7 +626,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if expected.is_some() {
-                    observer.execute("VACUUM INTO ?1", [local.to_string_lossy().as_ref()]).map_err(|e|e.to_string())?;
+                    crate::local_backup::snapshot(&observer, &local)?;
                     if snapshot_time(&local)? != local_time {return Err("同步期间本地数据已变化".into());}
                     upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
                 }
@@ -632,7 +634,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
                 report_progress(&app, "正在准备数据库快照", None);
-                observer.execute("VACUUM INTO ?1", [local.to_string_lossy().as_ref()]).map_err(|e| format!("创建本地快照失败：{e}"))?;
+                crate::local_backup::snapshot(&observer, &local)?;
                 if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 if expected.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
@@ -657,6 +659,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 let staged = crate::image_store::prepare_restore(&temp,&dir)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 let mut target = crate::database(&app)?;
+                crate::local_backup::preserve_ai(&staged, &target)?;
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
                 drop(backup);
