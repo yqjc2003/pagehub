@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>PageHub · 设计稿 08 关于弹窗</title>
+<link rel="stylesheet" href="../../src/style.css">
+<style>
+  /* 仅预览页外壳，不参与应用样式。 */
+  html, body { height: auto; overflow: auto; background: #f7f8f4; }
+  .about-doc { max-width: 920px; margin: 0 auto; padding: 52px 24px 80px; }
+  .about-doc .kicker { margin: 0 0 8px; color: var(--ink-4); font-size: 11.5px; letter-spacing: .1em; }
+  .about-doc h1 { margin: 0 0 10px; font: 500 26px/1.4 Georgia, "Noto Serif SC", serif; color: var(--ink); }
+  .about-doc .lede { margin: 0 0 36px; max-width: 62ch; color: var(--ink-2); font-size: 13.5px; line-height: 1.85; }
+  .about-doc .lede b { font-weight: 600; color: var(--ink); }
+  .about-stage { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 28px; align-items: start; }
+  .about-stage figure { margin: 0; padding: 26px; border: 1px solid var(--rule); border-radius: 14px; background: var(--paper); }
+  .about-stage figcaption { margin-top: 14px; color: var(--ink-4); font-size: 12px; line-height: 1.7; }
+  dialog.about-dialog { position: static; margin: 0; }
+  dialog.about-dialog::backdrop { background: transparent; }
+</style>
+</head>
+<body>
+<div class="about-doc">
+  <p class="kicker">PageHub · UI 设计稿 08</p>
+  <h1>关于弹窗</h1>
+  <p class="lede">沿用「静墨」：<b>图标、名称、版本、反馈</b>四件事按一条发丝线列表摊开，不加色块和装饰。图标与应用左栏同一枚；版本号用等宽数字，与 <code>关于</code> 标题同级；外链统一右对齐并带方向箭头，悬停才加深。底部一行小字说明数据只在本机。</p>
+
+  <div class="about-stage">
+    <figure>
+      <dialog class="preferences about-dialog" id="about-dialog" open aria-labelledby="about-heading">
+        <div class="dialog-head"><h2 id="about-heading">关于</h2><button class="text-button" type="button" aria-label="关闭">✕</button></div>
+        <div class="stack about-body">
+          <div class="app-brand">
+            <img src="../../src/pagehub.svg" alt="PageHub 图标" width="56" height="56">
+            <div class="about-brand-text">
+              <strong class="brand-name">PageHub</strong>
+              <p class="about-tagline" lang="en">All You Need Is Calm.</p>
+            </div>
+          </div>
+          <dl class="about-list">
+            <div class="about-row">
+              <dt>当前版本</dt>
+              <dd id="about-version">1.0.1</dd>
+            </div>
+            <div class="about-row">
+              <dt>下载最新版</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub/releases/download/desktop-latest/PageHub-Windows-Setup.exe">Windows 安装包 <span aria-hidden="true">↓</span></a></dd>
+            </div>
+            <div class="about-row">
+              <dt>问题反馈</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub/issues">GitHub Issues <span aria-hidden="true">↗</span></a></dd>
+            </div>
+            <div class="about-row">
+              <dt>源代码</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub">GitHub 仓库 <span aria-hidden="true">↗</span></a></dd>
+            </div>
+          </dl>
+          <p class="about-note">收藏保存在这台电脑，不上传云端。Apache-2.0 开源。</p>
+          <p id="about-status" role="status"></p>
+        </div>
+      </dialog>
+      <figcaption>正常态：四行信息一条发丝线分隔，链接右对齐。</figcaption>
+    </figure>
+
+    <figure>
+      <dialog class="preferences about-dialog" id="about-dialog-error" open aria-labelledby="about-heading-error">
+        <div class="dialog-head"><h2 id="about-heading-error">关于</h2><button class="text-button" type="button" aria-label="关闭">✕</button></div>
+        <div class="stack about-body">
+          <div class="app-brand">
+            <img src="../../src/pagehub.svg" alt="PageHub 图标" width="56" height="56">
+            <div class="about-brand-text">
+              <strong class="brand-name">PageHub</strong>
+              <p class="about-tagline" lang="en">All You Need Is Calm.</p>
+            </div>
+          </div>
+          <dl class="about-list">
+            <div class="about-row">
+              <dt>当前版本</dt>
+              <dd>1.0.1</dd>
+            </div>
+            <div class="about-row">
+              <dt>下载最新版</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub/releases/download/desktop-latest/PageHub-Windows-Setup.exe">Windows 安装包 <span aria-hidden="true">↓</span></a></dd>
+            </div>
+            <div class="about-row">
+              <dt>问题反馈</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub/issues">GitHub Issues <span aria-hidden="true">↗</span></a></dd>
+            </div>
+            <div class="about-row">
+              <dt>源代码</dt>
+              <dd><a href="https://github.com/yqjc2003/pagehub">GitHub 仓库 <span aria-hidden="true">↗</span></a></dd>
+            </div>
+          </dl>
+          <p class="about-note">收藏保存在这台电脑，不上传云端。Apache-2.0 开源。</p>
+          <p id="about-status-error" role="status">无法打开链接，请复制到浏览器中访问：https://github.com/yqjc2003/pagehub/issues</p>
+        </div>
+      </dialog>
+      <figcaption>异常态：链接打不开时，在列表下方给出可复制的完整网址。</figcaption>
+    </figure>
+  </div>
+</div>
+</body>
+</html>

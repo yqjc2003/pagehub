@@ -39,7 +39,20 @@
     <div class="sidebar-foot">
       <details id="settings-menu" class="settings-menu">
         <summary aria-label="打开应用设置" title="设置"><span aria-hidden="true">⚙</span> 设置</summary>
-        <div class="menu-panel"><div class="settings-group-label">内容</div><button id="open-bookmark-import" type="button">批量收录</button><div class="settings-group-label">阅读</div><button id="open-reader-settings" type="button">阅读设置</button><div class="settings-group-label">连接</div><button id="open-extension" type="button">浏览器插件</button><button id="open-mcp" type="button">MCP 设置</button><button id="open-ai" type="button">AI 设置</button><div class="settings-group-label">数据</div><button id="backup-now" type="button">备份与同步</button></div>
+        <div class="menu-panel">
+          <div class="settings-group-label">内容</div>
+          <button id="open-bookmark-import" type="button">批量收录</button>
+          <div class="settings-group-label">阅读</div>
+          <button id="open-reader-settings" type="button">阅读设置</button>
+          <div class="settings-group-label">连接</div>
+          <button id="open-extension" type="button">浏览器插件</button>
+          <button id="open-mcp" type="button">MCP 设置</button>
+          <button id="open-ai" type="button">AI 设置</button>
+          <div class="settings-group-label">数据</div>
+          <button id="backup-now" type="button">备份与同步</button>
+          <div class="settings-group-label">应用</div>
+          <button id="open-about" type="button">关于</button>
+        </div>
       </details>
     </div>
   </nav>
@@ -249,10 +262,42 @@
     </div>
   </div>
 </dialog>
+<dialog class="preferences about-dialog" id="about-dialog" aria-labelledby="about-heading">
+  <div class="dialog-head"><h2 id="about-heading">关于</h2><button id="close-about" class="text-button" type="button" aria-label="关闭">✕</button></div>
+  <div class="stack about-body">
+    <div class="app-brand">
+      <img src="pagehub.svg" alt="PageHub 图标" width="56" height="56">
+      <div class="about-brand-text">
+        <strong class="brand-name">PageHub</strong>
+        <p class="about-tagline" lang="en">All You Need Is Calm.</p>
+      </div>
+    </div>
+    <dl class="about-list">
+      <div class="about-row">
+        <dt>当前版本</dt>
+        <dd id="about-version">读取中</dd>
+      </div>
+      <div class="about-row">
+        <dt>下载最新版</dt>
+        <dd><a href="https://github.com/yqjc2003/pagehub/releases/download/desktop-latest/PageHub-Windows-Setup.exe">Windows 安装包 <span aria-hidden="true">↓</span></a></dd>
+      </div>
+      <div class="about-row">
+        <dt>问题反馈</dt>
+        <dd><a href="https://github.com/yqjc2003/pagehub/issues">GitHub Issues <span aria-hidden="true">↗</span></a></dd>
+      </div>
+      <div class="about-row">
+        <dt>源代码</dt>
+        <dd><a href="https://github.com/yqjc2003/pagehub">GitHub 仓库 <span aria-hidden="true">↗</span></a></dd>
+      </div>
+    </dl>
+    <p class="about-note">收藏默认保存在本机，可选云端同步。<br>Apache-2.0 开源。</p>
+    <p id="about-status" role="status"></p>
+  </div>
+</dialog>
 <dialog class="preferences" id="extension-dialog" aria-labelledby="extension-heading">
   <div class="dialog-head"><h2 id="extension-heading">浏览器插件</h2><button id="close-extension" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="stack">
-    <div class="extension-brand">
+    <div class="app-brand">
       <img src="pagehub.svg" alt="" width="44" height="44">
       <div><h3>PageHub 网页收录</h3><p class="hint">在 Microsoft Edge 加载项商店点击“获取”，确认添加扩展。</p></div>
     </div>

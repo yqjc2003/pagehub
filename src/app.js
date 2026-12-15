@@ -35,26 +35,6 @@ new ResizeObserver(() => {
   libraryToolbar.style.setProperty('--brand-height', `${brand.getBoundingClientRect().height}px`);
 }).observe(brand);
 
-const libraryScroll = document.querySelector('#library-scroll');
-const searchDrawer = document.querySelector('.search-drawer');
-let lastLibraryScrollTop = libraryScroll.scrollTop;
-let libraryScrollTimer;
-libraryScroll.addEventListener('scroll', () => {
-  const top = libraryScroll.scrollTop;
-  const delta = top - lastLibraryScrollTop;
-  if (top === 0 || Math.abs(delta) >= 8) {
-    searchDrawer.classList.toggle('is-retracted', delta > 0 && top >= searchDrawer.offsetHeight);
-    lastLibraryScrollTop = top;
-  }
-  libraryScroll.classList.add('is-scrolling');
-  clearTimeout(libraryScrollTimer);
-  libraryScrollTimer = setTimeout(() => libraryScroll.classList.remove('is-scrolling'), 1000);
-}, { passive: true });
-libraryToolbar.addEventListener('pointerenter', (event) => {
-  if (event.pointerType === 'mouse' || event.pointerType === 'pen') searchDrawer.classList.remove('is-retracted');
-});
-searchDrawer.addEventListener('focusin', () => searchDrawer.classList.remove('is-retracted'));
-
 const compactNavigation = window.matchMedia('(max-width: 820px)');
 const sidebar = document.querySelector('#sidebar');
 const sidebarToggles = document.querySelectorAll('.sidebar-toggle');
@@ -402,6 +382,31 @@ document.querySelector('#cloud-auth-finish').addEventListener('click', async () 
   try { await invoke('baidu_finish_authorization', { callbackUrl: document.querySelector('#cloud-callback').value }); document.querySelector('#cloud-callback').value = ''; await savedLocation(); }
   catch (error) { status.textContent = String(error); }
 });
+const aboutDialog = document.querySelector('#about-dialog');
+const aboutStatus = document.querySelector('#about-status');
+document.querySelector('#open-about').addEventListener('click', async () => {
+  document.querySelector('#settings-menu').open = false;
+  document.querySelector('#settings-menu summary').focus();
+  aboutStatus.textContent = '';
+  aboutDialog.showModal();
+  const version = document.querySelector('#about-version');
+  try { version.textContent = await window.__TAURI__.app.getVersion(); }
+  catch { version.textContent = '读取失败'; }
+});
+document.querySelector('#close-about').addEventListener('click', () => aboutDialog.close());
+for (const link of aboutDialog.querySelectorAll('a')) {
+  link.title = link.href;
+  link.addEventListener('click', async (event) => {
+    event.preventDefault();
+    aboutStatus.textContent = '';
+    try { await invoke('open_original', { url: link.href }); }
+    catch {
+      aboutStatus.textContent = `无法打开链接，请复制到浏览器中访问：\n${link.href}`;
+      aboutStatus.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
+
 const extensionStatus = document.querySelector('#extension-status');
 document.querySelector('#open-extension').addEventListener('click', () => {
   document.querySelector('#settings-menu').open = false;
@@ -1256,10 +1261,18 @@ function renderItems() {
     const more = document.createElement('details'); more.className = 'item-more';
     const summaryButton = document.createElement('summary'); summaryButton.setAttribute('aria-label', '更多收藏操作'); summaryButton.title = '更多收藏操作'; summaryButton.textContent = '⋯';
     const menu = document.createElement('div'); menu.className = 'item-more-menu';
-    const addNote = document.createElement('button'); addNote.type = 'button'; addNote.textContent = '新增笔记';
-    addNote.addEventListener('click', async () => { more.open = false; await openReader(item); if (currentItem?.id === item.id) { setNotesOpen(true); if (!readerNotesSection.hidden) document.querySelector('#note-input').focus(); } });
-    menu.append(addNote);
-    for (const action of [archive, editTags, remove]) { action.append(document.createTextNode(action.title)); action.addEventListener('click', () => { more.open = false; }); menu.append(action); }
+    const addNote = actionButton('新增笔记', 'M4 4h16v11l-5 5H4z M15 20v-5h5 M8 11h6 M11 8v6');
+    addNote.addEventListener('click', async () => {
+      await openReader(item);
+      if (currentItem?.id !== item.id) return;
+      setNotesOpen(true);
+      if (!readerNotesSection.hidden) document.querySelector('#note-input').focus();
+    });
+    for (const action of [addNote, archive, editTags, remove]) {
+      action.append(document.createTextNode(action.title));
+      action.addEventListener('click', () => { more.open = false; });
+      menu.append(action);
+    }
     more.append(summaryButton, menu); actions.append(more);
     footer.append(tags, actions);
     info.append(title, url, summary, footer); row.append(info); items.append(row);
