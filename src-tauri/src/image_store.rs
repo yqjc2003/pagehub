@@ -73,7 +73,7 @@ impl ImageRef {
         Ok(bytes)
     }
 
-    fn store(&self, dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn store(&self, dir: &Path, bytes: &[u8]) -> Result<(), String> {
         self.verify(bytes)?;
         if self.cached(dir).is_ok() {
             return Ok(());
@@ -103,13 +103,15 @@ impl ImageRef {
         if let Ok(bytes) = self.cached(&dir) {
             return Ok(bytes);
         }
-        let baidu_first = fs::read(dir.join("image-provider")).is_ok_and(|p| p == b"baidu");
         let mut errors = Vec::new();
-        for baidu in [baidu_first, !baidu_first] {
-            let (name, result) = if baidu {
-                ("百度网盘", crate::baidu_auth::fetch_image(dir, self).await)
-            } else {
-                ("WebDAV", crate::webdav::fetch_image(dir, self).await)
+        for location in crate::cloud::load(dir)? {
+            let name = &location.name;
+            let result = match &location.dav {
+                Some(config) => crate::webdav::fetch_image(config, self).await,
+                None => match location.token() {
+                    Ok(token) => crate::baidu_auth::fetch_image(token, self).await,
+                    Err(error) => Err(error),
+                },
             };
             match result.and_then(|bytes| {
                 self.store(dir, &bytes)?;
@@ -253,7 +255,8 @@ pub fn snapshot_refs(path: &Path) -> Result<Vec<ImageRef>, String> {
     refs(&conn, None)
 }
 
-// A portable backup embeds one verified copy per hash in the exported snapshot only.
+// Build a legacy v2 fixture for restore tests.
+#[cfg(test)]
 pub fn pack(conn: &Connection, dir: &Path) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     tx.execute_batch("CREATE TABLE backup_assets(hash TEXT PRIMARY KEY,data BLOB NOT NULL)")

@@ -4,13 +4,13 @@ use tauri::{Emitter, Manager};
 
 // The session is deliberately ephemeral; an access token is a bearer credential.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-struct Session { state: String, access_token: Option<String> }
+struct Session { state: String, edit: Option<crate::cloud::Edit> }
 
 #[derive(Serialize)]
 pub(crate) struct AuthorizationRequest { authorization_url: String }
 
 #[tauri::command]
-pub(crate) async fn baidu_begin_authorization(app: tauri::AppHandle) -> Result<AuthorizationRequest, String> {
+pub(crate) async fn baidu_begin_authorization(app: tauri::AppHandle, edit: crate::cloud::Edit) -> Result<AuthorizationRequest, String> {
     let config: serde_json::Value = serde_json::from_str(include_str!("../baidu-config.json"))
         .map_err(|_| "百度网盘配置文件无效")?;
     let app_key = config.get("app_key").and_then(|value| value.as_str()).filter(|value| !value.trim().is_empty()).ok_or("百度网盘配置缺少 AppKey")?;
@@ -18,7 +18,7 @@ pub(crate) async fn baidu_begin_authorization(app: tauri::AppHandle) -> Result<A
     let mut url = url::Url::parse("https://openapi.baidu.com/oauth/2.0/authorize").map_err(|_| "授权地址无效")?;
     url.query_pairs_mut().append_pair("response_type", "token").append_pair("client_id", app_key)
         .append_pair("redirect_uri", "oob").append_pair("scope", "basic,netdisk").append_pair("state", &state);
-    *SESSION.lock().map_err(|_| "无法保存授权状态")? = Some(Session { state, access_token: None });
+    *SESSION.lock().map_err(|_| "无法保存授权状态")? = Some(Session { state, edit: Some(edit) });
     if let Some(window) = app.get_webview_window("baidu-authorization") { let _ = window.destroy(); }
     let callback_app = app.clone();
     tauri::WebviewWindowBuilder::new(&app, "baidu-authorization", tauri::WebviewUrl::External(url.clone()))
@@ -56,42 +56,12 @@ pub(crate) fn baidu_finish_authorization(app: tauri::AppHandle, callback_url: St
     let token = pairs.get("access_token").filter(|s| !s.is_empty()).ok_or("百度未返回访问令牌")?;
     let lifetime = pairs.get("expires_in").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or("百度未返回有效的授权期限")?;
     let expires_at = chrono::Utc::now().timestamp().checked_add(lifetime).ok_or("授权期限无效")?;
-    let contents = serde_json::json!({"token": token, "expires_at": expires_at}).to_string();
-    std::fs::write(crate::data_dir(&app)?.join("baidu-session.json"), contents).map_err(|e| format!("无法保存授权：{e}"))?;
-    session.access_token = Some(token.clone());
+    crate::cloud::authorized(&crate::data_dir(&app)?, session.edit.take().ok_or("请重新开始授权")?, token.clone(), expires_at)?;
     Ok(())
 }
 
 #[tauri::command]
 pub(crate) fn baidu_cancel_authorization() { if let Ok(mut guard) = SESSION.lock() { *guard = None; } }
-
-#[tauri::command]
-pub(crate) fn baidu_session_status(app: tauri::AppHandle) -> Result<bool, String> {
-    let Some(token) = saved_token(&crate::data_dir(&app)?)? else { return Ok(false); };
-    *SESSION.lock().map_err(|_| "无法恢复授权状态")? = Some(Session { state: String::new(), access_token: Some(token) });
-    Ok(true)
-}
-
-fn saved_token(dir: &std::path::Path) -> Result<Option<String>, String> {
-    let path = dir.join("baidu-session.json");
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("无法读取授权：{e}")),
-    };
-    let saved: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "保存的百度授权无效，请重新授权")?;
-    let token = saved
-        .get("token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or("保存的百度授权无效")?;
-    let expires = saved
-        .get("expires_at")
-        .and_then(|v| v.as_i64())
-        .ok_or("保存的百度授权无效")?;
-    Ok((expires > chrono::Utc::now().timestamp() + 60).then(|| token.to_string()))
-}
 
 // 百度要求使用分片 MD5。采用本地系统提供的哈希实现，避免为上传引入服务端。
 #[cfg(windows)]
@@ -473,10 +443,9 @@ pub(crate) fn snapshot_time(path: &std::path::Path) -> Result<i64, String> {
 const IMAGE_DIR: &str = "/apps/PageHub/assets";
 
 pub(crate) async fn fetch_image(
-    dir: &std::path::Path,
+    token: &str,
     image: &crate::image_store::ImageRef,
 ) -> Result<Vec<u8>, String> {
-    let token = saved_token(dir)?.ok_or("请先连接百度网盘")?;
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -570,7 +539,8 @@ async fn upload_images(
 pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>, choice: String) -> Result<String, String> {
     if choice != "local" && choice != "cloud" { return Err("请选择本地或云端数据".into()); }
     let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
-    let token = { let guard = SESSION.lock().map_err(|_| "无法读取授权状态")?; guard.as_ref().and_then(|s| s.access_token.clone()).ok_or("请先完成百度网盘授权")? };
+    let locations = crate::cloud::load(&crate::data_dir(&app)?)?;
+    let token = locations.first().ok_or("没有主库")?.token()?.to_string();
     let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
     let download_client = reqwest::Client::new();
     let old_db = find_cloud_file(&client, &token, CLOUD_PATH).await?;
@@ -585,7 +555,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
         let timestamp;
         if choice == "local" {
             report_progress(&app, "正在准备本地快照", None);
-            observer.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("创建本地快照失败：{e}"))?;
+            crate::local_backup::snapshot(&observer, &temp)?;
             timestamp = snapshot_time(&temp)?;
             crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
             upload_images(Some(&app), &dir, &client, &token, &temp, FILE_API, UPLOAD_API).await?;
@@ -594,6 +564,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
             let bytes = download_cloud(&download_client, &token, old_db.as_ref().ok_or("云端数据库不存在")?, Some(&app)).await?;
             std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
             timestamp = snapshot_time(&temp)?;
+            crate::local_backup::remove_ai(&rusqlite::Connection::open(&temp).map_err(|e| e.to_string())?)?;
             crate::save_sync_backup(&app, &local_storage, None)?;
         }
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("恢复期间本地数据发生变化，请重试".into()); }
@@ -606,6 +577,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
             let staged = crate::image_store::prepare_restore(&temp, &dir)?;
             if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("云端文件已修复，但本地数据发生变化；未覆盖本地，请重新同步".into()); }
             let mut target = crate::database(&app)?;
+            crate::local_backup::preserve_ai(&staged, &target)?;
             let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
             backup.run_to_completion(128, Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
             drop(backup);
@@ -618,11 +590,8 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
     result
 }
 
-#[tauri::command]
-pub(crate) async fn baidu_upload_snapshot(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>, mode: String) -> Result<String, String> {
-    let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
+pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections::HashMap<String, String>, mode: String, token: String, expected: Option<i64>) -> crate::cloud::Outcome {
     report_progress(&app, "正在比较本地和云端备份", None);
-    let token = { let guard = SESSION.lock().map_err(|_| "无法读取授权状态")?; guard.as_ref().and_then(|s| s.access_token.clone()).ok_or("请先完成百度网盘授权")? };
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
     // Cloud downloads can take arbitrarily long when the provider throttles transfer speeds.
     let download_client = reqwest::Client::new();
@@ -648,26 +617,34 @@ pub(crate) async fn baidu_upload_snapshot(app: tauri::AppHandle, local_storage: 
             _ => return Err("云端数据库和时间文件不完整，已停止同步".into()),
         };
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
+        if expected.is_some_and(|t| t != local_time) { return Err("主库同步后本地数据已变化，请重新同步".into()); }
         let decision = crate::sync_decision::decide(local_time, remote_time, remote.is_some()).map_err(str::to_string)?;
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
         if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
         let decision = crate::sync_decision::upgrade_snapshot(decision, legacy_remote || source.old_name, &mode);
         match crate::sync_decision::allow_mode(decision, &mode).map_err(str::to_string)? {
-            None => Ok("当前同步方向不允许覆盖较旧的一端，已跳过".into()),
-            Some(crate::sync_decision::SyncDecision::Unchanged) => Ok("本地与云端已是最新".to_string()),
+            None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
+            Some(crate::sync_decision::SyncDecision::Unchanged) => {
+                if expected.is_some() {
+                    crate::local_backup::snapshot(&observer, &local)?;
+                    if snapshot_time(&local)? != local_time {return Err("同步期间本地数据已变化".into());}
+                    upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
+                }
+                Ok(("本地与云端已是最新".into(),Some(local_time)))
+            },
             Some(crate::sync_decision::SyncDecision::Upload) => {
                 report_progress(&app, "正在准备数据库快照", None);
-                observer.execute("VACUUM INTO ?1", [local.to_string_lossy().as_ref()]).map_err(|e| format!("创建本地快照失败：{e}"))?;
+                crate::local_backup::snapshot(&observer, &local)?;
                 if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
-                crate::save_sync_backup(&app, &local_storage, Some(&local))?;
+                if expected.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
                 upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("上传图片期间本地数据发生变化，请重试".into()); }
                 let bytes = std::fs::read(&local).map_err(|_| "读取本地快照失败")?;
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 let (old_db, old_clock) = if source.old_name { (None, None) } else { (remote.as_ref(), remote_clock.as_ref()) };
                 publish_cloud_snapshot(&app, &client, &token, &bytes, local_time, remote_time, old_db, old_clock).await?;
-                Ok("本地数据较新，已同步到百度网盘".into())
+                Ok(("已同步到百度网盘".into(),Some(local_time)))
             }
             Some(crate::sync_decision::SyncDecision::Download) => {
                 let file = remote.as_ref().ok_or("云端数据库不存在")?;
@@ -682,12 +659,13 @@ pub(crate) async fn baidu_upload_snapshot(app: tauri::AppHandle, local_storage: 
                 let staged = crate::image_store::prepare_restore(&temp,&dir)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 let mut target = crate::database(&app)?;
+                crate::local_backup::preserve_ai(&staged, &target)?;
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
                 drop(backup);
                 let _ = std::fs::write(dir.join("image-provider"), "baidu");
                 let _ = app.emit("collection-changed", ());
-                Ok("云端数据较新，已恢复到本地；还原前数据已备份".into())
+                Ok(("已从百度网盘恢复，还原前数据已备份".into(),remote_time))
             }
         }
     }.await;

@@ -1,89 +1,89 @@
 # PageHub
 
-All You Need Is Calm.
+静下心来，专注阅读。
 
-**English** | [Simplified Chinese](README.zh-CN.md)
+PageHub 是本地优先的桌面收藏与阅读应用，用于收录链接、阅读文章和整理笔记。客户端基于 Rust 和 Tauri，使用操作系统自带的 WebView，不内嵌 Chrome，也不依赖在线账号或托管后端。收藏保存在本机 SQLite 中。
 
-PageHub is a local-first desktop app for collecting, reading, and annotating links and notes. Built with Rust and Tauri, it uses the operating system's WebView; it does not bundle Chrome or require an online account or hosted backend. Collections are stored locally in SQLite.
+## 主要功能
 
-## Features
+- 收录文章链接、视频链接、代码库及手写 Markdown 笔记。客户端提取网页正文、公开代码库 README 或可读取的视频介绍；无法提取时仍可保存链接并手工补充信息。
+- 离线阅读已保存的 Markdown 正文和本地图片，调整字体、字号、文字颜色和背景，并自动记录阅读位置。音频和视频不会保存到本地。
+- 使用已有标签、喜欢和归档整理内容；支持标签组合筛选，以及按标题、标签和正文搜索。在阅读器中选择文字或代码可添加批注，并在「笔记」中按文章查看。
+- 可选配置 OpenAI 兼容的 AI 服务，生成摘要、从已有标签中选择最多三个标签，并在条件允许时优化 Markdown 排版；不配置 AI 也可以保存内容。
+- 支持 Agent 通过本地 MCP 和 Skill 收录网址；浏览器扩展通过本机程序收录当前页面。
 
-- Save article links, video links, repositories, and handwritten Markdown notes. The client extracts readable articles, public repository README files, or available video descriptions; links can also be saved when extraction fails.
-- Read saved Markdown and locally archived images offline. Customize the reader's font, size, text color, and background; reading positions are remembered. Audio and video are not archived.
-- Organize items with existing tags, favorites, and archives; combine tag filters and search titles, tags, and article text. Select text or code in the reader to add annotations, then review them by article in Notes.
-- Optionally configure an OpenAI-compatible AI service to generate summaries, select up to three existing tags, and improve Markdown formatting when possible. Content can still be saved without AI.
-- Save URLs with agents through local MCP and the included Skill, or capture the current page using the browser extension.
+图片保存有数量和大小限制；需要登录或依赖 JavaScript 渲染的网站可能无法完整读取。启用 AI 后，参与分析的网页内容会发送给所配置的服务。
 
-Images have size and count limits, and sites requiring login or JavaScript rendering may not be fully readable. The configured AI service receives the extracted content used for analysis when enabled.
+## 开始使用
 
-## Getting started
-
-On Windows, install Node.js, pnpm, Rust, Microsoft C++ Build Tools with the Windows SDK, and WebView2 Runtime. Then run:
+Windows 环境需要 Node.js、pnpm、Rust、Microsoft C++ Build Tools（含 Windows SDK）和 WebView2 Runtime。安装后在项目根目录运行：
 
 ```sh
 pnpm install
 pnpm desktop:dev
 ```
 
-Use **Settings → AI settings** to configure an API URL, key, and model if desired. Use **+** to add a link or write a note. The desktop application must be running for HTTP MCP capture; stdio MCP works independently.
+如需 AI 功能，可在「设置 → AI 设置」中配置兼容服务的 API 地址、密钥和模型。点击「＋」收录网址或手写文章。通过 HTTP MCP 收录时需要保持桌面客户端运行；stdio MCP 可独立运行。
 
 ```sh
-pnpm build                 # Build the desktop executable without an installer
-pnpm desktop:build         # Build a Windows NSIS installer
+pnpm build                 # 构建桌面程序，不生成安装包
+pnpm desktop:build         # 生成 Windows NSIS 安装程序
 pnpm lint
 pnpm typecheck
 pnpm test
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-The Windows installer is written to `src-tauri/target/release/bundle/nsis/`. Building it may download the NSIS packaging tools. The installer uses the system WebView2 Runtime and may need network access to install it if missing.
+Windows 安装程序生成在 `src-tauri/target/release/bundle/nsis/`。首次构建可能下载 NSIS 打包工具。安装程序使用系统 WebView2 Runtime；如果电脑尚未安装，可能需要联网安装该运行时。
 
-## Local MCP, Skill, and browser extension
+## 本地 MCP、Skill 与浏览器扩展
 
-Enable **Settings → MCP settings** in the client. The service is off by default, listens only on `127.0.0.1:46917`, and stops with the app. Once enabled, the setting is restored on subsequent launches. Local programs can access the service without a token.
+在客户端「设置 → MCP 设置」启用服务。服务默认关闭，仅监听 `127.0.0.1:46917`，随客户端退出而停止；开启后下次启动客户端会自动恢复。本机程序无需密钥即可访问服务。
 
-Connect an MCP client using Streamable HTTP at `http://127.0.0.1:46917/mcp`. The service exposes `pagehub_save`, `pagehub_search`, and `pagehub_list_tags`. Saving an existing URL does not overwrite the existing item.
+MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。服务提供 `pagehub_save`、`pagehub_search` 和 `pagehub_list_tags`；重复收录已有网址不会覆盖原收藏。
 
-For stdio clients, copy the generated `mcpServers` configuration from **Settings → MCP settings**. The client starts `pagehub-mcp.exe` on demand; it accesses the local database directly and does not require the desktop app or HTTP service to be running. Copy the configuration again after updating the app.
+也可以使用 stdio 接入：打开「设置 → MCP 设置」，复制其中生成的 `mcpServers` 配置，客户端会按需启动 `pagehub-mcp.exe`。它直接访问本地数据，不需要运行 PageHub 或启用 HTTP 服务；更新应用后请重新复制配置。
 
-The [PageHub Skill](skills/pagehub/SKILL.md) sends URLs to the running client. On Windows, install it for the current user with `pnpm skill:install`.
+[PageHub Skill](skills/pagehub/SKILL.md) 可将网址交给正在运行的客户端。Windows 下执行 `pnpm skill:install` 可为当前用户安装 Skill。
 
-Run the PageHub 1.0.1 or later Windows installer, then get the extension from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk). Older installations also need this update to authorize the store extension. Chrome users can export the unpacked extension ZIP from 设置 → 浏览器插件 → Chrome 或手动安装 in the Chinese desktop app. Click the toolbar icon or right-click the page and select “Save to PageHub”. Native Messaging starts the local capture program on demand, so the desktop app and MCP service can stay closed. Messages are limited to 32 MiB.
+请先运行 PageHub 1.0.1 或更高版本的 Windows 安装程序，再用 Edge 从 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk) 获取扩展。升级旧版客户端时也需要运行安装程序，以便注册商店版的本机通信权限。Chrome 用户可在「设置 → 浏览器插件 → Chrome 或手动安装」中导出 ZIP。点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
 
-## Data and limitations
+## 数据与限制
 
-The SQLite database and archived images live in the application's local data directory; AI and MCP secrets are stored in its `.env.local`. Reading positions use local WebView storage. For development or isolated testing, `PAGEHUB_DATA_DIR` can select a different absolute data directory; this does not migrate existing data.
+SQLite 数据库和归档图片位于应用的本地数据目录，AI 密钥保存在该目录的 `.env.local`；阅读位置保存在本地 WebView 存储中。开发或隔离测试可使用环境变量 `PAGEHUB_DATA_DIR` 指定其他绝对路径，此操作不会迁移已有数据。
 
-The Windows library lives in `%LOCALAPPDATA%\tech.sxyicheng.pagehub\library` and uses `pagehub.sqlite3`. Close the previous app and MCP processes before upgrading. First launch copies the existing library, offline images, backups, and provider settings. The installer migrates the WebView2 reading profile. Copy the new stdio configuration and reload the updated browser extension after upgrading.
+Windows 资料库位于 `%LOCALAPPDATA%\tech.sxyicheng.pagehub\library`，数据库名为 `pagehub.sqlite3`。升级前退出旧客户端和 MCP 进程。首次打开时会复制旧版资料库、离线图片、备份和服务设置；安装程序会迁移已有的 WebView2 阅读记录。升级后请重新复制 stdio 配置，并重新加载新版浏览器扩展。
 
-WebDAV uses `app/pagehub/pagehub.db`. Baidu uses `/apps/PageHub/pagehub.db` and `pagehub.sync.json`. On first sync the app checks accessible legacy backups and respects timestamps and sync direction. New snapshots go in the PageHub directory. The Baidu application must be authorized to write to `/apps/PageHub`. If the new authorization cannot read the previous directory, move the old database, clock file and assets into the authorized directory, retaining their original names.
+在「备份与同步」中选择百度网盘或 WebDAV，分别添加多个账号或目录。第一个位置为主库，其他位置为从库。主库按设置的方向同步，成功后依次向从库写入快照。从库数据较新时跳过覆盖。点「设为主库」可直接切换到双向同步，原主库改为从库。自动同步在启动时和之后每小时运行，需要开启主库和相应从库的自动同步。「立即同步全部」包含关闭自动同步的位置。
 
-Microsoft account synchronization is not yet implemented. Data from the former hosted service is not automatically migrated.
+WebDAV 使用 `app/pagehub/`，百度网盘使用 `/apps/PageHub/`。各位置独立保存 `pagehub.db`、`pagehub.sync.json` 和引用的 `assets/` 图片。不同的百度位置请授权不同账号，同一账号共用固定目录。首次同步会检查可访问的旧备份，按同步方向和更新时间处理；新快照写入 PageHub 目录。百度开放平台应用需要有 `/apps/PageHub` 的写权限。如果新授权无法读取旧目录，请先将旧目录里的数据库、同步记录和 assets 移入新授权目录，保留文件名。
 
-## Capture, reading, and export
+Microsoft 账号同步尚未实现；旧托管服务的数据不会自动迁移。
 
-The app first parses HTML and can fall back to an embedded browser; it shows a window when login or verification needs attention. This browser uses a separate session in the data directory rather than Edge's login state. Some pages still cannot be extracted; you can save the link and fill in its details manually. Duplicate URLs do not overwrite existing items.
+## 收录与阅读
 
-Saved images support PNG, JPEG, GIF, and WebP: up to 24 per article, 2 MiB each, and 8 MiB total. Audio and video are not saved for offline use. Image downloads use validated public addresses; when local DNS returns a virtual address, the app may query the image domain through Google Public DNS over HTTPS.
+新增链接时，应用先解析 HTML，必要时使用后台内嵌浏览器；遇到持续的登录或验证要求时会显示窗口供用户处理。该浏览器使用数据目录下的独立会话，不读取 Edge 登录状态。网页仍可能无法提取；可以只保存链接并手工补充信息。重复收录不会覆盖已有收藏。
 
-Edit Markdown, annotate text, code and images, and review notes by article. Export Markdown with saved images or generate a PDF on Windows through WebView2, choosing the destination in the save dialog. Clearing local WebView storage removes remembered reading positions.
+文章图片支持 PNG、JPEG、GIF、WebP，每篇最多 24 张、每张不超过 2 MiB、合计不超过 8 MiB；无法保存的图片会提示。音频和视频不会离线保存。图片下载只连接经过校验的公网地址；本机 DNS 返回虚拟地址时，应用可能通过 Google 公共 DNS 的 HTTPS 接口查询图片域名。
 
-## AI, privacy, and backups
+阅读器支持修改 Markdown 正文、添加文字、代码和图片批注、查看按文章分组的笔记，以及导出 Markdown 或 PDF。导出时可选择保存位置；Markdown 包含保存的图片，Windows PDF 由 WebView2 生成。阅读位置保存在本机 WebView 存储中，清除该存储会丢失阅读位置。
 
-An OpenAI-compatible API URL, model, key, and custom system prompt are configurable; local Ollama does not require a key. Extraction still works without AI or when a request fails. Analysis sends the title, article H1/H2 headings, an opening text excerpt, and all existing tags within an estimated context budget, omitting image and link URLs from the article content; the complete article and images stay local. For Ollama, the active model context is preferred, with a conservative fallback when unavailable. Space is reserved for output, and context-limit errors trigger a smaller retry. If all tags and the system prompt cannot fit, the app asks for a larger context or a shorter prompt rather than silently omitting tags. If a local model exhausts its output on thinking without returning a result, a retry requests thinking to be disabled.
+## AI、隐私与备份
 
-The AI diagnostics popup is off by default and can be enabled in AI settings. Prompt and response details remain in memory for the current session and are cleared when diagnostics is disabled. A redacted local diagnostic log remains available without storing prompts, response bodies, or API keys.
+AI 设置支持 OpenAI 兼容的 API 地址、模型、密钥及自定义系统提示词；本机 Ollama 可不填写密钥。未配置或请求失败时仍可保存本地提取的内容。分析时会根据模型上下文预算发送网页标题、文章的 H1/H2 标题、开头正文片段及所有已有标签，移除正文中的图片、链接等资源地址；完整正文和图片仍保存在本地。Ollama 优先使用已加载模型的实际上下文长度，无法确定时采用保守默认值。程序会为输出保留空间，使用保守估算并在上下文超限时缩小内容重试；若全部标签和系统提示词无法放入上下文，会提示用户调整设置，不会静默丢弃标签。本地模型耗尽思考额度而未返回结果时会尝试关闭思考后重试。
 
-On first use after upgrading, the app moves legacy image payloads into `assets/<first two hash digits>/<SHA-256>`, verifies the files, and compacts the database. Baidu Netdisk and WebDAV each upload missing images before publishing the article snapshot. A restored library opens immediately after the articles are downloaded. Images are fetched as they enter the viewport and cached for offline use. Upgrade all devices sharing the cloud library.
+AI 诊断弹窗默认关闭，可在「AI 设置」中勾选启用；提示词与模型响应详情只保留在当前会话中，关闭诊断时清除。脱敏诊断日志继续保存在本机，不包含提示词、响应正文或 API Key。
 
-Local recovery snapshots reference the asset directory or the configured cloud provider. For a portable offline copy, use Export Backup to include one copy of every referenced image. Older full backups can still be restored. Removing an article preserves immutable image files for historical snapshots.
+云同步实际上传或还原前，应用会更新本地恢复文件 `backups/pagehub-cloud-sync-latest.sqlite3`。手动导出、云同步和本地恢复副本均保留 MCP 设置，排除 AI 配置和密钥。还原时保留本机的 AI 配置和密钥。stdio MCP 日志位于数据目录的 `logs/pagehub-mcp.log`，记录的 URL 省略查询参数和片段，但仍可能包含路径。
 
-Before a cloud upload or restore, the app replaces `backups/pagehub-cloud-sync-latest.sqlite3` with a local recovery copy. This copy includes AI and MCP settings and keys; manual exports exclude agent settings by default, with an option to include them. The stdio MCP log at `logs/pagehub-mcp.log` omits URL queries and fragments but can contain paths.
+升级后首次打开资料库时，应用会把旧库中的图片写入数据目录下的 `assets/<哈希前两位>/<SHA-256>`，校验后压实 SQLite。百度网盘和 WebDAV 各自只补传缺少的图片，再发布正文和图片索引。新设备先恢复文章，图片滚动到可见区域时下载并缓存，离线时可阅读正文和已缓存图片。使用同一云端资料库的设备都需要升级。
 
-## Project structure
+本地同步恢复文件依赖同目录树下的资源库或对应云盘。跨设备、离线归档请使用「导出备份」，导出的 ZIP 包含 `pagehub.db`、`pagehub.sync.json` 和 `assets/`，每张引用的图片只保存一份。旧版完整备份仍可还原。为保留历史快照引用的图片，删除文章只删除引用，已保存的资源文件继续保留。
 
-`src/` contains the desktop HTML, CSS, and JavaScript. `src-tauri/` is the Rust and Tauri project: `src/main.rs` starts and assembles the desktop application. `extension/` contains the browser extension, `skills/` the local capture skill, `tests/` the tests, and `website/` the product landing page.
+## 项目结构
 
-## License
+`src/` 存放桌面应用的 HTML、CSS 和 JavaScript；`src-tauri/` 是 Rust 和 Tauri 工程，其中 `src/main.rs` 是桌面启动入口。`extension/` 是浏览器扩展，`skills/` 是本地收录技能，`tests/` 存放测试，`website/` 是产品落地页。
+
+## 许可
 
 [Apache License 2.0](LICENSE)

@@ -1,5 +1,8 @@
 const STORAGE_KEY = 'column-widths';
 const DEFAULT_WIDTHS = { sidebar: 176, library: 400 };
+const MIN_SIDEBAR = 110;
+const MIN_LIBRARY = 240;
+const MIN_READER = 350;
 const clamp = (value, min, max) => Math.min(Math.max(value, min), Math.max(min, max));
 
 export function initColumnResize(workspace) {
@@ -18,16 +21,18 @@ export function initColumnResize(workspace) {
   function apply() {
     const available = workspace.clientWidth;
     const compact = window.matchMedia('(max-width: 1000px)').matches;
-    const sidebar = clamp(widths.sidebar, 110, available - (compact ? 180 : 420));
-    const library = clamp(widths.library, 200, available - sidebar - 220);
+    const sidebarMax = Math.max(MIN_SIDEBAR, available - MIN_READER - (compact ? 0 : MIN_LIBRARY));
+    const sidebar = clamp(widths.sidebar, MIN_SIDEBAR, sidebarMax);
+    const libraryMax = Math.max(MIN_LIBRARY, available - sidebar - MIN_READER);
+    const library = clamp(widths.library, MIN_LIBRARY, libraryMax);
     workspace.style.setProperty('--sidebar-width', `${sidebar}px`);
     workspace.style.setProperty('--library-width', `${library}px`);
     handles.sidebar.setAttribute('aria-valuenow', String(Math.round(sidebar)));
-    handles.sidebar.setAttribute('aria-valuemin', '110');
-    handles.sidebar.setAttribute('aria-valuemax', String(Math.max(110, available - (compact ? 180 : 420))));
+    handles.sidebar.setAttribute('aria-valuemin', String(MIN_SIDEBAR));
+    handles.sidebar.setAttribute('aria-valuemax', String(sidebarMax));
     handles.library.setAttribute('aria-valuenow', String(Math.round(library)));
-    handles.library.setAttribute('aria-valuemin', '200');
-    handles.library.setAttribute('aria-valuemax', String(Math.max(200, available - sidebar - 220)));
+    handles.library.setAttribute('aria-valuemin', String(MIN_LIBRARY));
+    handles.library.setAttribute('aria-valuemax', String(libraryMax));
     return { sidebar, library };
   }
 

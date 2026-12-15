@@ -137,9 +137,7 @@ nav a:hover {
 h1,
 h2,
 h3,
-p,
-dl,
-dd {
+p {
   margin: 0;
 }
 
@@ -204,44 +202,36 @@ dd {
 
 .app {
   display: grid;
-  grid-template-columns: 258px minmax(0, 1fr);
+  grid-template-columns: min(46%, 258px) minmax(0, 1fr);
   height: 430px;
 }
 
-/* 目录栏 */
-.app-list {
-  position: relative;
+.app-list,
+.app-reader {
+  display: grid;
+  grid-template-rows: 46px minmax(0, 1fr);
   min-width: 0;
+}
+
+.app-list {
   border-right: 1px solid var(--rule);
-  background: var(--paper);
-  overflow: hidden;
 }
 
-/* 列表底部渐隐，提示下面还有内容 */
-.app-list::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 40px;
-  background: linear-gradient(to bottom, rgba(252, 252, 249, 0), var(--paper) 88%);
-  pointer-events: none;
-}
-
-.app-list-head {
+.app-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 46px;
-  padding: 0 14px 0 18px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--rule);
+  font-size: 11px;
+  color: var(--ink-4);
 }
 
-.app-list-head strong {
+.app-bar strong {
   flex: none;
   font-size: 14px;
   font-weight: 600;
+  color: var(--ink);
 }
 
 .app-search {
@@ -278,85 +268,6 @@ dd {
   color: var(--ink-4);
 }
 
-.app-entry {
-  padding: 13px 14px 12px 18px;
-  border-bottom: 1px solid var(--rule-2);
-}
-
-.app-entry.is-current {
-  background: #f7f8f3;
-}
-
-.app-entry h4 {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1.45;
-  color: var(--ink);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.app-entry .meta {
-  margin-top: 5px;
-  font-size: 11px;
-  color: var(--ink-4);
-}
-
-.app-entry .sum {
-  margin-top: 6px;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--ink-2);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.app-entry .tags {
-  display: flex;
-  gap: 5px;
-  margin-top: 9px;
-}
-
-.app-entry .tags span {
-  padding: 2px 7px;
-  border: 1px solid var(--rule);
-  border-radius: 999px;
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--ink-2);
-}
-
-.app-entry .tags span.on {
-  border-color: var(--lime);
-  background: var(--lime-2);
-  color: var(--lime-ink);
-}
-
-/* 阅读区 */
-.app-reader {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  background: var(--paper);
-}
-
-.app-bar {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex: none;
-  height: 40px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--rule-2);
-  color: var(--ink-4);
-  font-size: 12px;
-}
-
 .app-bar .dots {
   margin-left: auto;
   display: flex;
@@ -375,16 +286,16 @@ dd {
 }
 
 .views {
+
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
-  padding: 10px 16px 0;
+  padding: 10px 12px 0;
 }
 
 .views button {
   min-height: 24px;
-  padding: 0 11px;
+  padding: 0 9px;
   border: 1px solid transparent;
   border-radius: 999px;
   background: transparent;
@@ -403,113 +314,74 @@ dd {
   color: var(--lime-ink);
 }
 
-.views span {
-  margin-left: auto;
-  font-size: 10.5px;
-  color: var(--ink-4);
+.app-reader {
+  grid-template-rows: 46px auto minmax(0, 1fr);
 }
 
-.app-body {
-  flex: 1;
-  min-height: 0;
-  overflow: hidden;
-  padding: 16px 22px 20px;
+.entries {
+  display: grid;
+  grid-template-rows: repeat(3, 1fr);
+  overflow: auto;
 }
 
-.app-body h2 {
-  font: 500 20px/1.35 var(--serif);
+.entries button {
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--rule-2);
+  padding: 12px 16px;
+  text-align: left;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.entries button:hover,
+.entries button[aria-pressed="true"] {
+  background: var(--band);
+}
+
+.entries button[aria-pressed="true"] {
+  box-shadow: inset 3px 0 var(--lime);
+}
+
+.entries button:focus-visible {
+  outline-offset: -3px;
+}
+
+.entries small {
+  display: block;
+  color: var(--ink-3);
+  margin: 4px 0;
+}
+
+.entries span {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.reading {
+  overflow: auto;
+  padding: 18px 16px;
+  font: 14px/1.85 var(--serif);
+  color: var(--ink-2);
+}
+
+.reading h2 {
+  font-size: 20px;
   color: var(--ink);
 }
 
-.app-body .byline {
-  margin-top: 10px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--rule);
-  font-size: 11px;
+.reading a {
+  font: 12px var(--sans);
   color: var(--ink-3);
 }
 
-.app-body p {
+.reading p {
   margin-top: 14px;
-  font: 400 12.5px/1.95 var(--serif);
-  color: var(--ink-2);
 }
 
-.app-body mark {
-  background: var(--lime-2);
-  color: inherit;
-  padding: 0 2px;
-}
-
-.app-body dl {
-  display: grid;
-  grid-template-columns: 3.6em 1fr;
-  gap: 6px 12px;
-  margin-top: 14px;
-  font-size: 12px;
-  line-height: 1.7;
-}
-
-/* 批注栏示意：编号 + 作者 + 正文 + 引文 */
-.app-body .note-list {
-  margin: 14px 0 0;
-  padding: 0;
-  list-style: none;
-}
-
-.app-body .note-list li {
-  padding: 12px 0;
-  border-top: 1px solid var(--rule);
-}
-
-.app-body .note-list li:first-child {
-  border-top: 0;
-  padding-top: 2px;
-}
-
-.app-body .note-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 0;
-  font-size: 11px;
-  color: var(--ink-4);
-}
-
-.app-body .note-head .num {
-  display: grid;
-  place-items: center;
-  width: 17px;
-  height: 17px;
-  border-radius: 50%;
-  background: var(--ink);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.app-body .note-text {
-  margin-top: 8px;
-  font: 400 12.5px/1.8 var(--sans);
-  color: var(--ink-2);
-}
-
-.app-body .note-quote {
-  margin: 8px 0 0;
-  padding: 7px 10px;
-  border-left: 2px solid var(--lime);
-  background: var(--band);
-  font-size: 11px;
-  line-height: 1.7;
-  color: var(--ink-3);
-}
-
-.app-body dt {
-  color: var(--ink-4);
-}
-
-.app-body dd {
-  color: var(--ink-2);
+.reading #notes {
+  padding-left: 12px;
+  border-left: 3px solid var(--lime);
 }
 
 /* ==========================================================================
@@ -639,7 +511,7 @@ footer span {
 
 @media (max-width: 1040px) {
   .app {
-    grid-template-columns: 220px minmax(0, 1fr);
+    grid-template-columns: min(46%, 220px) minmax(0, 1fr);
     height: 400px;
   }
 
@@ -711,7 +583,28 @@ footer span {
   }
 
   .app-list {
+    grid-template-rows: auto;
+    border: 0;
+  }
+
+  .app {
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .app-list .app-bar,
+  .entries small,
+  .entries span {
     display: none;
+  }
+
+  .entries {
+    grid-template: auto / repeat(3, 1fr);
+  }
+
+  .entries button {
+    padding: 12px 2px;
+    font-size: 12px;
+    text-align: center;
   }
 
   .chapters {

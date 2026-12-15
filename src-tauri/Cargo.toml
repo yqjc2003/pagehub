@@ -28,6 +28,8 @@ rmcp = { version = "3.12", features = ["transport-streamable-http-server", "tran
 uuid = { version = "1", features = ["v4"] }
 rfd = "0.15"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 webview2-com = "=0.39.1"
