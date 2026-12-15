@@ -1,4 +1,19 @@
 {
   "extensionName": { "message": "PageHub" },
-  "extensionDescription": { "message": "主动收录时读取当前页面并交给本机 PageHub 客户端处理；配置 AI 时页面内容可能发送给 AI 服务。" }
+  "extensionDescription": { "message": "点击图标或右键收录当前网页，保存到本机 PageHub 资料库。需安装 Windows 客户端。启用 AI 后，网页内容可能发送给所配置的 AI 服务。" },
+  "captureTitle": { "message": "收录当前网页" },
+  "captureMenu": { "message": "收录" },
+  "capturing": { "message": "正在收录…" },
+  "unsupported": { "message": "仅支持收录 HTTP(S) 网页。" },
+  "loading": { "message": "页面尚未加载完成，请稍后重试。" },
+  "verification": { "message": "请先完成登录或验证，返回目标页面后重试。" },
+  "deleted": { "message": "页面内容已被删除。" },
+  "urlChanged": { "message": "页面地址已改变，请重新收录。" },
+  "pageChanged": { "message": "页面状态已改变，请确认页面加载完成后重试。" },
+  "articleTooLarge": { "message": "浏览器正文超过 2 MB，请选择更具体的文章页面。" },
+  "tooLarge": { "message": "页面内容过大，无法收录。" },
+  "unavailable": { "message": "无法连接本机收录程序，请重新安装最新版 PageHub。" },
+  "failed": { "message": "收录失败。" },
+  "exists": { "message": "链接已收录。" },
+  "saved": { "message": "已保存到本地收藏。" }
 }

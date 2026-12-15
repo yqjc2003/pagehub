@@ -62,7 +62,7 @@
       }
     });
     const html = clone.outerHTML;
-    if (html.length > 2 * 1024 * 1024) return { error: '浏览器正文超过 2 MB，请选择更具体的文章页面。' };
+    if (html.length > 2 * 1024 * 1024) return { error: chrome.i18n.getMessage('articleTooLarge') };
     return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata };
   } catch { return null; }
 })()

@@ -299,7 +299,7 @@ dialog::backdrop { background: rgba(24, 36, 29, .35); }
 .dialog-head h2 { margin: 0 0 24px; font-size: 19px; }
 .fields { display: flex; align-items: end; gap: 16px; }
 .fields label { flex: 1; }
-.stack button[type="submit"], #export-extension, .fields button, .notes-section button[type="submit"] { padding: 10px 14px; color: white; background: #345b48; border: 1px solid #345b48; }
+.stack button[type="submit"], #open-edge-extension, .fields button, .notes-section button[type="submit"] { padding: 10px 14px; color: white; background: #345b48; border: 1px solid #345b48; }
 #fetch-models, #reset-ai-prompt { padding: 9px 13px; color: #345b48; background: transparent; border: 1px solid #a9bdb0; }
 #fetch-models:hover { background: color-mix(in srgb, var(--page-background), #78927f 10%); }
 .hint { margin: 0; font-size: 13px; line-height: 1.6; color: #78837b; }
@@ -315,6 +315,12 @@ dialog::backdrop { background: rgba(24, 36, 29, .35); }
 :is(#reader-settings-dialog, #ai-dialog, #mcp-dialog, #backup-dialog, #extension-dialog) > .dialog-head h2 { margin: 0; }
 :is(#reader-settings-dialog, #ai-dialog, #mcp-dialog, #backup-dialog, #extension-dialog) > :not(.dialog-head) { padding: 20px 28px 28px; }
 #extension-dialog .stack > p:not(.hint) { margin: 0; font-size: 14px; line-height: 1.6; }
+#extension-dialog .extension-brand { display: flex; align-items: center; gap: 14px; }
+#extension-dialog .hint { margin-top: 5px; font-size: 13px; color: var(--ink-2); }
+#extension-dialog details { border-top: 1px solid var(--rule); padding-top: 14px; font-size: 13px; }
+#extension-dialog summary { cursor: pointer; color: var(--ink-2); }
+#export-extension { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+#extension-status { overflow-wrap: anywhere; user-select: text; }
 #extension-status:empty { display: none; }
 .backup-providers { display: grid; gap: 0; min-width: 0; margin: 0; padding: 0; border: 1px solid #e1e9e3; overflow: hidden; }
 .backup-providers legend { margin: 0 0 9px; padding: 0 2px; color: #62766a; font-size: 13px; }
@@ -514,7 +520,8 @@ dialog, .tag-sort-panel, .library-settings-panel, .reader-operations-panel, .ann
 dialog::backdrop { background: rgba(30, 48, 49, .18); }
 input:not([type="checkbox"]):not([type="radio"]), textarea, select { border-radius: 5px; }
 button, summary { border-radius: 5px; }
-.stack button[type="submit"], #export-extension, .fields button, .notes-section button[type="submit"] { background: var(--ink); border-color: var(--ink); border-radius: 5px; }
+.stack button[type="submit"], #open-edge-extension, .fields button, .notes-section button[type="submit"] { background: var(--ink); border-color: var(--ink); border-radius: 5px; }
+#open-edge-extension:hover { background: var(--ink-2); }
 
 /* 静墨设计稿：三栏骨架与目录。 */
 :root { --paper: #fcfcf9; --rule-2: #eef0ec; --ink-4: #9aa49f; --lime-2: #eef3c6; --lime-ink: #5c6b25; --page-background: var(--paper); }

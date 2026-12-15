@@ -16,10 +16,7 @@ jobs:
 
       - name: Package browser extension
         shell: pwsh
-        run: |
-          $archive = Join-Path $env:GITHUB_WORKSPACE 'pagehub-extension.zip'
-          $files = @('manifest.json', 'background.js', 'capture-page.js', 'prepare-page.js', 'icon16.png', 'icon48.png', 'icon128.png') | ForEach-Object { Join-Path 'extension' $_ }
-          Compress-Archive -Path $files -DestinationPath $archive -Force
+        run: ./scripts/pack-extension.ps1 -OutFile pagehub-extension.zip -KeepKey
 
       - name: Publish release asset
         shell: pwsh

@@ -46,7 +46,9 @@ Connect an MCP client using Streamable HTTP at `http://127.0.0.1:46917/mcp`. The
 
 For stdio clients, copy the generated `mcpServers` configuration from **Settings → MCP settings**. The client starts `pagehub-mcp.exe` on demand; it accesses the local database directly and does not require the desktop app or HTTP service to be running. Copy the configuration again after updating the app.
 
-The [PageHub Skill](skills/pagehub/SKILL.md) sends URLs to the running client. On Windows, install it for the current user with `pnpm skill:install`. The [browser extension](extension/) uses Native Messaging to start the local capture program on demand; the desktop app and MCP service do not need to be running. Install the Windows app, then load the extension unpacked. The installer registers the native host for the current user in Chrome and Edge. Captures use the current browser page, with a 32 MiB message limit.
+The [PageHub Skill](skills/pagehub/SKILL.md) sends URLs to the running client. On Windows, install it for the current user with `pnpm skill:install`.
+
+Run the PageHub 1.0.1 or later Windows installer, then get the extension from [Microsoft Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk). Older installations also need this update to authorize the store extension. Chrome users can export the unpacked extension ZIP from 设置 → 浏览器插件 → Chrome 或手动安装 in the Chinese desktop app. Click the toolbar icon or right-click the page and select “Save to PageHub”. Native Messaging starts the local capture program on demand, so the desktop app and MCP service can stay closed. Messages are limited to 32 MiB.
 
 ## Data and limitations
 

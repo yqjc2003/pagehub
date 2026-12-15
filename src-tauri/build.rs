@@ -4,6 +4,8 @@ fn main() {
     // Bundle only runtime files, never signing keys or previously generated archives.
     let files = [
         "manifest.json",
+        "_locales/zh_CN/messages.json",
+        "_locales/en_US/messages.json",
         "background.js",
         "capture-page.js",
         "prepare-page.js",

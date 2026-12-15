@@ -214,7 +214,20 @@
 </dialog>
 <dialog id="extension-dialog" aria-labelledby="extension-heading">
   <div class="dialog-head"><h2 id="extension-heading">浏览器插件</h2><button id="close-extension" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <div class="stack"><p>在 Chrome 或 Edge 中点击插件图标，或在网页右键菜单选择“收录”，即可将当前网页交给 PageHub。</p><p class="hint">插件调用本机收录程序，无需启动客户端或启用 MCP 服务。首次使用前请安装最新版 PageHub。</p><p class="hint">下载 ZIP 后解压到固定文件夹。在 Edge 打开 edge://extensions，或在 Chrome 打开 chrome://extensions，开启开发者模式，点击“加载解压缩的扩展”，选择包含 manifest.json 的文件夹。安装后请保留该文件夹，并可将插件固定到工具栏。</p><div><button id="export-extension" type="button">下载 ZIP 插件包</button></div><p id="extension-status" role="status"></p></div>
+  <div class="stack">
+    <div class="extension-brand">
+      <img src="pagehub.svg" alt="" width="44" height="44">
+      <div><strong>PageHub 网页收录</strong><p class="hint">在 Microsoft Edge 加载项商店点击“获取”，确认添加扩展。</p></div>
+    </div>
+    <div><button id="open-edge-extension" type="button">用 Microsoft Edge 打开商店 ↗</button></div>
+    <p>安装后，点击工具栏的 PageHub 图标，或在网页空白处右键选择“收录”，即可把当前网页保存到本机资料库。无需保持客户端运行或开启 MCP 服务。</p>
+    <details>
+      <summary>Chrome 或手动安装</summary>
+      <p class="hint">将 ZIP 解压到固定文件夹。在 Chrome 打开 chrome://extensions，或在 Edge 打开 edge://extensions。开启开发者模式，选择“加载解压缩的扩展”，选中包含 manifest.json 的文件夹并保留它。</p>
+      <button id="export-extension" class="text-button" type="button">保存 ZIP 插件包</button>
+    </details>
+    <p id="extension-status" role="status"></p>
+  </div>
 </dialog>
 <dialog id="reader-settings-dialog" aria-labelledby="reader-settings-heading">
   <div class="dialog-head"><h2 id="reader-settings-heading">阅读设置</h2><button id="close-reader-settings" class="text-button" type="button" aria-label="关闭">✕</button></div>

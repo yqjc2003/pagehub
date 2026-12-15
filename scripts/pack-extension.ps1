@@ -43,7 +43,7 @@ $runtime = @(
   'icon48.png',
   'icon128.png'
 )
-$locales = Get-ChildItem (Join-Path $source '_locales') -Recurse -File -ErrorAction SilentlyContinue |
+$locales = Get-ChildItem (Join-Path $source '_locales/*/messages.json') -File |
   ForEach-Object { $_.FullName.Substring($source.Length + 1).Replace('\', '/') }
 
 foreach ($name in $runtime) {
@@ -51,7 +51,7 @@ foreach ($name in $runtime) {
 }
 
 $manifestPath = Join-Path $source 'manifest.json'
-$manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+$manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $manifest.version
 if ($version -notmatch '^\d+(\.\d+){0,3}$') { throw "Manifest version is not a valid Chrome version: $version" }
 if ($manifest.manifest_version -ne 3) { throw 'Only Manifest V3 is accepted by the Chrome Web Store.' }
@@ -61,9 +61,17 @@ $allowedPermissions = @('activeTab', 'contextMenus', 'scripting', 'nativeMessagi
 $unexpected = @($manifest.permissions | Where-Object { $_ -notin $allowedPermissions })
 if ($unexpected.Count) { Write-Warning "Permissions outside the documented set: $($unexpected -join ', ')" }
 
-$desktopVersion = (Get-Content (Join-Path $root 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
-if ($desktopVersion -ne $version) {
-  Write-Warning "Extension version $version differs from desktop version $desktopVersion; bump the extension before each store upload."
+# Edge detects listing languages from the localized manifest fields.
+if ("_locales/$($manifest.default_locale)/messages.json" -cnotin $locales) {
+  throw 'Missing default locale catalog.'
+}
+foreach ($field in @($manifest.name, $manifest.description, $manifest.action.default_title)) {
+  if ($field -cnotmatch '^__MSG_(\w+)__$') { throw "Expected a localized manifest field: $field" }
+  $key = $Matches[1]
+  foreach ($relative in $locales) {
+    $catalog = Get-Content (Join-Path $source $relative) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $catalog.$key.message) { throw "Missing $key in $relative" }
+  }
 }
 
 # The "key" field only pins the ID of unpacked builds. Store uploads must omit it.
@@ -139,5 +147,4 @@ Write-Host ''
 Write-Host "Wrote $OutFile ($size bytes, version $version)"
 $entries | ForEach-Object { Write-Host "  $_" }
 Write-Host ''
-Write-Host 'Next: upload this ZIP in the Chrome Web Store developer dashboard, then read the'
-Write-Host 'store-assigned extension ID and add it to allowed_origins in src-tauri/installer-hooks.nsh.'
+if (-not $KeepKey) { Write-Host 'Upload this ZIP to the existing extension in Edge Partner Center or Chrome Web Store.' }

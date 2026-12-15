@@ -1,0 +1,7 @@
+Save the page you are reading in Microsoft Edge to your local PageHub library. Click the PageHub toolbar icon or right-click an empty part of the page and choose “Save to PageHub”. Hover over the icon to check the result.
+
+Run the PageHub 1.0.1 or later Windows installer on the same computer before using the extension. The desktop app and some messages from the local capture program are in Simplified Chinese. Once installed, the desktop window can stay closed. No MCP service is required.
+
+Open the desktop app to read saved text and images offline, find articles by tag or keyword, annotate passages, and return to the original site. Some pages can only be saved as links or partial articles. If a site requires sign-in or verification, complete it and let the page load before saving. Saving the same URL again does not overwrite the existing item.
+
+The extension reads the current page URL, title, content and related metadata only when you choose to save it. It sends that data to PageHub through Native Messaging. If you enable AI analysis, page content may be sent to your configured AI provider. Optional backup and sync features transfer data to the services you select.

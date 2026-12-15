@@ -46,7 +46,9 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。服务
 
 也可以使用 stdio 接入：打开「设置 → MCP 设置」，复制其中生成的 `mcpServers` 配置，客户端会按需启动 `pagehub-mcp.exe`。它直接访问本地数据，不需要运行 PageHub 或启用 HTTP 服务；更新应用后请重新复制配置。
 
-[PageHub Skill](skills/pagehub/SKILL.md) 可将网址交给正在运行的客户端。Windows 下执行 `pnpm skill:install` 可为当前用户安装 Skill。[浏览器扩展](extension/)通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。安装 Windows 安装包后，以未打包扩展方式加载；安装程序会为当前用户注册 Chrome 和 Edge 的本机程序。插件使用当前浏览器页面的内容，消息上限为 32 MiB。
+[PageHub Skill](skills/pagehub/SKILL.md) 可将网址交给正在运行的客户端。Windows 下执行 `pnpm skill:install` 可为当前用户安装 Skill。
+
+请先运行 PageHub 1.0.1 或更高版本的 Windows 安装程序，再用 Edge 从 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk) 获取扩展。升级旧版客户端时也需要运行安装程序，以便注册商店版的本机通信权限。Chrome 用户可在「设置 → 浏览器插件 → Chrome 或手动安装」中导出 ZIP。点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
 
 ## 数据与限制
 

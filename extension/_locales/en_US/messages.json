@@ -1,0 +1,19 @@
+{
+  "extensionName": { "message": "PageHub" },
+  "extensionDescription": { "message": "Save the current page to PageHub for Windows (Chinese UI). Configured AI services may receive page content." },
+  "captureTitle": { "message": "Save this page" },
+  "captureMenu": { "message": "Save to PageHub" },
+  "capturing": { "message": "Saving…" },
+  "unsupported": { "message": "Only HTTP and HTTPS pages are supported." },
+  "loading": { "message": "Wait for the page to load and try again." },
+  "verification": { "message": "Sign in or complete verification, then return to the page and try again." },
+  "deleted": { "message": "This content has been removed." },
+  "urlChanged": { "message": "The page URL changed. Please try again." },
+  "pageChanged": { "message": "The page changed. Wait for it to load and try again." },
+  "articleTooLarge": { "message": "Page content exceeds 2 MB. Try saving an individual article." },
+  "tooLarge": { "message": "The page is too large to save." },
+  "unavailable": { "message": "Cannot connect to PageHub. Please install the latest PageHub for Windows." },
+  "failed": { "message": "Could not save the page." },
+  "exists": { "message": "This page is already in your library." },
+  "saved": { "message": "Saved to your local library." }
+}

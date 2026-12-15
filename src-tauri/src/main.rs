@@ -1578,6 +1578,17 @@ fn replace_reader_source_in_db(
 }
 
 #[tauri::command]
+fn open_edge_extension() -> Result<(), String> {
+    const STORE_URL: &str =
+        "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk";
+    #[cfg(windows)]
+    let opened = open::with_detached(STORE_URL, "msedge.exe");
+    #[cfg(not(windows))]
+    let opened = open::that_detached(STORE_URL);
+    opened.map_err(|_| format!("无法打开 Microsoft Edge，请复制链接到 Edge 中访问：{STORE_URL}"))
+}
+
+#[tauri::command]
 fn open_original(url: String) -> Result<(), String> {
     let parsed = Url::parse(&url).map_err(|_| "网址无效".to_string())?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
@@ -1948,6 +1959,7 @@ fn main() {
             export_backup,
             restore_backup,
             export_browser_extension,
+            open_edge_extension,
             export_markdown,
             export_pdf,
             list_items,

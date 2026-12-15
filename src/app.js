@@ -344,17 +344,26 @@ const webdavInit = invoke('webdav_config').then((config) => {
   document.querySelector('#webdav-mode').value = config.mode;
   webdavReady = config.configured; updateBackupProvider();
 }).catch((error) => { document.querySelector('#webdav-status').textContent = `读取配置失败：${error}`; });
+const extensionStatus = document.querySelector('#extension-status');
 document.querySelector('#open-extension').addEventListener('click', () => {
   document.querySelector('#settings-menu').open = false;
+  extensionStatus.textContent = '';
+  document.querySelector('#extension-dialog details').open = false;
   document.querySelector('#extension-dialog').showModal();
 });
 document.querySelector('#close-extension').addEventListener('click', () => document.querySelector('#extension-dialog').close());
-async function exportExtension(format) {
-  const status = document.querySelector('#extension-status');
-  try { const path = await invoke('export_browser_extension', { format }); if (path) status.textContent = `插件包已保存：${path}`; }
-  catch (error) { status.textContent = `导出失败：${error}`; }
-}
-document.querySelector('#export-extension').addEventListener('click', () => exportExtension('zip'));
+document.querySelector('#open-edge-extension').addEventListener('click', async () => {
+  extensionStatus.textContent = '';
+  try { await invoke('open_edge_extension'); }
+  catch (error) { extensionStatus.textContent = String(error); }
+});
+document.querySelector('#export-extension').addEventListener('click', async () => {
+  extensionStatus.textContent = '';
+  try {
+    const path = await invoke('export_browser_extension', { format: 'zip' });
+    if (path) extensionStatus.textContent = `插件包已保存：${path}`;
+  } catch (error) { extensionStatus.textContent = `导出失败：${error}`; }
+});
 function snapshotLocalStorage() {
   const snapshot = {};
   for (let i = 0; i < localStorage.length; i++) {
