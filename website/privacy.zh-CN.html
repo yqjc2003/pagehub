@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>隐私政策 — PageHub</title>
+  <meta name="description" content="了解 PageHub 的 Microsoft Edge 扩展和 Windows 客户端如何在本机保存网页、何时连接外部服务，以及如何管理和删除你的数据。">
+  <meta name="theme-color" content="#fcfcf9">
+  <link rel="alternate" hreflang="en" href="privacy.html?lang=en">
+  <link rel="alternate" hreflang="zh-Hans" href="privacy.zh-CN.html">
+  <link rel="alternate" hreflang="x-default" href="privacy.html">
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="privacy.css">
+</head>
+<body id="top">
+  <header class="mast wrap">
+    <a class="brand" href="index.html" aria-label="PageHub 首页"><img src="icon.png" width="36" height="36" alt="">PageHub</a>
+    <nav class="languages" aria-label="语言">
+      <a href="privacy.html?lang=en" lang="en" hreflang="en">English</a>
+      <span aria-current="page">简体中文</span>
+    </nav>
+  </header>
+  <main class="policy wrap">
+    <h1>隐私政策</h1>
+    <p class="updated">更新于 <time datetime="2026-12-16">2026 年 12 月 16 日</time></p>
+    <div class="overview">
+      <p><strong>你的资料库保存在自己的设备上。</strong>PageHub 的 Microsoft Edge 扩展和 Windows 客户端不会将你收藏的网页、笔记或阅读记录发送给 PageHub 开发者。使用 PageHub 无需注册账号。</p>
+      <p>PageHub 不出售你的数据，不将其用于广告，也不向开发者发送使用行为统计。是否连接 AI 服务、云存储或其他工具，由你决定。</p>
+    </div>
+
+    <section id="capture">
+      <h2>Edge 扩展会读取哪些信息</h2>
+      <p>当你点击 PageHub 图标或在右键菜单中选择「收录」时，扩展会读取当前网页的完整网址、标题、正文、HTML、链接、图片地址和页面元数据。为了加载更多内容，扩展可能会滚动页面。登录后才能看到的内容和网址中的查询参数都可能含有个人信息，请在收录前确认你愿意保存这些内容。</p>
+      <p>这就是 Edge 加载项商店隐私声明中「网站内容」（Website content）所指的数据。扩展将你选择的网页交给同一台电脑上的 PageHub 程序处理。它不会扫描浏览历史，也不会在你浏览时自动收录网页。</p>
+      <p>扩展使用 <code>activeTab</code> 访问当前标签页，使用 <code>scripting</code> 提取网页内容，使用 <code>contextMenus</code> 提供右键收录入口，使用 <code>nativeMessaging</code> 与本机程序通信。扩展不运行远程代码。</p>
+    </section>
+
+    <section id="storage">
+      <h2>哪些数据保存在电脑上</h2>
+      <p>客户端将文章、网址、标签、笔记及已下载的图片保存在本机资料库。Windows 上的默认目录为 <code>%LOCALAPPDATA%\tech.sxyicheng.pagehub\library</code>。内嵌浏览器会保存阅读位置，也可能保留你在其中登录网站的会话。这些会话与 Edge 相互独立。</p>
+      <p>本地文件可能包含 API 密钥、同步凭据和诊断日志。日志中可能留有部分网页地址。能访问这些文件的人也可能读取其中的内容，请保护好 Windows 账号，避免分享应用数据目录。</p>
+    </section>
+
+    <section id="network">
+      <h2>什么时候会连接其他服务</h2>
+      <p><strong>访问网页和下载图片。</strong>加载网页、下载图片或批量导入列表时，客户端可能访问来源网站、图片服务器或相关平台的接口。对方可收到你的 IP 地址及所请求的资源地址。如果本地代理为图片域名返回虚拟地址，客户端可能通过 Google 公共 DNS 查询该域名。</p>
+      <p><strong>AI 分析。</strong>配置模型后，客户端在收录网页时可能自动将你的提示词、网页标题、文章小标题、正文和已有标签发送给你选择的本地或远程 AI 服务，用于生成摘要、推荐标签或整理排版。较短的文章可能会发送全文。</p>
+      <p><strong>云端同步。</strong>连接 WebDAV 或百度网盘后，客户端会使用你的凭据，按设置传输资料库数据库、图片和同步记录。自动同步可在启动时及之后每小时运行。手动同步也可能包括已关闭自动同步的位置。</p>
+      <p><strong>连接其他工具。</strong>通过模型上下文协议（MCP）接入的工具可以收录链接、搜索资料库和读取标签。本机 HTTP 服务默认关闭，开启后，电脑上的其他程序无需密钥即可调用。配置为通过标准输入输出连接 PageHub 的工具也能独立启动本机程序。</p>
+      <p>PageHub 直接连接你选择的服务，资料库数据不会经过 PageHub 开发者运营的服务器。连接前，请先了解各服务提供方的隐私政策和数据保留设置。</p>
+    </section>
+
+    <section id="controls">
+      <h2>如何查看、导出和删除数据</h2>
+      <p>你可以在 Windows 客户端中查看、编辑或删除收藏，将单篇文章导出为 Markdown 或 PDF，也可以导出 ZIP 备份。当前版本生成的 ZIP 备份和云端快照包含资料库数据及 MCP 设置，不包含 AI 配置和 API 密钥。请妥善保管备份文件。</p>
+      <p>删除收藏后，该条目会从当前资料库移除。为供旧快照使用，图片文件可能继续保留。卸载扩展不会删除桌面客户端的资料库。本机数据会保留到你主动移除为止。</p>
+      <p>若要停止向某个云端位置传输数据，请在「备份与同步」中移除该位置。若要停用远程 AI 服务，可以切换至本地模型，或从本机的 <code>.env.local</code> 文件中移除已保存的 API 密钥。仅将设置中的密钥输入框留空会保留原密钥。对于不再使用的工具，请断开连接。</p>
+      <p>若要清除所有副本，还需检查应用数据目录、内嵌浏览器存储、恢复文件、导出文件、其他设备及云端备份。远端副本可能需要在相应服务中另行删除。</p>
+    </section>
+
+    <section id="contact">
+      <h2>网站访问、联系与更新</h2>
+      <p>隐私政策页面在你的设备上判断浏览器语言偏好，不使用 Cookie 保存语言选择。为提供网页，网站托管服务商 Vercel 会接收常规网络请求，其中包括你的 IP 地址和请求的页面地址。详情见 <a href="https://vercel.com/legal/privacy-notice">Vercel 隐私声明</a>。</p>
+      <p>如有疑问，请通过 <a href="https://github.com/yqjc2003/pagehub/issues">GitHub Issues</a> 联系开发者。提交的内容会公开显示，请勿附上私人网址、文章正文、密钥或备份文件。你也可以<a href="https://github.com/yqjc2003/pagehub">查阅源代码</a>。数据处理方式发生变化时，我们会更新本政策及页面日期。</p>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a href="index.html">返回 PageHub 首页</a>
+    <a href="#top">回到顶部 ↑</a>
+  </footer>
+</body>
+</html>
