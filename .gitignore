@@ -25,6 +25,13 @@ coverage/
 src-tauri/target/
 src-tauri/gen/
 
+# Local builds and release packages
+/dist/
+/extension/*.zip
+/extension/*.crx
+/pagehub-extension.zip
+/pagehub.zip
+
 # Browser extension signing key (keep private)
 extension/*.pem
 
