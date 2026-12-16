@@ -1,6 +1,11 @@
+use crate::onedrive::auth::Account;
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
+
+// Image downloads can rotate tokens even while a sync is in progress.
+// Writers take this lock last, never the sync lock from a token refresh.
+pub(super) static CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Location {
@@ -9,10 +14,31 @@ pub struct Location {
     pub enabled: bool,
     pub mode: String,
     pub dav: Option<Config>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onedrive: Option<Account>,
     token: Option<String>,
     expires_at: i64,
 }
 impl Location {
+    fn provider(&self) -> &'static str {
+        if self.dav.is_some() {
+            "webdav"
+        } else if self.onedrive.is_some() {
+            "onedrive"
+        } else {
+            "baidu"
+        }
+    }
+
+    fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id":self.id,"name":self.name,"enabled":self.enabled,"mode":self.mode,
+            "provider": self.provider(),
+            "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
+            "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
+            "expired": self.provider()=="baidu" && self.token().is_err()
+        })
+    }
     pub fn token(&self) -> Result<&str, String> {
         self.token
             .as_deref()
@@ -37,6 +63,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             name: "WebDAV".into(),
             mode: dav.mode.clone(),
             dav: Some(dav),
+            onedrive: None,
             enabled: false,
             token: None,
             expires_at: 0,
@@ -52,6 +79,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             name: "百度网盘".into(),
             mode: "bidirectional".into(),
             dav: None,
+            onedrive: None,
             enabled: false,
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
@@ -59,7 +87,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
     }
     Ok(items)
 }
-fn save(dir: &Path, items: &[Location]) -> Result<(), String> {
+pub(super) fn save(dir: &Path, items: &[Location]) -> Result<(), String> {
     let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let bytes = serde_json::to_vec(items).map_err(|e| e.to_string())?;
     fs::write(&tmp, bytes)
@@ -75,6 +103,7 @@ pub async fn cloud_locations(
     legacy: HashMap<String, String>,
 ) -> Result<Vec<serde_json::Value>, String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let _config = CONFIG_LOCK.lock().await;
     let dir = crate::data_dir(&app)?;
     let mut items = load(&dir)?;
     if !dir.join(FILE).exists() {
@@ -95,7 +124,7 @@ pub async fn cloud_locations(
         });
         save(&dir, &items)?;
     }
-    Ok(items.iter().map(|i|serde_json::json!({"id":i.id,"name":i.name,"enabled":i.enabled,"mode":i.mode,"dav":i.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),"expired":i.dav.is_none() && i.token().is_err()})).collect())
+    Ok(items.iter().map(Location::summary).collect())
 }
 #[derive(Deserialize)]
 pub struct Edit {
@@ -108,6 +137,7 @@ fn upsert(
     items: &mut Vec<Location>,
     edit: Edit,
     dav: Option<Config>,
+    onedrive: Option<Account>,
     token: Option<String>,
     expires_at: i64,
 ) -> Result<(), String> {
@@ -125,6 +155,7 @@ fn upsert(
         enabled: edit.enabled,
         mode: edit.mode,
         dav,
+        onedrive,
         token,
         expires_at,
     };
@@ -133,7 +164,11 @@ fn upsert(
             && (i.name == item.name
                 || match (&i.dav, &item.dav) {
                     (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
-                    (None, None) => i.token == item.token,
+                    (None, None) => match (&i.onedrive, &item.onedrive) {
+                        (Some(a), Some(b)) => a.root_id == b.root_id,
+                        (None, None) => i.token == item.token,
+                        _ => false,
+                    },
                     _ => false,
                 })
     }) {
@@ -142,8 +177,16 @@ fn upsert(
     if let Some(id) = edit.id {
         let old = items
             .iter_mut()
-            .find(|i| i.id == id && i.dav.is_some() == item.dav.is_some())
+            .find(|i| i.id == id && i.provider() == item.provider())
             .ok_or("位置不存在")?;
+        if old
+            .onedrive
+            .as_ref()
+            .zip(item.onedrive.as_ref())
+            .is_some_and(|(a, b)| a.root_id != b.root_id)
+        {
+            return Err("此位置已绑定其他 OneDrive 文件夹，请重新选择原账号或添加新位置".into());
+        }
         *old = item;
     } else {
         items.push(item)
@@ -154,8 +197,18 @@ pub fn authorized(dir: &Path, edit: Edit, token: String, expires: i64) -> Result
     let _guard = crate::CLOUD_SYNC_LOCK
         .try_lock()
         .map_err(|_| "正在同步，请稍后重新授权")?;
+    let _config = CONFIG_LOCK
+        .try_lock()
+        .map_err(|_| "正在更新授权，请稍后重试")?;
     let mut items = load(dir)?;
-    upsert(&mut items, edit, None, Some(token), expires)?;
+    upsert(&mut items, edit, None, None, Some(token), expires)?;
+    save(dir, &items)
+}
+pub async fn connect_onedrive(dir: &Path, edit: Edit, account: Account) -> Result<(), String> {
+    let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let _config = CONFIG_LOCK.lock().await;
+    let mut items = load(dir)?;
+    upsert(&mut items, edit, None, Some(account), None, 0)?;
     save(dir, &items)
 }
 #[tauri::command]
@@ -165,6 +218,7 @@ pub async fn cloud_save(
     mut dav: Option<Config>,
 ) -> Result<(), String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let _config = CONFIG_LOCK.lock().await;
     let dir = crate::data_dir(&app)?;
     let mut items = load(&dir)?;
     let old = items
@@ -174,10 +228,17 @@ pub async fn cloud_save(
     if let Some(d) = &mut dav {
         d.mode = edit.mode.clone();
         crate::webdav::validate(d, old.as_ref().and_then(|i| i.dav.as_ref())).await?;
-        upsert(&mut items, edit, dav, None, 0)?;
+        upsert(&mut items, edit, dav, None, None, 0)?;
     } else {
         let old = old.ok_or("请先授权")?;
-        upsert(&mut items, edit, None, old.token, old.expires_at)?;
+        upsert(
+            &mut items,
+            edit,
+            None,
+            old.onedrive,
+            old.token,
+            old.expires_at,
+        )?;
     }
     save(&dir, &items)
 }
@@ -197,6 +258,7 @@ fn change(items: &mut Vec<Location>, id: &str, remove: bool) -> Result<(), Strin
 #[tauri::command]
 pub async fn cloud_change(app: tauri::AppHandle, id: String, remove: bool) -> Result<(), String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let _config = CONFIG_LOCK.lock().await;
     let dir = crate::data_dir(&app)?;
     let mut items = load(&dir)?;
     change(&mut items, &id, remove)?;
@@ -217,6 +279,8 @@ async fn sync(
     if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, expected).await
+    } else if item.onedrive.is_some() {
+        crate::onedrive::sync(app, storage, &item.id, mode, expected).await
     } else {
         crate::baidu_auth::sync(
             app.clone(),
@@ -270,6 +334,79 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    #[test]
+    fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{
+            "id":"baidu","name":"百度网盘","enabled":true,"mode":"pull",
+            "dav":null,"token":"baidu-secret","expires_at":0
+        }]))
+        .unwrap();
+        assert_eq!(items[0].summary()["provider"], "baidu");
+        let edit = |id: Option<String>, name: &str| Edit {
+            id,
+            name: name.into(),
+            enabled: true,
+            mode: "push".into(),
+        };
+        let account = |root: &str| {
+            Some(Account {
+                client_id: "client".into(),
+                root_id: root.into(),
+                protected: "encrypted-secret".into(),
+            })
+        };
+        upsert(
+            &mut items,
+            edit(None, "OneDrive"),
+            None,
+            account("folder"),
+            None,
+            0,
+        )
+        .unwrap();
+        let id = Some(items[1].id.clone());
+        assert!(upsert(
+            &mut items,
+            edit(None, "重复"),
+            None,
+            account("folder"),
+            None,
+            0
+        )
+        .is_err());
+        assert!(upsert(
+            &mut items,
+            edit(id.clone(), "切换"),
+            None,
+            account("other"),
+            None,
+            0
+        )
+        .is_err());
+        assert!(upsert(
+            &mut items,
+            edit(id.clone(), "切换"),
+            None,
+            None,
+            Some("token".into()),
+            0
+        )
+        .is_err());
+        upsert(
+            &mut items,
+            edit(id, "微软"),
+            None,
+            account("folder"),
+            None,
+            0,
+        )
+        .unwrap();
+        assert_eq!(items[1].summary()["provider"], "onedrive");
+        assert_eq!(items[1].summary()["expired"], false);
+        assert!(!items
+            .iter()
+            .any(|i| i.summary().to_string().contains("secret")));
+    }
     async fn dav(
         State(state): State<Files>,
         method: Method,
@@ -301,7 +438,11 @@ mod tests {
                 let conn = db().unwrap();
                 crate::initialize_database(&conn).unwrap();
                 crate::image_store::insert(&conn, 1, &image).unwrap();
-                conn.execute("INSERT INTO settings VALUES ('ai_system_prompt','device-only-prompt')", []).unwrap();
+                conn.execute(
+                    "INSERT INTO settings VALUES ('ai_system_prompt','device-only-prompt')",
+                    [],
+                )
+                .unwrap();
                 conn.execute("UPDATE sync_clock SET updated_ms=100", [])
                     .unwrap();
             }
@@ -329,6 +470,7 @@ mod tests {
                     },
                     Some(config.clone()),
                     None,
+                    None,
                     0,
                 )
                 .unwrap();
@@ -348,7 +490,9 @@ mod tests {
                     serde_json::from_slice(&map[&format!("{base}/pagehub.sync.json")]).unwrap();
                 assert_eq!(clock["updated_ms"], 100);
                 let marker = b"device-only-prompt";
-                assert!(!map[&format!("{base}/pagehub.db")].windows(marker.len()).any(|w| w == marker));
+                assert!(!map[&format!("{base}/pagehub.db")]
+                    .windows(marker.len())
+                    .any(|w| w == marker));
                 assert_eq!(
                     clock["database_size"],
                     map[&format!("{base}/pagehub.db")].len()
@@ -380,7 +524,16 @@ mod tests {
                     .unwrap(),
                 100
             );
-            assert_eq!(db().unwrap().query_row("SELECT value FROM settings WHERE key='ai_system_prompt'", [], |r| r.get::<_,String>(0)).unwrap(), "device-only-prompt");
+            assert_eq!(
+                db().unwrap()
+                    .query_row(
+                        "SELECT value FROM settings WHERE key='ai_system_prompt'",
+                        [],
+                        |r| r.get::<_, String>(0)
+                    )
+                    .unwrap(),
+                "device-only-prompt"
+            );
             assert_eq!(
                 crate::image_store::refs(&db().unwrap(), Some(1)).unwrap()[0]
                     .bytes(&dir)

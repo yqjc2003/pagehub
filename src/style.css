@@ -131,6 +131,7 @@ body.reader-fullscreen .column-resizer { display: none; }
 .item-kind-icon { flex: none; width: 15px; height: 15px; fill: none; stroke: #71877a; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .item p { margin: 7px 0 0; font-size: 13px; line-height: 1.6; color: #5e6d63; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .item p:empty { display: none; }
+.item mark { background: color-mix(in srgb, #dfb33c 35%, transparent); color: inherit; border-radius: 2px; }
 .item-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; margin-top: 9px; }
 .item-tags { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; }
 .item-tag { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 7px; border: 0; background: color-mix(in srgb, var(--page-background), #99b19f 18%); color: #52665a; font-size: 11px; line-height: 1.4; }
@@ -776,6 +777,7 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 #location-editor .backup-actions { gap: 13px; }
 #webdav-options { font-size: 12.5px; color: var(--ink-2); }
 #webdav-options .hint { margin-top: 5px; }
+#onedrive-config .hint { margin-top: 6px; }
 #bookmark-file::file-selector-button { padding: 4px 10px; margin-right: 10px; background: var(--inset); color: var(--ink); border: 0; border-radius: 5px; cursor: pointer; }
 .backup-help summary, .mcp-transport summary { cursor: pointer; }
 .backup-help[open] > *, .mcp-transport[open] > * + * { margin-top: 10px; }

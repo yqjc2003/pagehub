@@ -1,5 +1,5 @@
 export function isBackupProvider(value) {
-  return value === 'manual' || value === 'baidu' || value === 'webdav';
+  return value === 'manual' || value === 'baidu' || value === 'onedrive' || value === 'webdav';
 }
 
 export function initialBackupProvider(saved, connected) {
@@ -7,5 +7,5 @@ export function initialBackupProvider(saved, connected) {
 }
 
 export function canSyncBackup(provider, connected, running) {
-  return provider === 'baidu' && connected && !running;
+  return isBackupProvider(provider) && provider !== 'manual' && connected && !running;
 }

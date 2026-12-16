@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{heading}} · PageHub</title>
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      background: #f7f9f5;
+      color: #1f3738;
+      font: 16px/1.6 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      text-align: center;
+    }
+    main { padding: 36px 20px; }
+    .logo { position: relative; width: 64px; margin: 0 auto 28px; }
+    svg { display: block; width: 100%; }
+    .badge {
+      position: absolute;
+      right: -9px;
+      bottom: -6px;
+      width: 20px;
+      padding: 5px;
+      border: 3px solid #f7f9f5;
+      border-radius: 50%;
+      background: #fae4da;
+      color: #99442b;
+    }
+    [data-status="received"] .badge { background: #e0e9a9; color: #1f3738; }
+    [data-status="received"] .warning, body:not([data-status="received"]) .check { display: none; }
+    h1 { margin: 0; font-size: clamp(22px, 4vw, 28px); line-height: 1.4; font-weight: 600; text-wrap: balance; }
+    p { margin: 10px 0 0; color: #53635f; }
+    .hint { margin-top: 24px; font-size: 14px; }
+    kbd {
+      padding: 2px 6px;
+      border: 1px solid #d8dfd9;
+      border-bottom-width: 2px;
+      border-radius: 5px;
+      background: #fff;
+      color: #1f3738;
+      font: 600 13px "Segoe UI", sans-serif;
+    }
+  </style>
+</head>
+<body data-status="{{status}}">
+  <main>
+    <div class="logo" aria-hidden="true">
+      {{logo}}
+      <svg class="badge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+        <path class="check" d="m4 10 4 4 8-9"/>
+        <path class="warning" d="M10 4v7m0 4v.1"/>
+      </svg>
+    </div>
+    <h1>{{heading}}</h1>
+    <p>{{message}}</p>
+    <p class="hint">现在可以按 <kbd>Ctrl</kbd> + <kbd>W</kbd> 关闭此标签页。</p>
+  </main>
+  <script>
+    // Clear the temporary OAuth code from the address bar and this history entry.
+    history.replaceState(null, '', location.pathname);
+  </script>
+</body>
+</html>

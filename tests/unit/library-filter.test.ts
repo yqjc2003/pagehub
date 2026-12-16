@@ -1,7 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { countTagItems, matchesLibraryView, toggleTag } from '../../src/library-filter.mjs';
+import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag } from '../../src/library-filter.mjs';
 
 describe('桌面收藏筛选', () => {
+  it('保留后端相关性顺序，仍可选择时间排序', () => {
+    const hits = [2, 1, 3].map(id => ({ id, created_at: '2026-12-16' }));
+    expect(sortLibraryResults([...hits], 'relevance')).toEqual(hits);
+    expect(sortLibraryResults([...hits], 'newest')[0].id).toBe(3);
+    expect(sortLibraryResults([...hits], 'oldest')[0].id).toBe(1);
+  });
+
+  it('按字面高亮中文、英文与代码中的符号', () => {
+    expect(matchPattern('  ')).toBeNull();
+    expect('用C++写[知识库]'.match(matchPattern('知识 知识库 c++ [ ]')!)).toEqual(['C++', '[', '知识库', ']']);
+  });
+
+  it('先高亮完整短语，也高亮分散的中文词语', () => {
+    const pattern = matchPattern('数据库性能优化 数据库 性能 优化')!;
+    expect('数据库性能优化'.match(pattern)).toEqual(['数据库性能优化']);
+    expect('优化数据库的查询性能'.match(pattern)).toEqual(['优化', '数据库', '性能']);
+  });
+
   const item = { tags: ['工具', 'Rust'], liked: true, archived: false, note_count: 0, content_type: 'article' };
 
   it('标签可多选并再次点击取消，忽略大小写', () => {

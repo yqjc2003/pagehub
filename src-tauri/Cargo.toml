@@ -1,6 +1,6 @@
 [package]
 name = "pagehub-desktop"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 
 [build-dependencies]
@@ -9,6 +9,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+jieba-rs = "0.12.1"
 serde = { version = "1", features = ["derive"] }
 url = "2"
 ring = "0.17"

@@ -7,6 +7,7 @@ mod assets;
 mod image_store;
 mod local_backup;
 mod baidu_auth;
+mod onedrive;
 mod webdav;
 mod cloud;
 mod browser_capture;
@@ -16,6 +17,7 @@ mod export;
 mod local_mcp;
 mod markdown;
 mod native_capture;
+mod search;
 mod stdio_mcp;
 mod sync_decision;
 mod window_layout;
@@ -45,6 +47,10 @@ struct Item {
     archived: bool,
     note_count: i64,
     content_type: content_kind::ContentKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snippet_offset: Option<usize>,
 }
 
 fn data_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
@@ -387,6 +393,7 @@ fn initialize_database(conn: &Connection) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     }
     initialize_sync_clock(conn)?;
+    search::initialize_revisions(conn).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -690,39 +697,15 @@ fn classify_url(url: String) -> Result<content_kind::ContentKind, String> {
 }
 
 #[tauri::command]
-fn list_items(app: tauri::AppHandle, query: Option<String>) -> Result<Vec<Item>, String> {
-    let conn = database(&app)?;
-    search_items(&conn, query.as_deref().unwrap_or(""))
+async fn list_items(app: tauri::AppHandle, query: Option<String>) -> Result<search::Results, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        search::search(&database(&app)?, query.as_deref().unwrap_or(""), -1, 0, true)
+    }).await.map_err(|e| e.to_string())?
 }
 
+#[cfg(test)]
 fn search_items(conn: &Connection, query_text: &str) -> Result<Vec<Item>, String> {
-    let query_text = query_text.trim();
-    let mut query = conn
-        .prepare("SELECT id, coalesce(url, ''), title, created_at, summary, tags, liked, archived, (SELECT count(*) FROM reader_notes WHERE item_id = items.id) AS note_count, content_type FROM items WHERE ?1 = '' OR instr(lower(title), lower(?1)) > 0 OR instr(lower(coalesce(url, '')), lower(?1)) > 0 OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(items.tags) THEN items.tags ELSE '[]' END) WHERE instr(lower(json_each.value), lower(?1)) > 0) OR instr(lower(body), lower(?1)) > 0 ORDER BY id DESC")
-        .map_err(|e| e.to_string())?;
-    let rows = query
-        .query_map([query_text], |row| {
-            let tags: String = row.get(5)?;
-            let url: String = row.get(1)?;
-            Ok(Item {
-                id: row.get(0)?,
-                content_type: content_kind::ContentKind::from_stored(
-                    &row.get::<_, String>(9)?,
-                    &url,
-                ),
-                url,
-                title: row.get(2)?,
-                created_at: row.get(3)?,
-                summary: row.get(4)?,
-                tags: serde_json::from_str(&tags).unwrap_or_default(),
-                liked: row.get(6)?,
-                archived: row.get(7)?,
-                note_count: row.get(8)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    Ok(search::search(conn, query_text, -1, 0, true)?.items)
 }
 
 #[tauri::command]
@@ -1910,6 +1893,9 @@ fn main() {
             cloud::cloud_save,
             cloud::cloud_change,
             cloud::cloud_sync,
+            onedrive::auth::onedrive_client_id,
+            onedrive::auth::onedrive_authorize,
+            onedrive::auth::onedrive_cancel,
             baidu_auth::baidu_begin_authorization,
             baidu_auth::baidu_finish_authorization,
             baidu_auth::baidu_cancel_authorization,

@@ -61,12 +61,13 @@
     <div class="library-toolbar">
       <div class="list-title"><button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="list-heading">首页</h1><span id="count"></span></div>
       <div class="top-actions">
-        <div class="search-drawer"><label class="search-label"><span class="sr-only">搜索收藏</span><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input id="search" type="search" placeholder="搜索收藏"></label></div>
+        <div class="search-drawer"><label class="search-label"><span class="sr-only">搜索收藏</span><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input id="search" type="search" placeholder="全文搜索" title="搜索标题、标签、摘要、网址和正文，多个关键词用空格分隔"></label></div>
         <button id="open-add" class="icon-button add-button" type="button" aria-label="添加收藏" title="添加收藏">＋</button>
         <details id="library-settings-menu" class="library-settings-menu">
           <summary class="icon-button" aria-label="列表设置" title="列表设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>
           <div class="library-settings-panel">
             <div class="tag-sort-label">排序文章</div>
+            <button type="button" data-list-sort="relevance" hidden>按相关性</button>
             <button type="button" data-list-sort="newest">从新到旧</button>
             <button type="button" data-list-sort="oldest">从旧到新</button>
             <div id="tag-management-actions" class="tag-management-actions" hidden>
@@ -214,7 +215,7 @@
       </div>
       <div id="locations"></div>
       <p id="cloud-progress-text" role="status"></p>
-      <div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="百度网盘同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div>
+      <div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="云端同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div>
       <p id="sync-result" role="status"></p>
       <footer class="settings-foot"><button type="button" id="add-location">添加位置</button><button type="button" class="primary" id="sync-all">同步全部</button></footer>
     </section>
@@ -228,8 +229,21 @@
       <div class="location-header"><h3 id="location-heading"></h3><div id="location-actions"></div></div>
       <div class="segmented" id="location-types" role="group" aria-label="云端服务">
         <button type="button" data-provider="baidu">百度网盘</button>
+        <button type="button" data-provider="onedrive">OneDrive</button>
         <button type="button" data-provider="webdav">WebDAV</button>
       </div>
+      <form id="onedrive-form" class="backup-actions" hidden>
+        <p class="hint">使用个人 Microsoft 账号登录。PageHub 只请求访问自己的 OneDrive 应用文件夹。</p>
+        <label>位置名称<input id="onedrive-name" maxlength="64" required></label>
+        <label class="mcp-switch"><input role="switch" id="onedrive-enabled" type="checkbox">自动同步</label>
+        <label>主库同步方式<select id="onedrive-mode"><option value="bidirectional">读写：双向同步</option><option value="pull">只读：从 OneDrive 获取</option><option value="push">只写：推送到 OneDrive</option></select></label>
+        <div id="onedrive-config">
+          <label>Microsoft Entra 应用（客户端）ID<input id="onedrive-client" autocomplete="off" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" required></label>
+          <p class="hint">此版本未预设应用 ID。请使用支持个人账号的桌面应用，重定向 URI 为 http://localhost。多台设备需使用同一 ID，无需客户端密钥。</p>
+        </div>
+        <p id="onedrive-status" class="backup-cloud-status" role="status" aria-live="polite"></p>
+        <footer class="settings-foot"><button type="button" data-backup-cancel>取消</button><button id="onedrive-authorize" type="button">重新授权</button><button id="onedrive-save" type="submit" class="primary">连接 OneDrive</button></footer>
+      </form>
       <form id="webdav-form" class="backup-actions" hidden>
       <p class="hint">服务器须支持强 ETag 和条件写入。备份目录 app/pagehub 将自动创建。</p>
       <label>位置名称<input id="webdav-name" maxlength="64" required></label>
@@ -348,10 +362,15 @@
 
     <details class="mcp-transport" open><summary id="mcp-http-heading">HTTP 连接</summary>
       <p class="hint">启用并保存后，将地址填入支持 Streamable HTTP 的客户端。仅限本机访问，无需密钥，使用时请保持 PageHub 运行。</p>
+      <label class="mcp-switch"><input role="switch" id="mcp-http-read" type="checkbox">允许 HTTP 客户端读取正文和搜索片段</label>
+      <label class="mcp-switch"><input role="switch" id="mcp-http-notes" type="checkbox" disabled>允许 HTTP 客户端读取和搜索批注</label>
+      <p class="hint">批注权限需先开启正文读取。授权后，本机其他程序也能读取批注和划线原文。权限仅在本机生效。</p>
       <label>连接地址<input id="mcp-url" readonly></label>
     </details>
     <details class="mcp-transport"><summary id="mcp-stdio-heading">stdio 连接</summary>
-      <p class="hint">适合通过 command 启动 MCP 程序的客户端。将下方配置复制到客户端配置文件，客户端会按需启动 pagehub-mcp.exe，直接访问 PageHub 的本地数据。</p>
+      <p class="hint">仅将配置复制到受信任的客户端。客户端会按需启动 pagehub-mcp.exe，可搜索收藏、读取正文和手写文章。使用云端模型时，客户端可能将内容发给模型服务商。</p>
+      <label class="mcp-switch"><input role="switch" id="mcp-stdio-notes" type="checkbox">允许 stdio 客户端读取和搜索批注</label>
+      <p class="hint">开启后，连接此资料库的 stdio 客户端可以读取批注和划线原文。</p>
       <label>客户端配置<textarea id="mcp-stdio-config" rows="6" readonly spellcheck="false"></textarea></label>
       <p class="hint">使用 stdio 时无需运行 PageHub 主程序，也无需启用 HTTP 服务。配置中的数据目录与当前应用一致；应用更新或数据目录变更后请重新复制配置。</p>
       <label>stdio 日志文件<input id="mcp-log-path" readonly></label>

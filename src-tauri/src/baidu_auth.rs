@@ -109,7 +109,7 @@ async fn api_json(response: reqwest::Response) -> Result<serde_json::Value, Stri
 struct SyncProgress { message: String, percent: Option<u8> }
 
 fn report_progress(app: &tauri::AppHandle, message: &str, percent: Option<u8>) {
-    let _ = app.emit("baidu-sync-progress", SyncProgress { message: message.into(), percent });
+    let _ = app.emit("cloud-sync-progress", SyncProgress { message: message.into(), percent });
 }
 
 fn report_optional(app: Option<&tauri::AppHandle>, message: &str, percent: Option<u8>) {

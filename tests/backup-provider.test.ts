@@ -2,6 +2,13 @@ import { describe, expect, it } from 'vitest';
 import { initialBackupProvider, canSyncBackup } from '../src/backup-provider.mjs';
 
 describe('backup provider selection', () => {
+  it('keeps OneDrive selected and blocks concurrent or disconnected sync', () => {
+    expect(initialBackupProvider('onedrive', true)).toBe('onedrive');
+    expect(canSyncBackup('onedrive', true, false)).toBe(true);
+    expect(canSyncBackup('onedrive', false, false)).toBe(false);
+    expect(canSyncBackup('onedrive', true, true)).toBe(false);
+  });
+
   it('keeps an explicit manual choice even when Baidu is connected', () => {
     expect(initialBackupProvider('manual', true)).toBe('manual');
     expect(canSyncBackup('manual', true, false)).toBe(false);

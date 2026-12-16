@@ -1,5 +1,5 @@
 // Opt-in Windows end-to-end test. Uses an isolated data directory under src-tauri/target.
-import { copyFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
@@ -62,7 +62,7 @@ try {
   bridge = undefined;
   const rejected = await fetch('http://127.0.0.1:46917/mcp', { method: 'POST', headers: { Origin: 'https://example.com', 'Content-Type': 'application/json' }, body: '{}' });
   if (rejected.status !== 403) throw new Error('未拒绝不可信来源。');
-  const extensionOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+  const extensionOrigin = 'chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk';
   const preflight = await fetch('http://127.0.0.1:46917/mcp', { method: 'OPTIONS', headers: { Origin: extensionOrigin, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type' } });
   if (preflight.status !== 204 || preflight.headers.get('access-control-allow-origin') !== extensionOrigin) throw new Error('浏览器扩展预检失败。');
   process.env.PAGEHUB_DATA_DIR = temporary;
@@ -71,10 +71,30 @@ try {
   const [first, second] = await capture([url, url]);
   if (first.status !== 'created' || second.status !== 'exists') throw new Error('MCP 收录或重复保护失败。');
   const verify = new DatabaseSync(join(temporary, 'pagehub.sqlite3'), { readOnly: true });
-  const row = verify.prepare('SELECT title, body FROM items WHERE url = ?').get(url);
+  const row = verify.prepare('SELECT id, title, body FROM items WHERE url = ?').get(url);
   verify.close();
   if (row?.title !== '本地联调文章' || !String(row.body).includes('隔离测试正文')) throw new Error('正文没有正确保存到隔离数据库。');
-  process.stdout.write('本地 MCP 联调通过：stdio 握手、工具调用、来源检查、收录正文和重复保护正常。\n');
+  const tool = async (name, args) => {
+    const response = await fetch('http://127.0.0.1:46917/mcp', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-11-25' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const rpc = await response.json();
+    if (rpc.error) throw new Error(rpc.error.message);
+    return rpc.result;
+  };
+  const search = async () => JSON.parse((await tool('pagehub_search', { query: '正文' })).content[0].text)[0];
+  const read = () => tool('pagehub_read', { id: row.id });
+  if ((await search()).snippet || !(await read()).isError) throw new Error('未授权时返回了正文');
+  if (!(await tool('pagehub_read', {url})).isError) throw new Error('未授权时允许按网址读取正文');
+  writeFileSync(join(temporary, 'mcp-http-read.enabled'), '1');
+  if (!(await search()).snippet?.includes('隔离测试正文') || JSON.parse((await read()).content[0].text).body !== row.body) throw new Error('HTTP 正文检索失败');
+  if ((await tool('pagehub_read', {url})).structuredContent?.id !== row.id) throw new Error('HTTP 网址读取失败');
+  writeFileSync(join(temporary, 'mcp-stdio-notes.enabled'), '1');
+  if (!(await tool('pagehub_get_notes', {id:row.id})).isError) throw new Error('HTTP 不应继承 stdio 批注权限');
+  writeFileSync(join(temporary, 'mcp-http-notes.enabled'), '1');
+  if ((await tool('pagehub_get_notes', {id:row.id})).structuredContent?.items?.length !== 0) throw new Error('批注读取授权失败');
+  process.stdout.write('本地 MCP 握手、来源检查、收录、HTTP 正文与批注独立授权检查通过。\n');
 } finally {
   if (previous.data === undefined) delete process.env.PAGEHUB_DATA_DIR; else process.env.PAGEHUB_DATA_DIR = previous.data;
   if (previous.url === undefined) delete process.env.PAGEHUB_MCP_URL; else process.env.PAGEHUB_MCP_URL = previous.url;

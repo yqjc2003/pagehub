@@ -19,3 +19,19 @@ export function matchesLibraryView(item, view, selectedTags) {
 export function countTagItems(items, view, tag) {
   return items.filter((item) => matchesLibraryView(item, view, [tag])).length;
 }
+
+export function sortLibraryResults(items, order) {
+  // Filtering preserves the BM25 order supplied by SQLite.
+  if (order === 'relevance') return items;
+  return items.sort((a, b) => {
+    const delta = (a.created_at || '').localeCompare(b.created_at || '') || a.id - b.id;
+    return order === 'newest' ? -delta : delta;
+  });
+}
+
+export function matchPattern(query) {
+  const terms = query.split(/\s+/).filter(Boolean).sort((a, b) => b.length - a.length);
+  if (!terms.length) return null;
+  const literals = terms.map((term) => term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'));
+  return new RegExp('(' + literals.join('|') + ')', 'gi');
+}

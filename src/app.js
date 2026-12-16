@@ -2,7 +2,7 @@ import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint, annotationPopoverPosition } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
-import { countTagItems, matchesLibraryView, toggleTag } from './library-filter.mjs';
+import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
@@ -142,7 +142,17 @@ let editing = null;
 let cloudSyncRunning = false;
 let cloudSyncTimer;
 const savedBackupProvider = localStorage.getItem('backup-provider');
-const providerOf = item => item.dav ? 'webdav' : 'baidu';
+const providerOf = item => item.provider;
+const providerLabels = { baidu:'百度网盘', onedrive:'OneDrive', webdav:'WebDAV' };
+let oneDriveClientId = '';
+let oneDriveLogin = null;
+function cancelOneDriveLogin() {
+  if (!oneDriveLogin) return;
+  oneDriveLogin = null;
+  invoke('onedrive_cancel').catch(() => {});
+  setOneDriveBusy(false);
+}
+backupDialog.addEventListener('close', cancelOneDriveLogin);
 let provider = initialBackupProvider(savedBackupProvider, false);
 let editorOpen = false;
 const backupBody = backupDialog.querySelector('.backup-body');
@@ -155,13 +165,15 @@ function updateBackupProvider() {
   cloudEl('cloud-panel').hidden = manual || editorOpen;
   cloudEl('location-editor').hidden = !editorOpen;
   cloudAuthForm.hidden = provider !== 'baidu';
+  cloudEl('onedrive-form').hidden = provider !== 'onedrive';
   cloudEl('webdav-form').hidden = provider !== 'webdav';
   cloudEl('sync-all').hidden = !locations.length || !cloudEl('cloud-recovery').hidden;
   cloudEl('sync-all').disabled = cloudSyncRunning;
   cloudEl('add-location').classList.toggle('primary', !locations.length);
-  cloudEl('location-title').textContent = locations.length ? '备份位置' : '连接百度网盘或 WebDAV';
+  cloudEl('location-title').textContent = locations.length ? '备份位置' : '连接百度网盘、OneDrive 或 WebDAV';
 }
 function showBackupOverview(next = provider) {
+  cancelOneDriveLogin();
   provider = next;
   editorOpen = false;
   editing = null;
@@ -172,13 +184,21 @@ function showBackupOverview(next = provider) {
   backupBody.scrollTop = 0;
 }
 function editLocation(item = null, selected = provider) {
+  cancelOneDriveLogin();
   editing = item;
   const k = item ? providerOf(item) : selected;
   provider = k;
   editorOpen = true;
-  const form = k === 'baidu' ? cloudAuthForm : cloudEl('webdav-form');
+  const form = k === 'baidu' ? cloudAuthForm : cloudEl(k+'-form');
   form.reset();
-  const label = k === 'baidu' ? '百度网盘' : 'WebDAV';
+  const label = providerLabels[k];
+  if (k === 'onedrive') {
+    cloudEl('onedrive-authorize').hidden = !item;
+    cloudEl('onedrive-save').textContent = item ? '保存设置' : '连接 OneDrive';
+    cloudEl('onedrive-status').textContent = '';
+    cloudEl('onedrive-client').value = item?.clientId || oneDriveClientId;
+    cloudEl('onedrive-config').hidden = !!cloudEl('onedrive-client').value;
+  }
   cloudEl('location-heading').textContent = item ? '编辑位置 · '+label : locations.length ? '添加从库' : '添加主库';
   cloudEl('location-types').hidden = !!item;
   cloudEl('location-actions').hidden = !item;
@@ -226,6 +246,7 @@ function scheduleSync() {
   if (locations[0]?.enabled) cloudSyncTimer = setTimeout(() => runCloudSync(true),3600000);
 }
 async function reloadLocations() {
+  oneDriveClientId = await invoke('onedrive_client_id');
   const legacy = { selected: savedBackupProvider || '', mode: localStorage.getItem('backup-mode-baidu') || 'bidirectional' };
   for (const k of ['webdav','baidu']) legacy[k] = localStorage.getItem('backup-enabled-'+k) ?? String(savedBackupProvider === k);
   locations = await invoke('cloud_locations',{legacy});
@@ -251,7 +272,8 @@ async function reloadLocations() {
     row.append(role);
     name.textContent = item.name;
     const detail = document.createElement('small');
-    detail.textContent = [item.dav?.url || (item.name === '百度网盘' ? '' : '百度网盘'),item.expired ? '授权已过期' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
+    const label = providerLabels[providerOf(item)];
+    detail.textContent = [item.dav?.url || (item.name === label ? '' : label),item.expired ? '授权已过期' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
     name.append(detail);
     row.append(name);
     const change = async remove => {
@@ -277,7 +299,7 @@ async function reloadLocations() {
   updateBackupProvider();
   scheduleSync();
 }
-window.__TAURI__.event.listen('baidu-sync-progress', ({ payload }) => {
+window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
   if (!cloudSyncRunning) return;
   const progress = document.querySelector('#cloud-progress');
   document.querySelector('#cloud-progress-container').hidden = false;
@@ -332,11 +354,11 @@ async function savedLocation() {
   if (locations[0]?.enabled) await runCloudSync(true);
 }
 async function saveLocation(k) {
-  const submit = k === 'webdav' ? cloudEl('webdav-form').querySelector('[type=submit]') : cloudEl('baidu-save');
+  const submit = k === 'webdav' ? cloudEl('webdav-form').querySelector('[type=submit]') : cloudEl(k+'-save');
   if (submit.disabled) return;
   submit.disabled = true;
   const dav = k === 'webdav' ? {url:cloudEl('webdav-url').value,username:cloudEl('webdav-username').value,password:cloudEl('webdav-password').value,allow_invalid_cert:cloudEl('webdav-insecure').checked} : null;
-  const status = cloudEl(dav ? 'webdav-status' : 'cloud-auth-status');
+  const status = cloudEl(k === 'baidu' ? 'cloud-auth-status' : k+'-status');
   status.textContent = dav ? '正在测试连接…' : '正在保存…';
   try {
     await invoke('cloud_save',{edit:editData(k),dav});
@@ -346,6 +368,37 @@ async function saveLocation(k) {
   finally { submit.disabled = false; }
 }
 cloudEl('webdav-form').onsubmit = event => {event.preventDefault(); saveLocation('webdav');};
+function setOneDriveBusy(busy) {
+  cloudEl('onedrive-form').querySelectorAll('input,select,button:not([data-backup-cancel])').forEach(el => { el.disabled = busy; });
+}
+async function authorizeOneDrive() {
+  if (oneDriveLogin || !cloudEl('onedrive-form').reportValidity()) return;
+  const status = cloudEl('onedrive-status');
+  const login = oneDriveLogin = {};
+  setOneDriveBusy(true);
+  status.textContent = '请在系统浏览器中登录 Microsoft 账号，完成后返回 PageHub。';
+  try {
+    await invoke('onedrive_authorize', {edit:editData('onedrive'),clientId:cloudEl('onedrive-client').value.trim()});
+    if (oneDriveLogin !== login) return;
+    oneDriveLogin = null;
+    setOneDriveBusy(false);
+    await savedLocation();
+  } catch (error) {
+    if (oneDriveLogin === login) {
+      oneDriveLogin = null;
+      setOneDriveBusy(false);
+      status.textContent = String(error);
+    } else if (!oneDriveLogin && provider === 'onedrive' && !editorOpen) {
+      syncResult.textContent = String(error);
+    }
+  }
+}
+cloudEl('onedrive-form').onsubmit = event => {
+  event.preventDefault();
+  if (editing) saveLocation('onedrive');
+  else authorizeOneDrive();
+};
+cloudEl('onedrive-authorize').onclick = authorizeOneDrive;
 window.__TAURI__.event.listen('baidu-authorization-result',async ({payload}) => {
   if (payload !== 'ok') { cloudEl('cloud-auth-status').textContent = '授权失败：'+payload; return; }
   try { await savedLocation(); } catch (error) { syncResult.textContent = String(error); }
@@ -578,6 +631,9 @@ let tagSort = 'name';
 try { tagSort = localStorage.getItem('tag-sort') || 'name'; } catch { /* 排序偏好不可用时按名称排序 */ }
 if (!['name', 'oldest', 'newest', 'count', 'recent'].includes(tagSort)) tagSort = 'name';
 let listSort = 'newest';
+let searchSort = 'relevance';
+let activeQuery = '';
+let searchHighlights = null;
 try { listSort = localStorage.getItem('library-sort') || 'newest'; } catch { /* 默认按最新收藏排序 */ }
 if (!['newest', 'oldest'].includes(listSort)) listSort = 'newest';
 function setTagsExpanded(expanded) {
@@ -714,8 +770,12 @@ document.querySelectorAll('[data-tag-sort]').forEach((button) => button.addEvent
   renderItems();
 }));
 document.querySelectorAll('[data-list-sort]').forEach((button) => button.addEventListener('click', () => {
-  listSort = button.dataset.listSort;
-  try { localStorage.setItem('library-sort', listSort); } catch { /* 列表仍可按本次选择排序 */ }
+  if (activeQuery) {
+    searchSort = button.dataset.listSort;
+  } else {
+    listSort = button.dataset.listSort;
+    try { localStorage.setItem('library-sort', listSort); } catch { /* 列表仍可按本次选择排序 */ }
+  }
   librarySettingsMenu.open = false;
   renderItems();
 }));
@@ -789,9 +849,20 @@ document.querySelector('#open-ai').addEventListener('click', () => {
   aiDialog.showModal();
 });
 document.querySelector('#close-ai').addEventListener('click', () => aiDialog.close());
+const httpRead = document.querySelector('#mcp-http-read');
+const httpNotes = document.querySelector('#mcp-http-notes');
+function updateHttpNotePermission() {
+  httpNotes.disabled = !httpRead.checked;
+  if (httpNotes.disabled) httpNotes.checked = false;
+}
+httpRead.addEventListener('change', updateHttpNotePermission);
 async function showMcpSettings() {
   const settings = await invoke('get_mcp_settings');
   document.querySelector('#mcp-enabled').checked = settings.enabled;
+  httpRead.checked = settings.http_read;
+  httpNotes.checked = settings.http_notes;
+  updateHttpNotePermission();
+  document.querySelector('#mcp-stdio-notes').checked = settings.stdio_notes;
   document.querySelector('#mcp-url').value = settings.url;
   document.querySelector('#mcp-stdio-config').value = JSON.stringify({ mcpServers: { pagehub: { command: settings.stdio_command, env: { PAGEHUB_DATA_DIR: settings.data_dir } } } }, null, 2);
   document.querySelector('#mcp-data-dir').value = settings.data_dir;
@@ -808,7 +879,12 @@ document.querySelector('#mcp-form').addEventListener('submit', async (event) => 
   event.preventDefault(); const submit = event.currentTarget.querySelector('[type="submit"]'); submit.disabled = true;
   try {
     const requested = document.querySelector('#mcp-enabled').checked;
-    const result = await invoke('set_mcp_enabled', { enabled: requested });
+    const permissions = {
+      http_read: httpRead.checked,
+      http_notes: httpNotes.checked,
+      stdio_notes: document.querySelector('#mcp-stdio-notes').checked,
+    };
+    const result = await invoke('set_mcp_enabled', { enabled: requested, permissions });
     await showMcpSettings();
     if (result.error || result.enabled !== requested) showSettingsFeedback('mcp', result.error || '服务未能启动，请检查端口后重试。');
     else showSettingsFeedback('mcp', '', true);
@@ -1013,14 +1089,18 @@ form.elements.url.addEventListener('blur', () => {
 let refreshVersion = 0;
 async function refresh() {
   const version = ++refreshVersion;
+  const query = document.querySelector('#search').value.trim();
   const [result, tags, notes] = await Promise.all([
-    invoke('list_items', { query: document.querySelector('#search').value }),
+    invoke('list_items', { query }),
     invoke('list_desktop_tags'),
     invoke('list_all_reader_notes'),
   ]);
   if (version !== refreshVersion) return;
+  if (query !== activeQuery) searchSort = 'relevance';
+  activeQuery = query;
   libraryMessage.textContent = '';
-  allItems = result;
+  allItems = result.items;
+  searchHighlights = matchPattern(result.highlights.join(' '));
   allNotes = notes;
   availableTags = tags;
   if (addDialog.open) renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices'));
@@ -1146,16 +1226,15 @@ function renderItems() {
   const singleSelectedTag = selectedTags.length === 1 ? selectedTags[0] : null;
   document.querySelector('#list-heading').textContent = singleSelectedTag || titles[currentView];
   document.querySelector('#tag-management-actions').hidden = !singleSelectedTag;
+  const order = activeQuery ? searchSort : listSort;
   document.querySelectorAll('[data-list-sort]').forEach((button) => {
-    button.dataset.selected = String(button.dataset.listSort === listSort);
+    button.hidden = button.dataset.listSort === 'relevance' && !activeQuery;
+    button.dataset.selected = String(button.dataset.listSort === order);
   });
   document.querySelectorAll('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === currentView));
   const result = allItems.filter((item) => matchesLibraryView(item, currentView, selectedTags)
     && (!selectedUncategorized || !item.tags.length));
-  result.sort((a, b) => {
-    const dateOrder = (a.created_at || '').localeCompare(b.created_at || '');
-    return listSort === 'newest' ? -dateOrder || b.id - a.id : dateOrder || a.id - b.id;
-  });
+  sortLibraryResults(result, order);
   document.querySelector('#reader-context').hidden = !currentItem || result.some((item) => item.id === currentItem.id);
   items.replaceChildren();
   document.querySelector('#count').textContent = `${result.length} 条`;
@@ -1188,6 +1267,16 @@ function renderItems() {
     }
     return;
   }
+  const pattern = searchHighlights;
+  function appendMatches(element, text) {
+    if (!pattern) { element.textContent = text; return; }
+    text.split(pattern).forEach((part, index) => {
+      if (index % 2 === 0) { element.append(part); return; }
+      const mark = document.createElement('mark');
+      mark.textContent = part;
+      element.append(mark);
+    });
+  }
   for (const item of result) {
     const row = document.createElement('div'); row.className = 'item';
     row.dataset.itemId = String(item.id);
@@ -1207,7 +1296,7 @@ function renderItems() {
     const spinner = document.createElement('span'); spinner.className = 'item-refresh-spinner';
     spinner.setAttribute('role', 'img'); spinner.setAttribute('aria-label', '正在后台重新获取');
     spinner.hidden = !readerFetches.get(item.id)?.loading;
-    const titleText = document.createElement('span'); titleText.textContent = item.title;
+    const titleText = document.createElement('span'); appendMatches(titleText, item.title);
     if (!item.url) title.append(icon);
     title.append(spinner, titleText);
     if (item.url) {
@@ -1215,7 +1304,7 @@ function renderItems() {
       url.append(icon, address);
     }
     const date = document.createElement('span'); date.className = 'item-time'; date.textContent = collectionDate(item.created_at); url.append(date);
-    const summary = document.createElement('p'); summary.textContent = item.summary;
+    const summary = document.createElement('p'); appendMatches(summary, item.snippet || item.summary);
     const footer = document.createElement('div'); footer.className = 'item-footer';
     const tags = document.createElement('div'); tags.className = 'item-tags';
     for (const name of item.tags.slice(0, 3)) {
@@ -1286,7 +1375,7 @@ document.querySelectorAll('.nav-item').forEach((button) => button.addEventListen
 document.querySelector('#tag-filters').addEventListener('click', () => { invoke('mark_collection_read').catch(() => {}); });
 let searchTimer;
 document.querySelector('#search').addEventListener('input', () => {
-  invoke('mark_collection_read').catch(() => {});
+  ++refreshVersion;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => refresh().catch((error) => { libraryMessage.textContent = String(error); }), 180);
 });

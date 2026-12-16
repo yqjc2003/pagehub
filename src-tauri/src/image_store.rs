@@ -108,6 +108,7 @@ impl ImageRef {
             let name = &location.name;
             let result = match &location.dav {
                 Some(config) => crate::webdav::fetch_image(config, self).await,
+                None if location.onedrive.is_some() => crate::onedrive::fetch_image(dir, &location.id, self).await,
                 None => match location.token() {
                     Ok(token) => crate::baidu_auth::fetch_image(token, self).await,
                     Err(error) => Err(error),
