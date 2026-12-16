@@ -27,3 +27,8 @@ src-tauri/gen/
 
 # Browser extension signing key (keep private)
 extension/*.pem
+
+# Local IDE settings, design files and store assets
+.idea/
+/docs/design/
+/docs/store-assets/
