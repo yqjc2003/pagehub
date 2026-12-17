@@ -2,6 +2,12 @@
 
 这是独立的纯静态网站。将仓库导入 Vercel 时，把 Root Directory 设置为 `website`，Framework Preset 选择 Other，无需构建命令，输出目录留空即可。也可以将此目录直接部署为静态网站。
 
-下载按钮直接指向 GitHub `desktop-latest` Release 中的 Windows 安装程序。推送到 `main` 后，Windows 发布工作流会构建 NSIS 安装程序，并更新该 Release 中的 `PageHub-Windows-Setup.exe`。首次工作流成功前，安装程序下载链接尚不可用。需要在 GitHub 仓库设置中允许 Actions 对仓库内容写入，并确保没有阻止更新该标签的规则。
+官网和桌面端的“下载最新版”都指向 [GitHub Latest 的 Windows 安装包](https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe)。在 [Releases](https://github.com/yqjc2003/pagehub/releases) 中可以按版本和构建序号下载历史安装包。原来的 `desktop-latest` 保留最后一次发布的文件。
 
-正式发布时，先在 `develop` 中更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 和 `package.json` 的版本号，并更新 `Cargo.lock`；将更改合并到 `main`。然后在该提交上创建并推送与 Tauri 版本一致的标签，例如 `git tag v0.2.0` 和 `git push origin v0.2.0`。工作流会为该标签构建独立的 Windows 安装程序并创建 Release，保留历史版本；它不会覆盖已有的版本 Release。标签必须指向 `main` 上的提交，版本格式为 `v主版本.次版本.修订版本`。`desktop-latest` 仍由推送到 `main` 的构建更新。
+## 发布 Windows 安装包
+
+在 `develop` 中同步更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `package.json` 的版本号，合入 `main` 即可。GitHub Actions 需要仓库内容写入权限和创建标签的权限。
+
+- 每次推送到 `main` 或手动运行 Windows 工作流都会单独发布。新版本首次在分支顶端发布时自动创建如 `v1.1.0` 的标签。
+- 已有版本标签时，使用如 `desktop-v1.1.0-build.20.2` 的独立标签，表示第 20 次工作流运行的第 2 次尝试。重跑旧提交也会独立留档，只有发布时仍位于 `main` 顶端的构建才会标记为 Latest。
+- 手动推送的 `v主版本.次版本.修订版本` 标签必须指向 `main` 上的提交且与 Tauri 版本一致。手动标签、浏览器扩展和 Skill 的发布均不会接管 Latest。

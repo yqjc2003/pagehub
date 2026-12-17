@@ -16,6 +16,8 @@ PageHub 是本地优先的桌面收藏与阅读应用，用于收录链接、阅
 
 ## 开始使用
 
+[下载最新版 Windows 安装包](https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe) · [查看历史版本和构建记录](https://github.com/yqjc2003/pagehub/releases)
+
 Windows 环境需要 Node.js、pnpm、Rust、Microsoft C++ Build Tools（含 Windows SDK）和 WebView2 Runtime。安装后在项目根目录运行：
 
 ```sh
