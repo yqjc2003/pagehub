@@ -37,23 +37,58 @@
       document.querySelector('#activity-name')?.textContent ||
       document.querySelector('meta[property="og:title"]')?.content || document.title || document.querySelector('h1')?.textContent || '').trim();
     const challenge = /安全验证|环境异常|访问受限|访问异常|验证码|人机验证|access denied|just a moment|security check|verify you are human/i;
-    const blocked = challenge.test(title) || (text.length < 2000 && challenge.test(text.slice(0, 800))) ||
-      (text.length < 2000 && (document.querySelector('input[type="password"]') || /^(登录|登入|sign in|log in)(?:\s|[-—|]|$)/i.test(title)));
-    if (blocked) return { state: 'verification' };
+    const visible = selector => [...document.querySelectorAll(selector)].some(node => node.getClientRects().length);
+    const loginPath = /\/(?:i\/flow\/login|login|log-in|signin|sign-in|oauth2?\/authorize|passport\/login)(?:\/|$)/i.test(location.pathname);
+    const loginTitle = /^(?:登录|登入|登錄|sign in|log in|login)(?:\s|[-—|/]|$)/i.test(title);
+    const loginPrompt = /请先登录|登录后(?:才可|可|继续|查看)|登录以查看|(?:sign|log) in to (?:continue|view|see|read)/i;
+    const xLogin = xStatus && !xPost && visible('[data-testid="loginButton"], a[href*="/i/flow/login"], a[href="/login"]');
+    const blocked = loginPath || visible('input[type="password"], input[autocomplete="one-time-code"], [role="dialog"] input[autocomplete="username"]') ||
+      (!xPost && (loginTitle || challenge.test(title) ||
+        (text.length < 2000 && (challenge.test(text.slice(0, 800)) || loginPrompt.test(text))) ||
+        xLogin));
+    if (blocked) return { state: 'verification', xLogin: !!xLogin };
     if (xStatus && !xPost) return { state: 'waiting' };
     if (!wechatArticle && /该内容已被发布者删除|此内容因违规无法查看|该内容无法查看|此内容已被删除|链接已过期/.test(text) && text.length < 1000) return { error: text.slice(0, 160) };
     const metadata = [...document.querySelectorAll('meta[property="og:type"], meta[property="og:description"], meta[name="description"], meta[name="twitter:description"], script[type="application/ld+json"]')]
       .map(el => el.outerHTML).filter(value => value.length < 24_000).slice(0, 16).join('');
-    if (!title) return { state: 'waiting' };
+    if (!title || (!text && !metadata && !root.querySelector('img,video'))) return { state: 'waiting' };
     const clone = root.cloneNode(true);
     // A responsive image may have only a placeholder in src; currentSrc is
     // the candidate the browser actually selected from picture/srcset.
     const originals = root.querySelectorAll('img');
     clone.querySelectorAll('img').forEach((image, index) => {
       const current = originals[index]?.currentSrc;
-      const hasLazySource = ['data-original', 'data-src', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'].some(attr => image.getAttribute(attr));
-      if (!hasLazySource && (!image.getAttribute('src') || /^(?:data|blob):/i.test(image.getAttribute('src'))) && /^https?:/i.test(current || '')) image.setAttribute('src', current);
+      const hasLazySource = ['data-original', 'data-src', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'].some(attr => {
+        const value = image.getAttribute(attr);
+        if (!value?.trim()) return false;
+        try { return /^https?:$/.test(new URL(value, document.baseURI).protocol); } catch { return false; }
+      });
+      if (!hasLazySource && /^https?:/i.test(current || '')) {
+        image.setAttribute('src', current);
+        image.removeAttribute('srcset');
+      }
     });
+    // Preserve meaningful CSS-driven typography on otherwise generic nodes.
+    // Only differences from the parent are captured; the normal reader theme
+    // and semantic element defaults remain in control.
+    if (typeof getComputedStyle === 'function') {
+      const selector = 'span[class],div[class],p[class],code[class]';
+      const sources = root.querySelectorAll(selector);
+      const copies = clone.querySelectorAll(selector);
+      for (let i = 0; i < sources.length; i++) {
+        const original = sources[i];
+        const copy = copies[i];
+        if (!copy || !original.parentElement) continue;
+        const css = getComputedStyle(original);
+        const parent = getComputedStyle(original.parentElement);
+        if (css.display === 'none') { copy.setAttribute('hidden', ''); continue; }
+        for (const prop of ['font-weight', 'font-style', 'text-decoration-line', 'white-space', 'text-align']) {
+          const value = css.getPropertyValue(prop);
+          if (value && value !== parent.getPropertyValue(prop) && !copy.style.getPropertyValue(prop)) copy.style.setProperty(prop, value);
+        }
+        if (original.closest('pre,code') && css.color !== parent.color && !copy.style.color) copy.style.color = css.color;
+      }
+    }
     clone.querySelectorAll('script,style,noscript,template,iframe,object,embed,form,input,button,nav,[hidden],[aria-hidden="true"]').forEach(el => el.remove());
     clone.querySelectorAll('a[href],img').forEach(el => {
       for (const attr of el.tagName === 'IMG' ? ['src', 'data-src', 'data-original', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'] : ['href']) {
@@ -61,6 +96,18 @@
         if (value) { try { el.setAttribute(attr, new URL(value, document.baseURI).href); } catch { el.removeAttribute(attr); } }
       }
     });
+    // Avoid shipping application state, event handlers and framework attributes.
+    // Keep class/id until the desktop can identify page chrome and WeChat code.
+    const retained = new Set(['class', 'id', 'style', 'role', 'hidden', 'aria-hidden', 'data-testid',
+      'lang', 'dir', 'title', 'href', 'hreflang', 'src', 'srcset', 'alt', 'width', 'height',
+      'data-src', 'data-original', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src', 'data-lang',
+      'colspan', 'rowspan', 'scope', 'headers', 'span', 'start', 'reversed', 'type', 'value',
+      'open', 'datetime', 'cite', 'align', 'summary']);
+    for (const el of [clone, ...clone.querySelectorAll('*')]) {
+      for (const attr of [...(el.attributes || [])]) {
+        if (!retained.has(attr.name)) el.removeAttribute(attr.name);
+      }
+    }
     const html = clone.outerHTML;
     if (html.length > 2 * 1024 * 1024) return { error: '浏览器正文超过 2 MB，请选择更具体的文章页面。' };
     return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata };

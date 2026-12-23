@@ -28,16 +28,21 @@ try {
     }
     // No title/body in the HTTP source. A redirect and delayed JS render are
     // required, just as with a client-rendered article or an authenticated page.
-    if (req.url === '/start') { res.end('<script>document.cookie="capture_session=ready; path=/"; location.replace("/article")</script>'); return; }
+    if (req.url === '/start' && !req.headers.cookie?.includes('capture_session=ready')) {
+      res.end('<script>location.replace("/auth")</script>'); return;
+    }
+    if (req.url === '/auth') {
+      res.end('<title>安全验证</title><p>正在验证访问环境。</p><script>setTimeout(() => { document.cookie="capture_session=ready; path=/"; location.replace("/start") }, 1200)</script>'); return;
+    }
     if (!req.headers.cookie?.includes('capture_session=ready')) { res.end('<body>缺少浏览器会话</body>'); return; }
-    res.end(`<!doctype html><html><head><script>
+    res.end(`<!doctype html><html><head><style>.emphasis { font-weight:700; font-style:italic } .syntax { color:rgb(30, 90, 120) } .invisible { display:none }</style><script>
       addEventListener('DOMContentLoaded', () => {
         document.title = '安全验证';
         document.body.textContent = '正在验证访问环境，请等待。'.repeat(8);
       });
       setTimeout(() => {
         document.title = '浏览器动态文章';
-        document.body.innerHTML = '<nav>无关导航</nav><article><h1>延迟渲染标题</h1><p>' + '这是 JavaScript 渲染的正文，原始 HTTP 响应不包含可读取的文章。'.repeat(6) + '</p><a href="/relative">相对链接</a><pre><code>const answer = 42;</code></pre><table><tr><th>名称</th></tr><tr><td>表格内容</td></tr></table></article>';
+        document.body.innerHTML = '<nav>无关导航</nav><article data-app="junk"><div class="shell"><h1><span>延迟渲染标题</span></h1><p>' + '这是 JavaScript 渲染的正文，原始 HTTP 响应不包含可读取的文章。'.repeat(6) + '<span class="emphasis" data-state="junk">重点文字</span></p><a href="/relative">相对链接</a><pre><code><span class="syntax">const</span> answer = 42;</code></pre><table><tr><th>名称</th></tr><tr><td colspan="2">表格内容</td></tr></table><div class="share-buttons">分享杂项</div><p class="invisible">不可见文字</p></div></article>';
       }, 1500);
     </script></head><body></body></html>`);
   });
@@ -69,7 +74,13 @@ try {
   const item = db.prepare('SELECT title, body, summary, content_type FROM items WHERE url = ?');
   const row = item.get(url);
   const portalRow = item.get(portalUrl); db.close();
-  if (row.content_type !== 'article' || !row.body.includes('JavaScript 渲染的正文') || !row.body.includes('const answer = 42;') || !row.body.includes('表格内容') || !row.body.includes(url.replace('/start', '/relative')) || row.body.includes('无关导航')) throw new Error('渲染后正文、代码、表格或链接未正确保存');
+  if (row.content_type !== 'article' || !row.body.includes('JavaScript 渲染的正文') || !row.body.includes(' answer = 42;') || !row.body.includes('表格内容') || !row.body.includes(url.replace('/start', '/relative')) || row.body.includes('无关导航')) throw new Error('渲染后正文、代码、表格或链接未正确保存');
+  for (const keep of ['<strong><em>重点文字</em></strong>', '<pre><code>const answer = 42;</code></pre>', 'colspan="2"', '<h1>延迟渲染标题</h1>']) {
+    if (!row.body.includes(keep)) throw new Error('动态样式或结构丢失：'+keep+' '+row.body);
+  }
+  for (const drop of ['data-app', 'data-state', 'class="shell"', '分享杂项', '不可见文字', 'color:rgb(30, 90, 120)']) {
+    if (row.body.includes(drop)) throw new Error('浏览器正文冗余未清除：'+drop);
+  }
   if (portalRow?.content_type !== 'website' || portalRow.title !== '开发资源站' || portalRow.summary !== '查找开源开发工具和教程。' || portalRow.body !== '') throw new Error(`动态资源站应保存简介和链接：${JSON.stringify(portalRow)}`);
   const duplicate = await call('tools/call', { name: 'pagehub_save', arguments: { url } });
   if (JSON.parse(duplicate.content[0].text).status !== 'exists') throw new Error('重复保护失败');

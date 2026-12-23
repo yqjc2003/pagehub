@@ -1,21 +1,106 @@
 const message = (key) => chrome.i18n.getMessage(key);
 
+function projectFor(url) {
+  const host = url.hostname.replace(/^www\./, '');
+  const path = url.pathname.slice(1).replace(/\/$/, '');
+  const parts = path.split('/');
+  if (!parts.every(part => /^[\w.-]+$/.test(part))) return null;
+  const [owner] = parts;
+  const base = url.origin + '/' + path;
+  const project = (raw, selector) => ({ title: path, raw, selector });
+  if (host === 'huggingface.co') {
+    const card = ['datasets', 'spaces'].includes(owner);
+    const shortName = parts.length === (card ? 2 : 1);
+    if (!shortName && parts.length !== (card ? 3 : 2)) return null;
+    if (/^(?:models|docs|blog|papers|collections|organizations|settings|join|login|tasks|learn|pricing|posts|search|api|chat|community|groups|enterprise|jobs|notifications|new|trending|inference|datasets-server)$/.test(owner)) return null;
+    return { ...project([base + '/raw/main/README.md'], '.model-card, .dataset-card, [data-target="ModelCard"]'), shortName };
+  }
+  if (parts.length < 2 || /^(?:settings|login|signup|orgs|users|explore|topics|marketplace|search|features|sponsors|notifications|pulls|issues|new|apps|about|collections|events|codespaces|site|enterprise|groups|dashboard|help|admin|api|organizations|projects|discover|account|-)$/.test(owner)) return null;
+  if (host === 'gitlab.com' && !parts.includes('-')) {
+    return project([base + '/-/raw/HEAD/README.md'], '#readme .md, .readme-holder .md, [data-testid="readme-content"]');
+  }
+  if (parts.length !== 2) return null;
+  switch (host) {
+    case 'github.com':
+      return project(['https://api.github.com/repos/' + path + '/readme'], '#readme article, #readme .markdown-body, .repository-content article.markdown-body, [data-testid="readme"] article');
+    case 'gitee.com':
+      return project([base + '/raw/master/README.md', base + '/raw/main/README.md'], '#git-readme .markdown-body, #readme .markdown-body, .git-readme .markdown-body');
+    case 'codeberg.org':
+      return project([base + '/raw/branch/main/README.md', base + '/raw/branch/master/README.md'], '#readme .markup, .readme .markup');
+    case 'bitbucket.org':
+      return project([base + '/raw/HEAD/README.md'], '#readme .markup, [data-testid="readme"]');
+    default:
+      return null;
+  }
+}
+
+// Runs in the active tab so same-origin requests can use its existing session.
+async function readProject(project, url) {
+  if (location.href !== url) return { url: location.href };
+  // A short Hub name can also be an account. Only projects have a files tab.
+  if (project.shortName && !document.querySelector(`a[href^="/${project.title}/tree/"], a[href^="/${project.title}/blob/"]`)) {
+    return { url, ordinary: true };
+  }
+  if (location.hostname === 'gitlab.com' && document.body?.dataset.page?.startsWith('groups:')) {
+    return { url, ordinary: true };
+  }
+  const page = { url, title: project.title, html: '', metadata: '', text: '', readme: '' };
+  for (const raw of project.raw) {
+    if (location.href !== url) return { url: location.href };
+    try {
+      const headers = raw.startsWith('https://api.github.com/') ? { Accept: 'application/vnd.github.raw+json' } : {};
+      const response = await fetch(raw, { headers, signal: AbortSignal.timeout(8000) });
+      if (!response.ok || !/^(?:text\/(?:plain|markdown|x-markdown)|application\/(?:octet-stream|vnd\.github\.raw\+json))\b/i.test(response.headers.get('content-type') || '')) continue;
+      const body = await response.text();
+      if (body.trim() && !/^\s*(?:<!doctype html|<html\b)/i.test(body)) {
+        return { ...page, readme: body, url: location.href };
+      }
+    } catch { /* Try the next branch or the rendered README. */ }
+  }
+  const root = document.querySelector(project.selector);
+  if (!root?.textContent.trim()) return { url: location.href, error: chrome.i18n.getMessage('readmeUnavailable') };
+  const clone = root.cloneNode(true);
+  clone.querySelectorAll('script,style,button,nav,form,iframe,[hidden],[aria-hidden="true"]').forEach(el => el.remove());
+  clone.querySelectorAll('a[href],img[src]').forEach(el => {
+    const attr = el.tagName === 'IMG' ? 'src' : 'href';
+    el.setAttribute(attr, el[attr]);
+  });
+  return { ...page, html: clone.outerHTML, url: location.href };
+}
+
 async function capture(tab) {
   if (!/^https?:\/\//i.test(tab?.url || '')) throw Error(message('unsupported'));
   const url = new URL(tab.url);
-  const readPage = async () => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['capture-page.js'] }))[0].result;
-  let page = await readPage();
-  if (!page || page.state === 'loading' || page.state === 'waiting') throw Error(message('loading'));
-  if (page.state === 'verification') throw Error(message('verification'));
-  if (page.state === 'deleted') throw Error(message('deleted'));
-  if (page.error) throw Error(page.error);
-  if (page.url !== url.href) throw Error(message('urlChanged'));
-  const [{ result: preparation }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
-  if (!preparation || preparation.changed) throw Error(message('urlChanged'));
-  page = await readPage();
-  if (!page || page.state || page.error || page.url !== url.href) throw Error(page?.error || message('pageChanged'));
-  page.incomplete = preparation.incomplete;
-  const payload = { url: url.href, page };
+  const project = projectFor(url);
+  let page;
+  if (project) {
+    const [capture] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, func: readProject, args: [project, url.href],
+    });
+    page = capture?.result;
+    if (!page || page.url !== url.href) throw Error(message('urlChanged'));
+    if (page.error) throw Error(page.error);
+    if (new TextEncoder().encode(page.readme || page.html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
+  }
+  if (!project || page.ordinary) {
+    const readPage = async () => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['capture-page.js'] }))[0].result;
+    page = await readPage();
+    if (!page || page.state === 'loading' || page.state === 'waiting') throw Error(message('loading'));
+    if (page.state === 'verification') throw Error(message('verification'));
+    if (page.state === 'deleted') throw Error(message('deleted'));
+    if (page.error) throw Error(page.error);
+    if (page.url !== url.href) throw Error(message('urlChanged'));
+    const [{ result: preparation }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
+    if (!preparation || preparation.changed) throw Error(message('urlChanged'));
+    page = await readPage();
+    if (!page || page.state || page.error || page.url !== url.href) throw Error(page?.error || message('pageChanged'));
+    page.incomplete = preparation.incomplete;
+  }
+  return savePage(url.href, page);
+}
+
+async function savePage(url, page) {
+  const payload = { url, page };
   if (new TextEncoder().encode(JSON.stringify(payload)).length > 32 * 1024 * 1024) throw Error(message('tooLarge'));
   let result;
   try { result = await chrome.runtime.sendNativeMessage('tech.sxyicheng.pagehub', payload); }
@@ -24,22 +109,81 @@ async function capture(tab) {
   const data = result.data;
   return data.status === 'exists' ? message('exists') : data.warning || message('saved');
 }
-async function captureAndReport(tab) {
-  const tabId = tab?.id;
-  const badge = (text, title, color) => {
-    if (tabId === undefined) return;
-    chrome.action.setBadgeText({ tabId, text });
-    chrome.action.setBadgeBackgroundColor({ tabId, color });
-    chrome.action.setTitle({ tabId, title });
-  };
-  badge('…', message('capturing'), '#666666');
-  try { badge('✓', await capture(tab), '#23834b'); }
-  catch (error) { badge('!', error.message || message('failed'), '#b42318'); }
+async function captureInspiration(info, tab) {
+  const url = info.frameUrl || info.pageUrl || tab?.url || '';
+  if (!/^https?:\/\//i.test(url)) throw Error(message('unsupported'));
+  const selection = (info.selectionText || '').trim();
+  if (!selection || Array.from(selection).length > 10000) throw Error(message('inspirationEmpty'));
+  let result;
+  try {
+    result = await chrome.runtime.sendNativeMessage('tech.sxyicheng.pagehub', {
+      kind: 'inspiration', url, title: tab?.title || '', selection,
+    });
+  } catch { throw Error(message('unavailable')); }
+  if (!result?.ok) throw Error(result?.error || message('failed'));
+  return message('inspirationSaved');
 }
+
+function badge(tab, text, title, color) {
+  const tabId = tab?.id;
+  if (tabId === undefined) return;
+  chrome.action.setBadgeText({ tabId, text });
+  chrome.action.setBadgeBackgroundColor({ tabId, color });
+  chrome.action.setTitle({ tabId, title });
+}
+
+async function captureAndReport(tab, operation = capture) {
+  badge(tab, '…', message('capturing'), '#666666');
+  try {
+    const title = await operation(tab);
+    badge(tab, '✓', title, '#23834b');
+    return { ok: true, title };
+  } catch (error) {
+    const title = error.message || message('failed');
+    badge(tab, '!', title, '#b42318');
+    return { ok: false, title };
+  }
+}
+
+async function startPicker(tab, frameId) {
+  try {
+    if (frameId || !/^https?:\/\//i.test(tab?.url || '')) throw Error(message('pickerUnsupported'));
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id }, files: ['capture-element.js', 'pick-element.js'],
+    });
+  } catch (error) {
+    badge(tab, '!', error.message || message('failed'), '#b42318');
+  }
+}
+
+// A user can spend longer selecting an element than the MV3 worker stays alive.
+// Wake it only on confirmation, never fall back to capturing the whole page.
+chrome.runtime.onMessage.addListener((request, sender, respond) => {
+  if (request?.type !== 'capture-element' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.tab) return;
+  captureAndReport(sender.tab, async (tab) => {
+    const { url, title, html } = request;
+    if (!/^https?:\/\//i.test(url) || url !== tab.url || url !== sender.url) throw Error(message('urlChanged'));
+    if (!html || !title) throw Error(message('pickerEmpty'));
+    if (new TextEncoder().encode(html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
+    return savePage(url, { url, title, html, text: '', metadata: '', selectedElement: true });
+  }).then(respond);
+  return true;
+});
+
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({ id: 'capture', title: message('captureMenu'), contexts: ['page'] });
+  chrome.contextMenus.create({
+    id: 'capture-element', title: message('captureElementMenu'), contexts: ['page', 'link', 'image', 'selection'],
+    documentUrlPatterns: ['http://*/*', 'https://*/*'],
+  });
+  chrome.contextMenus.create({
+    id: 'capture-inspiration', title: message('captureInspirationMenu'), contexts: ['selection'],
+    documentUrlPatterns: ['http://*/*', 'https://*/*'],
+  });
 });
-chrome.action.onClicked.addListener(captureAndReport);
+chrome.action.onClicked.addListener(tab => captureAndReport(tab));
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  if (info.menuItemId === 'capture') captureAndReport(tab);
+  if (info.menuItemId === 'capture') return captureAndReport(tab);
+  if (info.menuItemId === 'capture-element') return startPicker(tab, info.frameId);
+  if (info.menuItemId === 'capture-inspiration') return captureAndReport(tab, () => captureInspiration(info, tab));
 });

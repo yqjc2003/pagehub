@@ -8,9 +8,9 @@ use std::{
 };
 use url::Url;
 
-pub(crate) const MAX_IMAGE: usize = 2 * 1024 * 1024;
-const MAX_TOTAL: usize = 8 * 1024 * 1024;
-const MAX_IMAGES: usize = 24;
+pub(crate) const MAX_IMAGE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TOTAL: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_IMAGES: usize = 128;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LocalImage {
@@ -219,7 +219,7 @@ async fn download(mut url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>)
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| "图片下载失败")? {
             if bytes.len() + chunk.len() > MAX_IMAGE {
-                return Err("图片超过大小限制".into());
+                return Err(format!("超出单张 {} MiB 上限", MAX_IMAGE >> 20));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -242,6 +242,9 @@ pub async fn download_one(source: &str, page_url: &str) -> Result<LocalImage, St
 }
 
 fn image_sources(markdown: &str) -> Vec<String> {
+    if let Some(html) = crate::html_body::fragment(markdown) {
+        return crate::html_body::images(html);
+    }
     let mut sources = Vec::new();
     for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
         if let Event::Start(Tag::Image { dest_url, .. }) = event {
@@ -254,14 +257,17 @@ fn image_sources(markdown: &str) -> Vec<String> {
     sources
 }
 
-pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, usize) {
+pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, Option<String>) {
     let sources = image_sources(markdown);
     let Ok(base) = Url::parse(page_url) else {
-        return (vec![], sources.len());
+        return (vec![], (!sources.is_empty()).then(|| "网页地址无效，无法保存图片。".into()));
     };
     let bilibili_page = base.host_str().is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"));
     let mut images = Vec::new();
-    let mut skipped = sources.len().saturating_sub(MAX_IMAGES);
+    let mut failures = std::collections::BTreeMap::new();
+    if sources.len() > MAX_IMAGES {
+        failures.insert(format!("超出每篇 {MAX_IMAGES} 张上限"), sources.len() - MAX_IMAGES);
+    }
     let mut total = 0;
     let mut downloads = stream::iter(sources.into_iter().take(MAX_IMAGES))
         .map(|source| {
@@ -294,10 +300,21 @@ pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, usize)
                     data: STANDARD.encode(bytes),
                 });
             }
-            _ => skipped += 1,
+            Ok(_) => {
+                let reason = format!("超出每篇 {} MiB 上限", MAX_TOTAL >> 20);
+                *failures.entry(reason).or_default() += 1;
+            }
+            Err(reason) => *failures.entry(reason).or_default() += 1,
         }
     }
-    (images, skipped)
+    let skipped: usize = failures.values().sum();
+    let warning = (skipped > 0).then(|| {
+        let reasons = failures.into_iter()
+            .map(|(reason, count)| format!("{reason} {count} 张"))
+            .collect::<Vec<_>>().join("，");
+        format!("有 {skipped} 张图片无法保存（{reasons}），正文中将显示替代文字。")
+    });
+    (images, warning)
 }
 
 #[cfg(test)]

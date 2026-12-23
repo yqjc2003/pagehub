@@ -87,8 +87,10 @@ try {
   const read = () => tool('pagehub_read', { id: row.id });
   if ((await search()).snippet || !(await read()).isError) throw new Error('未授权时返回了正文');
   if (!(await tool('pagehub_read', {url})).isError) throw new Error('未授权时允许按网址读取正文');
+  const paragraph = () => tool('pagehub_search', { query: '正文', scope: 'paragraph' });
+  if (!(await paragraph()).isError) throw new Error('未授权时允许按段落查询正文');
   writeFileSync(join(temporary, 'mcp-http-read.enabled'), '1');
-  if (!(await search()).snippet?.includes('隔离测试正文') || JSON.parse((await read()).content[0].text).body !== row.body) throw new Error('HTTP 正文检索失败');
+  if (!(await search()).snippet?.includes('隔离测试正文') || (await read()).structuredContent?.body_format !== 'markdown' || !(await paragraph()).structuredContent?.items?.[0].snippet.includes('隔离测试正文')) throw new Error('HTTP 正文检索失败');
   if ((await tool('pagehub_read', {url})).structuredContent?.id !== row.id) throw new Error('HTTP 网址读取失败');
   writeFileSync(join(temporary, 'mcp-stdio-notes.enabled'), '1');
   if (!(await tool('pagehub_get_notes', {id:row.id})).isError) throw new Error('HTTP 不应继承 stdio 批注权限');

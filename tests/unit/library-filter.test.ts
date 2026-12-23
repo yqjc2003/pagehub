@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag } from '../../src/library-filter.mjs';
+import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from '../../src/library-filter.mjs';
 
 describe('桌面收藏筛选', () => {
   it('保留后端相关性顺序，仍可选择时间排序', () => {
@@ -39,10 +39,45 @@ describe('桌面收藏筛选', () => {
     expect(matchesLibraryView({ ...item, liked: false }, 'liked', [])).toBe(false);
   });
 
-  it('笔记入口也应用标签交集，保留手写文章和原有阅读笔记', () => {
+  it('笔记入口也应用标签交集，只计入摘录和批注', () => {
     expect(matchesLibraryView({ ...item, note_count: 1 }, 'notes', ['工具'])).toBe(true);
-    expect(matchesLibraryView({ ...item, content_type: 'note' }, 'notes', ['工具'])).toBe(true);
+    expect(matchesLibraryView({ ...item, content_type: 'note' }, 'notes', ['工具'])).toBe(false);
+    const clip = { ...item, inspiration: { preview: '便签', url: '' } };
+    expect(matchesLibraryView(clip, 'notes', [])).toBe(true);
+    expect(matchesLibraryView(clip, 'unread', [])).toBe(false);
+    const article = { ...item, id: 3, content_type: 'note' };
+    expect(matchesLibraryView(article, 'unread', [])).toBe(true);
+    expect(inspirationGroups([article], [])).toEqual([]);
+    const note = { item_id: 3, body: '批注' };
+    expect(inspirationGroups([article], [note])).toEqual([{ item: article, standalone: false, entries: [note] }]);
     expect(matchesLibraryView({ ...item, note_count: 1 }, 'notes', ['博客'])).toBe(false);
+  });
+
+  it('灵感独立使用文章的标签体系：独立摘录、逐条笔记过滤、搜索及无标签', () => {
+    const items = [{ id: 1, tags: ['文章'], content_type: 'article' }, { id: 2, tags: ['工具'], content_type: 'note', inspiration: { preview: '摘录', url: 'https://example.com/' } }];
+    const notes = [{ id: 10, item_id: 1, tags: ['工具', 'AI'], body: '想法', anchor_text: '原文' },
+      { id: 11, item_id: 1, tags: [], body: '另一条', anchor_text: '' }];
+    const groups = inspirationGroups(items, notes, ['工具']);
+    expect(groups.map(g => [g.item.id, g.standalone, g.entries.map(e => e.id)])).toEqual([[1, false, [10]], [2, true, []]]);
+    expect(inspirationGroups(items, notes, ['文章'])).toEqual([]);
+    expect(inspirationGroups(items, notes, [], true)[0].entries.map(e => e.id)).toEqual([11]);
+    expect(inspirationGroups(items, notes, [], false, '原文')[0].entries.map(e => e.id)).toEqual([10]);
+    expect(inspirationGroups(items, notes, ['工具', 'ai'])[0].entries.map(e => e.id)).toEqual([10]);
+  });
+
+  it('灵感按每条笔记或摘录的收录时间排序，保留来源和同一篇文章的多条笔记', () => {
+    const article = { id: 1, created_at: '2025-01-01' };
+    const clip = { id: 2, created_at: '2026-01-02', inspiration: {} };
+    const notes = [
+      { id: 1, item_id: 1, created_at: '2026-01-01' },
+      { id: 2, item_id: 1, created_at: '2026-01-03' },
+    ];
+    const groups = inspirationGroups([article, clip], notes);
+    const newest = inspirationRows(groups, 'newest');
+    expect(newest.map(row => row.note)).toEqual([notes[1], null, notes[0]]);
+    expect(newest.map(row => row.item)).toEqual([article, clip, article]);
+    expect(inspirationRows(groups, 'oldest')).toEqual([...newest].reverse());
+    expect(inspirationRows(groups, 'relevance').map(row => row.note)).toEqual([...notes, null]);
   });
 
   it('标签数量按当前入口统计，每条收藏只计一次', () => {

@@ -28,23 +28,176 @@ describe('Edge 扩展', () => {
     const setTitle = vi.fn();
     const sendNativeMessage = vi.fn().mockResolvedValue({ ok: true, data: { status: 'created' } });
     const onClicked = { addListener: vi.fn() };
+    const menuClicked = { addListener: vi.fn() };
+    const executeScript = vi.fn(async (_details: { files: string[] }) => [{ result: { url } }]);
     const chrome = {
       i18n: { getMessage: (key: string) => messages[key].message },
-      runtime: { onInstalled: { addListener: (fn: () => void) => fn() }, sendNativeMessage },
+      runtime: { onInstalled: { addListener: (fn: () => void) => fn() }, onMessage: { addListener: vi.fn() }, sendNativeMessage },
       action: { onClicked, setTitle, setBadgeBackgroundColor: vi.fn(), setBadgeText: vi.fn() },
-      contextMenus: { create, onClicked: { addListener: vi.fn() } },
-      scripting: { executeScript: async () => [{ result: { url } }] },
+      contextMenus: { create, onClicked: menuClicked },
+      scripting: { executeScript },
     };
     runInNewContext(script, { chrome, URL, TextEncoder });
     expect(create.mock.calls[0][0].title).toBe(locale === 'zh_CN' ? '收录' : 'Save to PageHub');
+    expect(create.mock.calls[1][0]).toMatchObject({
+      id: 'capture-element',
+      title: locale === 'zh_CN' ? '收录指定元素' : 'Save a specific element',
+    });
+    expect(create.mock.calls[2][0]).toMatchObject({
+      id: 'capture-inspiration', contexts: ['selection'],
+      title: locale === 'zh_CN' ? '收录为灵感' : 'Save as inspiration',
+    });
+    for (const match of read('extension/pick-element.js').matchAll(/(?:message|button)\('(\w+)'/g)) {
+      expect(messages[match[1]]?.message).toBeTruthy();
+    }
     const click = onClicked.addListener.mock.calls[0][0];
     await click({ id: 1, url: 'edge://settings/' });
     expect(sendNativeMessage).not.toHaveBeenCalled();
     expect(setTitle).toHaveBeenLastCalledWith({ tabId: 1, title: messages.unsupported.message });
     await click({ id: 1, url });
     expect(setTitle).toHaveBeenLastCalledWith({ tabId: 1, title: messages.saved.message });
+    await menuClicked.addListener.mock.calls[0][0]({ menuItemId: 'capture' }, { id: 1, url });
+    const ordinary = [['capture-page.js'], ['prepare-page.js'], ['capture-page.js']];
+    expect(executeScript.mock.calls.map(([details]) => details.files)).toEqual([...ordinary, ...ordinary]);
+    expect(sendNativeMessage.mock.calls[1][1].page).not.toHaveProperty('selectedElement');
     sendNativeMessage.mockRejectedValueOnce(new Error());
     await click({ id: 1, url });
     expect(setTitle).toHaveBeenLastCalledWith({ tabId: 1, title: messages.unavailable.message });
+    const onMenu = menuClicked.addListener.mock.calls[0][0];
+    await onMenu({ menuItemId: 'capture-inspiration', pageUrl: url, selectionText: '  摘录 <b>  ' }, { id: 1, url, title: '来源页面' });
+    expect(sendNativeMessage).toHaveBeenLastCalledWith('tech.sxyicheng.pagehub', {
+      kind: 'inspiration', url, title: '来源页面', selection: '摘录 <b>',
+    });
+    expect(setTitle).toHaveBeenLastCalledWith({ tabId: 1, title: messages.inspirationSaved.message });
+    const count = sendNativeMessage.mock.calls.length;
+    await onMenu({ menuItemId: 'capture-inspiration', pageUrl: url, selectionText: '  ' }, { id: 1, url });
+    expect(sendNativeMessage).toHaveBeenCalledTimes(count);
+    expect(setTitle).toHaveBeenLastCalledWith({ tabId: 1, title: messages.inspirationEmpty.message });
+    // Only selected text is sent; there is no full-page script or AI capture.
+    expect(executeScript.mock.calls.map(([details]) => details.files)).toEqual([...ordinary, ...ordinary, ...ordinary]);
+  });
+});
+
+describe('收录指定元素', () => {
+  function setup() {
+    const tab = { id: 3, url: 'https://github.com/user/project' };
+    const sender = { id: 'test', url: tab.url, tab, frameId: 0 };
+    const request = { type: 'capture-element', url: tab.url, title: '片段', html: '<p>正文</p>' };
+    const executeScript = vi.fn().mockResolvedValue([]);
+    const sendNativeMessage = vi.fn().mockResolvedValue({ ok: true, data: { status: 'created' } });
+    const onClicked = { addListener: vi.fn() };
+    const onMessage = { addListener: vi.fn() };
+    const chrome = {
+      i18n: { getMessage: (key: string) => key },
+      runtime: { id: 'test', onInstalled: { addListener: vi.fn() }, onMessage, sendNativeMessage },
+      action: { onClicked: { addListener: vi.fn() }, setTitle: vi.fn(), setBadgeBackgroundColor: vi.fn(), setBadgeText: vi.fn() },
+      contextMenus: { onClicked }, scripting: { executeScript },
+    };
+    runInNewContext(script, { chrome, URL, TextEncoder });
+    const click = onClicked.addListener.mock.calls[0][0];
+    const receive = onMessage.addListener.mock.calls[0][0];
+    const confirm = () => new Promise(resolve => expect(receive(request, sender, resolve)).toBe(true));
+    return { tab, sender, request, executeScript, sendNativeMessage, click, receive, confirm };
+  }
+
+  it('仅在新菜单点击时加载选择器，确认后直接保存选区，不读取 README 或滚动页面', async () => {
+    const { tab, executeScript, sendNativeMessage, click, confirm } = setup();
+    await click({ menuItemId: 'capture-element' }, tab);
+    expect(executeScript).toHaveBeenCalledExactlyOnceWith({
+      target: { tabId: tab.id }, files: ['capture-element.js', 'pick-element.js'],
+    });
+    expect(sendNativeMessage).not.toHaveBeenCalled();
+    await expect(confirm()).resolves.toEqual({ ok: true, title: 'saved' });
+    expect(sendNativeMessage).toHaveBeenCalledExactlyOnceWith('tech.sxyicheng.pagehub', {
+      url: tab.url, page: { url: tab.url, title: '片段', html: '<p>正文</p>', text: '', metadata: '', selectedElement: true },
+    });
+    expect(executeScript).toHaveBeenCalledTimes(1);
+    for (const file of executeScript.mock.calls[0][0].files) {
+      expect(read('scripts/pack-extension.ps1')).toContain(file);
+      expect(read('src-tauri/build.rs')).toContain(file);
+    }
+  });
+
+  it('拒绝非主页面、空选区、超限正文和地址变化，不回退到整页收录', async () => {
+    const { sender, request, sendNativeMessage, executeScript, receive, confirm } = setup();
+    expect(receive(request, { ...sender, frameId: 1 }, vi.fn())).toBeUndefined();
+    expect(receive(request, { ...sender, id: 'other' }, vi.fn())).toBeUndefined();
+    request.html = '';
+    await expect(confirm()).resolves.toEqual({ ok: false, title: 'pickerEmpty' });
+    request.html = '文'.repeat(710000);
+    await expect(confirm()).resolves.toEqual({ ok: false, title: 'articleTooLarge' });
+    sender.tab.url += '/changed';
+    await expect(confirm()).resolves.toEqual({ ok: false, title: 'urlChanged' });
+    expect(sendNativeMessage).not.toHaveBeenCalled();
+    expect(executeScript).not.toHaveBeenCalled();
+  });
+});
+
+describe('Project README capture', () => {
+  function setup(url: string, response: Response, querySelector: (selector: string) => unknown = () => null) {
+    const fetch = vi.fn().mockResolvedValue(response);
+    const sendNativeMessage = vi.fn().mockResolvedValue({ ok: true, data: {} });
+    const onClicked = { addListener: vi.fn() };
+    const executeScript = vi.fn(async ({ func, args }) => [{ result: func ? await func(...args) : { url } }]);
+    const chrome = {
+      i18n: { getMessage: (key: string) => key },
+      runtime: { onInstalled: onClicked, onMessage: { addListener: vi.fn() }, sendNativeMessage },
+      action: { onClicked }, contextMenus: { onClicked }, scripting: { executeScript },
+    };
+    const capture = runInNewContext(script + '\ncapture', {
+      chrome, URL, TextEncoder, fetch, AbortSignal, location: { href: url },
+      document: { querySelector },
+    });
+    return { run: () => capture({ id: 1, url }), executeScript, sendNativeMessage, fetch };
+  }
+
+  it.each([
+    ['github.com/a/b', 'https://api.github.com/repos/a/b/readme'],
+    ['gitee.com/a/b', 'https://gitee.com/a/b/raw/master/README.md'],
+    ['gitlab.com/a/sub/b', 'https://gitlab.com/a/sub/b/-/raw/HEAD/README.md'],
+    ['huggingface.co/a/b', 'https://huggingface.co/a/b/raw/main/README.md'],
+    ['huggingface.co/datasets/a/b', 'https://huggingface.co/datasets/a/b/raw/main/README.md'],
+    ['huggingface.co/spaces/a/b', 'https://huggingface.co/spaces/a/b/raw/main/README.md'],
+  ])('reads only README on %s', async (path, raw) => {
+    const url = 'https://' + path + '/?x=1#top';
+    const task = setup(url, new Response('# Intro'));
+    await task.run();
+    expect(task.fetch).toHaveBeenCalledWith(raw, expect.anything());
+    expect(task.executeScript).toHaveBeenCalledTimes(1);
+    expect(task.sendNativeMessage.mock.calls[0][1].page).toMatchObject({ url, readme: '# Intro', html: '' });
+  });
+
+  it.each(['github.com/a', 'github.com/a/b/issues/2', 'gitlab.com/a/b/-/issues', 'github.com.evil.test/a/b', 'huggingface.co/blog/news'])('keeps normal capture on %s', async path => {
+    const task = setup('https://' + path, new Response());
+    await task.run();
+    expect(task.executeScript.mock.calls[1][0].files).toEqual(['prepare-page.js']);
+    expect(task.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects login HTML without scrolling or saving', async () => {
+    const task = setup('https://github.com/a/b', new Response('<html>login</html>'));
+    await expect(task.run()).rejects.toThrow('readmeUnavailable');
+    expect(task.executeScript).toHaveBeenCalledTimes(1);
+    expect(task.sendNativeMessage).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes short Hub projects from profiles by the files tab', async () => {
+    const profile = setup('https://huggingface.co/author', new Response());
+    await profile.run();
+    expect(profile.fetch).not.toHaveBeenCalled();
+    const model = setup('https://huggingface.co/model', new Response('# Model'), selector => selector.includes('/model/tree/'));
+    await model.run();
+    expect(model.sendNativeMessage.mock.calls[0][1].page.readme).toBe('# Model');
+  });
+
+  it('uses only the rendered README when the API is unavailable', async () => {
+    const html = '<article>README</article>';
+    const task = setup('https://github.com/a/b', new Response(null, { status: 403 }), () => ({
+      textContent: 'README',
+      cloneNode: () => ({ outerHTML: html, querySelectorAll: () => [] }),
+    }));
+    await task.run();
+    expect(task.executeScript).toHaveBeenCalledTimes(1);
+    expect(task.sendNativeMessage.mock.calls[0][1].page).toMatchObject({ html, readme: '' });
   });
 });

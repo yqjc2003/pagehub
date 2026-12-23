@@ -101,10 +101,10 @@ pub fn normalize_manual_tags(tags: Vec<String>) -> Result<Vec<String>, String> {
 
 #[cfg(test)]
 fn extract_page(html: &str, bilibili_opus: bool) -> Result<(String, String), String> {
-    extract_page_with_x(html, bilibili_opus, None)
+    extract_page_with_x(html, bilibili_opus, None, "https://example.org/")
 }
 
-fn extract_page_with_x(html: &str, bilibili_opus: bool, x_status: Option<&str>) -> Result<(String, String), String> {
+fn extract_page_with_x(html: &str, bilibili_opus: bool, x_status: Option<&str>, url: &str) -> Result<(String, String), String> {
     reject_protection_page(html)?;
     let document = Html::parse_document(html);
     let body_selector = Selector::parse("body").unwrap();
@@ -152,7 +152,7 @@ fn extract_page_with_x(html: &str, bilibili_opus: bool, x_status: Option<&str>) 
         article_root(&document).or_else(|| document.select(&body_selector).next())
     }
     .ok_or("网页没有可读取的正文")?;
-    let text = crate::markdown::from_html(&body.html())?;
+    let text = crate::html_body::capture(&body.html(), url)?;
     if title.is_empty()
         || text.trim().is_empty()
         || (document
@@ -662,41 +662,31 @@ async fn fetch_gitlab_source(project: &str) -> Result<Source, String> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Access {
+    Background,
+    Interactive,
+}
+
 pub async fn fetch_source(
     app: &tauri::AppHandle,
     raw_url: &str,
-    browser: bool,
+    access: Access,
 ) -> Result<Source, String> {
-    fetch_source_with_fallback(app, raw_url, browser, false).await
-}
-
-pub async fn fetch_public_source(app: &tauri::AppHandle, raw_url: &str) -> Result<Source, String> {
-    fetch_source_with_fallback(app, raw_url, false, true).await
-}
-
-async fn fetch_source_with_fallback(
-    app: &tauri::AppHandle,
-    raw_url: &str,
-    browser: bool,
-    summarize_blocked_url: bool,
-) -> Result<Source, String> {
-    if !browser {
-        match fetch_source_http(raw_url).await {
-            Ok(source) => return Ok(source),
-            Err(error) if summarize_blocked_url && is_protection_error(&error) => {
-                return Err(format!("{error}；请在浏览器中打开并使用插件收录。"))
-            }
-            Err(error) if summarize_blocked_url && error.contains("网页请求失败：404") => {
-                return Err(format!("{error}；页面可能不存在，可手工保存链接。"))
-            }
-            Err(_) => {}
+    // Both entry points use the same WebView profile. Only the GUI may prompt.
+    if matches!(
+        content_kind::detect(raw_url),
+        ContentKind::Repo | ContentKind::GithubRepo | ContentKind::Profile
+    ) {
+        if let Ok(source) = fetch_source_http(raw_url).await {
+            return Ok(source);
         }
     }
-    let page = match crate::browser_capture::capture(app, raw_url, summarize_blocked_url).await {
+    let page = match crate::browser_capture::capture(app, raw_url, access).await {
         Ok(crate::browser_capture::Capture::Page(page)) => page,
         Ok(crate::browser_capture::Capture::Deleted) => return Ok(Source::deleted()),
-        Err(error) if summarize_blocked_url && is_protection_error(&error) => {
-            return Err(format!("{error}；请在浏览器中打开并使用插件收录。"))
+        Err(error) if access == Access::Background && is_protection_error(&error) => {
+            return Err("网页访问受限，请在客户端更新时完成登录或验证".into())
         }
         Err(error) => return Err(error),
     };
@@ -709,6 +699,46 @@ pub async fn source_from_page(page: crate::browser_capture::Page) -> Result<Sour
         || page.text.len() > 24_000
     {
         return Err("页面内容超过大小限制".into());
+    }
+    // A deliberate selection can be a single paragraph, a table, or part of a
+    // repository page. Never reclassify it or replace it with fetched content.
+    if page.selected_element {
+        let mut source = Source {
+            deleted: false,
+            title: page.title.trim().chars().take(500).collect(),
+            body: crate::html_body::capture_element(&page.html, &page.url)?,
+            content_type: ContentKind::Article,
+            warning: None,
+            images: vec![],
+            incomplete: false,
+        };
+        archive_article_images(&mut source, &page.url).await;
+        return Ok(source);
+    }
+    if let Some(readme) = page.readme {
+        if readme.len() > 2 * 1024 * 1024 {
+            return Err("README 超过 2 MB".into());
+        }
+        let body = if readme.is_empty() {
+            crate::markdown::from_html(&page.html)?
+        } else {
+            readme
+        };
+        if body.trim().is_empty() {
+            return Err("未能读取 README".into());
+        }
+        return Ok(Source {
+            deleted: false,
+            title: page.title.chars().take(500).collect(),
+            body,
+            content_type: match content_kind::github_target(&page.url) {
+                Some(GithubTarget::Repository(..)) => ContentKind::GithubRepo,
+                _ => ContentKind::ProjectReadme,
+            },
+            warning: None,
+            images: vec![],
+            incomplete: false,
+        });
     }
     if let Some(target) = content_kind::github_target(&page.url) {
         if let Ok(source) = fetch_github_source(target).await {
@@ -784,13 +814,11 @@ async fn archive_video_cover(source: &mut Source, html: &str, url: &str) {
 
 async fn archive_article_images(source: &mut Source, url: &str) {
     if source.content_type == ContentKind::Article {
-        let (images, skipped) = crate::assets::archive(&source.body, url).await;
+        let (images, warning) = crate::assets::archive(&source.body, url).await;
         source.images = images;
-        source.incomplete = skipped > 0;
-        if skipped > 0 {
-            source.warning = Some(format!(
-                "有 {skipped} 张图片无法保存，正文中将显示替代文字。"
-            ));
+        if let Some(warning) = warning {
+            source.incomplete = true;
+            source.warning = Some(format!("{}{warning}", source.warning.take().unwrap_or_default()));
         }
     }
 }
@@ -893,7 +921,7 @@ fn web_source(html: &str, url: &str, rendered_text: Option<&str>) -> Result<Sour
     }
     if content_type == ContentKind::Article {
         let parsed_url = Url::parse(url.trim()).ok();
-        let (title, body) = extract_page_with_x(html, bilibili_kind == Some(ContentKind::Article), parsed_url.as_ref().and_then(content_kind::x_status_id))?;
+        let (title, body) = extract_page_with_x(html, bilibili_kind == Some(ContentKind::Article), parsed_url.as_ref().and_then(content_kind::x_status_id), url)?;
         return Ok(Source {
             deleted: false,
             title,
@@ -1089,6 +1117,22 @@ fn build_ai_request(
 }
 
 fn article_outline_and_text(body: &str) -> (Vec<String>, String) {
+    if let Some(html) = crate::html_body::fragment(body) {
+        let doc = Html::parse_fragment(html);
+        let headings = doc.select(&Selector::parse("h1,h2").unwrap())
+            .map(|h| h.text().collect::<String>().trim().chars().take(200).collect::<String>())
+            .filter(|s| !s.is_empty()).take(64).collect();
+        let mut text = String::new();
+        for node in doc.root_element().descendants() {
+            let Some(value) = node.value().as_text() else { continue };
+            if node.ancestors().filter_map(scraper::ElementRef::wrap).any(|p|
+                matches!(p.value().name(), "pre" | "script" | "style" | "template" | "noscript")) { continue; }
+            text.push_str(value);
+            text.push(' ');
+            if text.len() >= 72_000 { break; }
+        }
+        return (headings, prefix_chars(&strip_resource_urls(&text), 18_000));
+    }
     let mut headings = Vec::new();
     let mut text = String::new();
     let mut heading: Option<String> = None;
@@ -1218,17 +1262,13 @@ async fn call_ai(
     app: Option<&tauri::AppHandle>,
 ) -> Result<ModelResult, String> {
     let id = uuid::Uuid::new_v4().to_string();
-    let started = std::time::Instant::now();
     let no_thinking = request["reasoning_effort"].as_str() == Some("none");
-    crate::ai_diagnostics::record(app, &id, "request_started", serde_json::json!({"json_format": request.get("response_format").is_some(), "thinking_disabled": no_thinking}));
     crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "started", "model": request["model"].as_str().unwrap_or(""), "prompt": serde_json::to_string_pretty(&request["messages"]).unwrap_or_default(), "thinking_disabled": no_thinking}));
     let request_builder = client.post(format!("{api_url}/chat/completions"));
     let request_builder = if key.is_empty() { request_builder } else { request_builder.bearer_auth(key) };
     let response = match request_builder.json(request).send().await {
         Ok(response) => response,
-        Err(error) => {
-            let reason = if error.is_timeout() { "timeout" } else if error.is_connect() { "connect" } else { "network" };
-            crate::ai_diagnostics::record(app, &id, "request_failed", serde_json::json!({"reason": reason, "elapsed_ms": started.elapsed().as_millis()}));
+        Err(_) => {
             crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "failed", "error": "无法连接 AI 服务，请检查地址和网络。"}));
             return Err("无法连接 AI 服务，请检查地址和网络".into());
         }
@@ -1237,7 +1277,6 @@ async fn call_ai(
     if !response.status().is_success() {
         let body = response.text().await.unwrap_or_default();
         let reason = crate::ai_diagnostics::provider_error_category(&body);
-        crate::ai_diagnostics::record(app, &id, "http_error", serde_json::json!({"status": status.as_u16(), "reason": reason, "elapsed_ms": started.elapsed().as_millis()}));
         crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "failed", "error": format!("HTTP {}\n{}", status.as_u16(), body)}));
         if reason == "context_limit" { return Err("AI 输入超过模型上下文长度".into()); }
         return Err(format!(
@@ -1248,15 +1287,13 @@ async fn call_ai(
     let body = match response.text().await {
         Ok(body) => body,
         Err(_) => {
-            crate::ai_diagnostics::record(app, &id, "response_read_failed", serde_json::json!({"status": status.as_u16()}));
             crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "failed", "error": "无法读取 AI 服务响应。"}));
             return Err("AI 服务返回了无效响应".into());
         }
     };
     let data: serde_json::Value = match serde_json::from_str(&body) {
         Ok(data) => data,
-        Err(error) => {
-            crate::ai_diagnostics::record(app, &id, "response_json_invalid", serde_json::json!({"line": error.line(), "column": error.column()}));
+        Err(_) => {
             crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "failed", "error": format!("AI 服务返回了无效响应：\n{body}")}));
             return Err("AI 服务返回了无效响应".into());
         }
@@ -1267,17 +1304,14 @@ async fn call_ai(
     let finish = crate::ai_diagnostics::finish_reason(data["choices"][0]["finish_reason"].as_str());
     crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "response", "reasoning": reasoning, "content": content, "finish_reason": finish}));
     if content.trim().is_empty() && finish == "length" {
-        crate::ai_diagnostics::record(app, &id, "output_exhausted", serde_json::json!({"status": status.as_u16(), "finish_reason": finish, "has_reasoning": !reasoning.is_empty()}));
         crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "parse_failed", "error": "模型耗尽输出额度，未返回最终结果。"}));
         return Err("AI 输出额度耗尽".into());
     }
     if !message["content"].is_string() {
-        crate::ai_diagnostics::record(app, &id, "missing_content", serde_json::json!({"status": status.as_u16(), "finish_reason": finish, "has_reasoning": !reasoning.is_empty()}));
         crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "parse_failed", "error": "AI 服务未返回文本结果。"}));
         return Err("AI 服务未返回解析结果".into());
     }
     if request.get("response_format").is_none() {
-        crate::ai_diagnostics::record(app, &id, "completed", serde_json::json!({"status": status.as_u16(), "finish_reason": finish, "elapsed_ms": started.elapsed().as_millis()}));
         return Ok(ModelResult {
             summary: content.trim().to_string(),
             tags: vec![],
@@ -1285,16 +1319,8 @@ async fn call_ai(
         });
     }
     match serde_json::from_str(content) {
-        Ok(result) => {
-            crate::ai_diagnostics::record(app, &id, "completed", serde_json::json!({"status": status.as_u16(), "finish_reason": finish, "elapsed_ms": started.elapsed().as_millis()}));
-            Ok(result)
-        }
-        Err(error) => {
-            let error: serde_json::Error = error;
-            let category = match error.classify() { serde_json::error::Category::Io => "io", serde_json::error::Category::Syntax => "syntax", serde_json::error::Category::Data => "data", serde_json::error::Category::Eof => "eof" };
-            let value = serde_json::from_str::<serde_json::Value>(content).ok();
-            let field_type = |name: &str| match value.as_ref().and_then(|v| v.get(name)) { None => "missing", Some(serde_json::Value::String(_)) => "string", Some(serde_json::Value::Array(_)) => "array", Some(serde_json::Value::Null) => "null", Some(_) => "other" };
-            crate::ai_diagnostics::record(app, &id, "result_parse_failed", serde_json::json!({"status": status.as_u16(), "finish_reason": finish, "category": category, "line": error.line(), "column": error.column(), "summary_type": field_type("summary"), "tags_type": field_type("tags"), "has_reasoning": !reasoning.is_empty(), "content_chars": content.chars().count()}));
+        Ok(result) => Ok(result),
+        Err(_) => {
             crate::ai_diagnostics::emit(app, serde_json::json!({"id": id, "stage": "parse_failed", "error": "模型结果未符合摘要和标签的 JSON 格式。"}));
             Err("AI 返回的摘要或标签格式无效".into())
         }
@@ -1309,9 +1335,9 @@ pub async fn analyze(
     key: &str,
     available_tags: &[String],
     system_prompt: &str,
-    browser: bool,
+    access: Access,
 ) -> Result<Analysis, String> {
-    let source = fetch_source_with_fallback(app, raw_url, browser, true).await?;
+    let source = fetch_source(app, raw_url, access).await?;
     analyze_source(source, raw_url, api_url, model, key, available_tags, system_prompt, Some(app)).await
 }
 
@@ -1475,6 +1501,42 @@ pub async fn analyze_source(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn selected_element_is_an_article_even_on_project_video_and_index_pages() {
+        for url in ["https://github.com/a/b", "https://www.bilibili.com/video/av123", "https://example.org/"] {
+            let page = serde_json::from_value(serde_json::json!({
+                "url": url, "title": "选中的段落", "metadata": "<meta name='description' content='整页'>",
+                "text": "导航", "selectedElement": true, "html": "<p style='font-weight:700'>短文</p>"
+            })).unwrap();
+            let source = tauri::async_runtime::block_on(super::source_from_page(page)).unwrap();
+            assert_eq!(source.content_type, ContentKind::Article);
+            assert_eq!(crate::html_body::plain(&source.body).trim(), "短文");
+            let result = crate::analyze_without_ai(source).unwrap();
+            assert!(result.body.contains("font-weight:700"));
+            assert_eq!(result.title, "选中的段落");
+        }
+    }
+
+    #[test]
+    fn extension_readme_keeps_project_body() {
+        for (host, expected) in [
+            ("github.com", "github_repo"),
+            ("gitlab.com", "project_readme"),
+            ("huggingface.co", "project_readme"),
+        ] {
+            let page = serde_json::from_value(serde_json::json!({
+                "url": format!("https://{host}/owner/repo"),
+                "title": "owner/repo", "metadata": "", "text": "navigation",
+                "html": "<article><h1>Project</h1></article>",
+                "readme": if host == "gitlab.com" { "" } else { "# Project" }
+            })).unwrap();
+            let source = tauri::async_runtime::block_on(super::source_from_page(page)).unwrap();
+            assert_eq!(source.content_type.as_str(), expected);
+            assert!(!source.content_type.is_link_only());
+            assert_eq!(source.body.trim(), "# Project");
+        }
+    }
+
+    #[test]
     fn bilibili_cover_api_accepts_video_identifiers_only() {
         assert_eq!(super::bilibili_video_id("https://www.bilibili.com/video/BV1xf4y1J7eN?p=8"), Some(("bvid", "BV1xf4y1J7eN".into())));
         assert_eq!(super::bilibili_video_id("https://www.bilibili.com/video/av71524381/"), Some(("aid", "71524381".into())));
@@ -1544,7 +1606,7 @@ mod tests {
         let structured = r#"<title>新闻正文</title><script type="application/ld+json">{"@graph":[{"@type":"WebSite"},{"@type":"NewsArticle"}]}</script><main><p>一则简讯。</p></main>"#;
         let source = web_source(structured, "https://example.com/news/123", None).unwrap();
         assert_eq!(source.content_type, ContentKind::Article);
-        assert_eq!(source.body, "一则简讯。");
+        assert_eq!(crate::html_body::plain(&source.body), "一则简讯。");
     }
 
     #[test]
@@ -1650,7 +1712,7 @@ mod tests {
     fn extracts_title_and_body_without_scripts() {
         let (title, body) = extract_page("<html><head><title> Hello   World </title></head><body><p>正文</p><script>ignore me</script><style>.x{}</style><p>内容</p></body></html>", false).unwrap();
         assert_eq!(title, "Hello World");
-        assert_eq!(body, "正文\n\n内容");
+        assert_eq!(crate::html_body::plain(&body), "正文 内容");
     }
     #[test]
     fn extracts_wechat_with_empty_document_title_and_hidden_article() {
@@ -1898,8 +1960,8 @@ mod tests {
             "<title>文章</title><nav>导航</nav><article><h2>章节</h2><p>{content}</p></article>"
         );
         let (_, body) = extract_page(&html, false).unwrap();
-        assert!(body.starts_with("## 章节\n\n"));
-        assert!(body.ends_with(&content));
+        assert!(body.contains("<h2>章节</h2>"));
+        assert!(body.contains(&content));
         assert!(!body.contains("导航"));
     }
 
@@ -1949,7 +2011,7 @@ mod tests {
         assert_eq!(source.content_type, ContentKind::Article);
         assert_eq!(source.title, "专栏标题");
         assert!(source.body.contains("第一段短正文。"));
-        assert!(source.body.contains("[参考链接](https://example.com/)"));
+        assert!(source.body.contains("href=\"https://example.com/\""));
         for unwanted in ["导航", "相关推荐", "只用于介绍"] {
             assert!(!source.body.contains(unwanted));
         }

@@ -32,8 +32,14 @@ fn fenced_code(lines: &[String], language: &str) -> String {
 }
 
 fn wechat_pre(handlers: &dyn Handlers, element: htmd::Element) -> Option<HandlerResult> {
+    let language = element.attrs.iter().find(|a| a.name.local.as_ref() == "data-lang")
+        .map(|a| a.value.as_ref()).filter(|s| s.len() <= 40 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+#-_".contains(&b))).unwrap_or("");
     if !has_class(&element, "code-snippet__js") {
-        return handlers.fallback(element);
+        let mut code = String::new();
+        code_text(element.node, &mut code);
+        if code.is_empty() {return handlers.fallback(element);}
+        if code.ends_with('\n') {code.pop();}
+        return Some(format!("\n\n{}\n\n", fenced_code(&[code], language)).into());
     }
     let mut lines = Vec::new();
     for child in element.node.children.borrow().iter() {
@@ -55,16 +61,6 @@ fn wechat_pre(handlers: &dyn Handlers, element: htmd::Element) -> Option<Handler
     if lines.is_empty() {
         return handlers.fallback(element);
     }
-    let language = element
-        .attrs
-        .iter()
-        .find(|a| a.name.local.as_ref() == "data-lang")
-        .map(|a| a.value.as_ref())
-        .filter(|s| {
-            s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"+#-_".contains(&b))
-        })
-        .unwrap_or("");
     Some(format!("\n\n{}\n\n", fenced_code(&lines, language)).into())
 }
 
@@ -105,6 +101,7 @@ fn legacy_snippet(lines: &[&str]) -> Option<(usize, String)> {
 }
 
 pub fn reading_markdown<'a>(body: &'a str, url: &str) -> std::borrow::Cow<'a, str> {
+    if crate::html_body::fragment(body).is_some() { return body.into(); }
     if !body.contains("```")
         || !url::Url::parse(url).is_ok_and(|u| u.host_str() == Some("mp.weixin.qq.com"))
         || !body.lines().any(|line| line.trim_end() == "*")
@@ -252,14 +249,14 @@ pub fn from_html(input: &str) -> Result<String, String> {
 }
 
 pub fn render(input: &str, images: &[crate::assets::LocalImage]) -> Result<String, String> {
-    if images.len() > 24 {
+    if images.len() > crate::assets::MAX_IMAGES {
         return Err("图片数量超过限制".into());
     }
     let mut assets = std::collections::HashMap::new();
     let mut total = 0;
     for image in images {
         total += crate::assets::validate(image)?.len();
-        if total > 8 * 1024 * 1024 {
+        if total > crate::assets::MAX_TOTAL {
             return Err("图片总大小超过限制".into());
         }
         assets.insert(
@@ -271,7 +268,7 @@ pub fn render(input: &str, images: &[crate::assets::LocalImage]) -> Result<Strin
 }
 
 pub fn render_refs(input: &str, images: &[crate::image_store::ImageRef]) -> Result<String, String> {
-    if images.len() > 24 {
+    if images.len() > crate::assets::MAX_IMAGES {
         return Err("图片数量超过限制".into());
     }
     let mut urls = std::collections::HashMap::new();
@@ -285,6 +282,9 @@ pub fn render_refs(input: &str, images: &[crate::image_store::ImageRef]) -> Resu
 }
 
 fn render_with_urls(input: &str, assets: std::collections::HashMap<&str,String>) -> Result<String,String> {
+    if let Some(html) = crate::html_body::fragment(input) {
+        return Ok(crate::html_body::clean(html, None, Some(assets.into_iter().map(|(k,v)| (k.to_owned(),v)).collect())));
+    }
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut missing_image = false;
@@ -355,6 +355,11 @@ mod tests {
         let input = r#"<div id="js_content"><ul><li>Node</li><li>Label</li></ul>
         <section class="code-snippet__fix code-snippet__js"><ul class="code-snippet__line-index code-snippet__js"><li></li><li></li><li></li></ul>
         <pre class="code-snippet__js" data-lang="sql"><code><span>CREATE</span>&nbsp;(n)</code><code><br></code><code>&nbsp;&nbsp;<span>RETURN</span> n &lt; 2</code></pre></section><p>之后的正文</p></div>"#;
+        let captured = crate::html_body::capture(input, "https://mp.weixin.qq.com/").unwrap();
+        assert!(captured.contains("CREATE (n)\n\n  RETURN n &lt; 2</code>"), "{captured}");
+        let converted = crate::export::as_markdown(&captured, "https://mp.weixin.qq.com/").unwrap();
+        assert!(converted.contains("```sql\nCREATE (n)\n\n  RETURN n < 2\n```"), "{converted}");
+        assert_eq!(captured.matches("<li>").count(), 2);
         let body = from_html(input).unwrap();
         let html = render(&body, &[]).unwrap();
         assert_eq!(html.matches("<pre>").count(), 1, "{body}");

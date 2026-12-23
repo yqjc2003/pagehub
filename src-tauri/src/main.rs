@@ -16,6 +16,8 @@ mod content_kind;
 mod export;
 mod local_mcp;
 mod markdown;
+mod html_body;
+mod knowledge;
 mod native_capture;
 mod search;
 mod stdio_mcp;
@@ -37,6 +39,8 @@ static DATA_MIGRATION: Mutex<()> = Mutex::new(());
 
 #[derive(Serialize)]
 struct Item {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspiration: Option<Inspiration>,
     id: i64,
     url: String,
     title: String,
@@ -295,6 +299,7 @@ fn initialize_database(conn: &Connection) -> Result<(), String> {
         ("end_offset", "INTEGER"),
         ("element_index", "INTEGER"),
         ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ("tags", "TEXT NOT NULL DEFAULT '[]'"),
     ] {
         if !note_columns.iter().any(|column| column == name) {
             conn.execute(
@@ -391,6 +396,9 @@ fn initialize_database(conn: &Connection) -> Result<(), String> {
             params![content_kind::detect(&url).as_str(), id],
         )
         .map_err(|e| e.to_string())?;
+    }
+    if !note_columns.iter().any(|column| column == "tags") {
+        conn.execute("UPDATE reader_notes SET tags = COALESCE((SELECT tags FROM items WHERE items.id = reader_notes.item_id), '[]')", []).map_err(|e| e.to_string())?;
     }
     initialize_sync_clock(conn)?;
     search::initialize_revisions(conn).map_err(|e| e.to_string())?;
@@ -502,11 +510,6 @@ fn read_ai_system_prompt(conn: &Connection) -> Result<String, String> {
     Ok(conn.query_row("SELECT value FROM settings WHERE key = 'ai_system_prompt'", [], |r| r.get::<_, String>(0))
         .optional().map_err(|e| e.to_string())?.filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| analysis::DEFAULT_AI_SYSTEM_PROMPT.to_string()))
-}
-
-#[tauri::command]
-fn set_ai_diagnostics_enabled(enabled: bool) {
-    ai_diagnostics::set_trace_enabled(enabled);
 }
 
 fn saved_ai_key_url(conn: &Connection, current_url: &str) -> Result<String, String> {
@@ -640,10 +643,14 @@ async fn fetch_ai_models(base: &str, key: &str) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 async fn analyze_url(app: tauri::AppHandle, url: String) -> Result<analysis::Analysis, String> {
+    analyze_link(app, url, analysis::Access::Interactive).await
+}
+
+async fn analyze_link(app: tauri::AppHandle, url: String, access: analysis::Access) -> Result<analysis::Analysis, String> {
     let settings = get_ai_settings(app.clone())?;
     let key = if settings.has_key { read_key(&app)? } else { String::new() };
     if !ai_is_configured(&settings) {
-        let source = analysis::fetch_public_source(&app, &url).await?;
+        let source = analysis::fetch_source(&app, &url, access).await?;
         return analyze_without_ai(source);
     }
     let available_tags = list_desktop_tags_in_db(&database(&app)?)?;
@@ -655,7 +662,7 @@ async fn analyze_url(app: tauri::AppHandle, url: String) -> Result<analysis::Ana
         &key,
         &available_tags,
         &settings.system_prompt,
-        false,
+        access,
     )
     .await?;
     let current_tags = list_desktop_tags_in_db(&database(&app)?)?;
@@ -740,10 +747,11 @@ struct ReaderNote {
     start_offset: Option<i64>,
     end_offset: Option<i64>,
     element_index: Option<i64>,
+    tags: Vec<String>,
 }
 
 fn list_notes_in_db(conn: &Connection, item_id: Option<i64>) -> Result<Vec<ReaderNote>, String> {
-    let mut stmt = conn.prepare("SELECT id, item_id, body, created_at, updated_at, anchor_text, start_offset, end_offset, element_index FROM reader_notes WHERE (?1 IS NULL OR item_id = ?1) ORDER BY item_id DESC, start_offset IS NULL, start_offset, id").map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT id, item_id, body, created_at, updated_at, anchor_text, start_offset, end_offset, element_index, tags FROM reader_notes WHERE (?1 IS NULL OR item_id = ?1) ORDER BY item_id DESC, start_offset IS NULL, start_offset, id").map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([item_id], |row| {
             Ok(ReaderNote {
@@ -756,6 +764,7 @@ fn list_notes_in_db(conn: &Connection, item_id: Option<i64>) -> Result<Vec<Reade
                 start_offset: row.get(6)?,
                 end_offset: row.get(7)?,
                 element_index: row.get(8)?,
+                tags: serde_json::from_str(&row.get::<_, String>(9)?).unwrap_or_default(),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -816,8 +825,29 @@ fn add_annotation(
     item_id: i64,
     body: String,
     anchor: AnnotationAnchor,
-) -> Result<(), String> {
-    add_annotation_in_db(&database(&app)?, item_id, &body, anchor)
+    tags: Option<Vec<String>>,
+) -> Result<i64, String> {
+    let conn = database(&app)?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    add_annotation_in_db(&tx, item_id, &body, anchor)?;
+    let id = tx.last_insert_rowid();
+    if let Some(tags) = tags {
+        set_note_tags_in_db(&tx, id, item_id, tags)?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+fn set_note_tags_in_db(conn: &Connection, id: i64, item_id: i64, tags: Vec<String>) -> Result<(), String> {
+    let tags = serde_json::to_string(&analysis::normalize_manual_tags(tags)?).map_err(|e| e.to_string())?;
+    let count = conn.execute("UPDATE reader_notes SET tags = ?1 WHERE id = ?2 AND item_id = ?3", params![tags, id, item_id]).map_err(|e| e.to_string())?;
+    if count == 0 { return Err("找不到这条笔记".into()); }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_reader_note_tags(app: tauri::AppHandle, id: i64, item_id: i64, tags: Vec<String>) -> Result<(), String> {
+    set_note_tags_in_db(&database(&app)?, id, item_id, tags)
 }
 
 fn edit_note_in_db(conn: &Connection, id: i64, item_id: i64, body: &str) -> Result<(), String> {
@@ -853,18 +883,24 @@ fn edit_reader_note(
     id: i64,
     item_id: i64,
     body: String,
+    tags: Option<Vec<String>>,
 ) -> Result<(), String> {
-    edit_note_in_db(&database(&app)?, id, item_id, &body)
+    let conn = database(&app)?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    edit_note_in_db(&tx, id, item_id, &body)?;
+    if let Some(tags) = tags { set_note_tags_in_db(&tx, id, item_id, tags)?; }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn add_reader_note(app: tauri::AppHandle, item_id: i64, body: String) -> Result<(), String> {
+fn add_reader_note(app: tauri::AppHandle, item_id: i64, body: String, tags: Option<Vec<String>>) -> Result<i64, String> {
     let body = body.trim();
     if body.is_empty() || body.chars().count() > 10000 {
         return Err("笔记不能为空，且不能超过 10000 字".into());
     }
     let conn = database(&app)?;
-    let count = conn
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let count = tx
         .execute(
             "INSERT INTO reader_notes (item_id, body) SELECT id, ?1 FROM items WHERE id = ?2",
             params![body, item_id],
@@ -873,7 +909,10 @@ fn add_reader_note(app: tauri::AppHandle, item_id: i64, body: String) -> Result<
     if count == 0 {
         return Err("找不到这条收藏".into());
     }
-    Ok(())
+    let id = tx.last_insert_rowid();
+    if let Some(tags) = tags { set_note_tags_in_db(&tx, id, item_id, tags)?; }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 #[tauri::command]
@@ -986,6 +1025,58 @@ fn create_note_article_in_db(conn: &Connection, note: NewNoteArticle) -> Result<
     Ok(())
 }
 
+#[derive(Serialize)]
+struct Inspiration {
+    preview: String,
+    url: String,
+}
+
+// Existing extension captures have no separate source column. Match only the
+// generated template so custom HTML and edited articles retain their layout.
+fn parse_inspiration(body: &str) -> Option<Inspiration> {
+    let html = html_body::fragment(body)?;
+    let decode = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">")
+        .replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&");
+    let (quote, url) = if let Some(clip) = html.strip_prefix("<!--pagehub:clip-->\n<blockquote>") {
+        (clip.strip_suffix("</blockquote>")?, String::new())
+    } else {
+        let (quote, source) = html.strip_prefix("<blockquote>")?
+            .split_once("</blockquote><p>来源：<a href=\"")?;
+        let (href, label) = source.strip_suffix("</a></p>")?.split_once("\">")?;
+        if href != label || href.contains(['<', '"']) {
+            return None;
+        }
+        let url = Url::parse(&decode(href)).ok()?;
+        if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+            return None;
+        }
+        (quote, url.to_string())
+    };
+    let text = quote.replace("<br>", "\n");
+    if text.contains('<') {
+        return None;
+    }
+    let text = decode(&text);
+    let mut preview: String = text.chars().take(300).collect();
+    if preview.len() < text.len() {
+        preview.push('…');
+    }
+    Some(Inspiration { preview, url })
+}
+
+// Browser-selected text is independent of the article URL's uniqueness.
+fn save_browser_inspiration_in_db(conn: &Connection, url: &str, title: &str, selection: &str) -> Result<(), String> {
+    let url = Url::parse(url).map_err(|_| "请输入有效的网址")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() { return Err("仅支持 HTTP 或 HTTPS 网址".into()); }
+    let selection = selection.trim();
+    if selection.is_empty() || selection.chars().count() > 10000 { return Err("选中的文字为空或超过 10000 字".into()); }
+    fn escape(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;") }
+    let title: String = (if title.trim().is_empty() { url.host_str().unwrap_or("网页灵感") } else { title.trim() }).chars().take(500).collect();
+    let summary: String = selection.chars().take(200).collect();
+    let body = format!("{}<blockquote>{}</blockquote><p>来源：<a href=\"{}\">{}</a></p>", html_body::PREFIX, escape(selection).replace("\r\n", "\n").replace('\n', "<br>"), escape(url.as_str()), escape(url.as_str()));
+    create_note_article_in_db(conn, NewNoteArticle { title, summary, body, tags: vec![] })
+}
+
 #[tauri::command]
 fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Result<(), String> {
     create_note_article_in_db(&database(&app)?, note)
@@ -1039,7 +1130,7 @@ fn save_item_in_db_with_note(
     }
     let source_incomplete = item.source_incomplete.unwrap_or(!source_note.is_empty());
     let images = if link_only && content_type != content_kind::ContentKind::Video { vec![] } else { item.images.unwrap_or_default() };
-    if images.len() > 24 {
+    if images.len() > crate::assets::MAX_IMAGES {
         return Err("图片数量超过限制".into());
     }
     let mut decoded = Vec::new();
@@ -1047,7 +1138,7 @@ fn save_item_in_db_with_note(
     for image in images {
         let bytes = assets::validate(&image)?;
         total_size += bytes.len();
-        if total_size > 8 * 1024 * 1024 {
+        if total_size > crate::assets::MAX_TOTAL {
             return Err("图片总大小超过限制".into());
         }
         if decoded
@@ -1174,9 +1265,10 @@ fn rename_desktop_tag_in_db(
     let normalized = analysis::normalize_manual_tags(vec![new_name.to_string()])?;
     let new_name = normalized.first().ok_or("标签不能为空")?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for table in ["items", "reader_notes"] {
     let rows = {
         let mut stmt = tx
-            .prepare("SELECT id, tags FROM items WHERE json_valid(tags)")
+            .prepare(&format!("SELECT id, tags FROM {table} WHERE json_valid(tags)"))
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -1208,11 +1300,12 @@ fn rename_desktop_tag_in_db(
         if renamed {
             let new_tags = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
             tx.execute(
-                "UPDATE items SET tags = ?1 WHERE id = ?2",
+                &format!("UPDATE {table} SET tags = ?1 WHERE id = ?2"),
                 params![new_tags, id],
             )
             .map_err(|e| e.to_string())?;
         }
+    }
     }
     tx.execute(
         "DELETE FROM custom_tags WHERE name = ?1 COLLATE NOCASE",
@@ -1241,9 +1334,10 @@ fn delete_desktop_tag_in_db(conn: &mut Connection, name: &str) -> Result<(), Str
         return Err("标签不能为空".into());
     }
     let tx = conn.transaction().map_err(|e| e.to_string())?;
+    for table in ["items", "reader_notes"] {
     let rows = {
         let mut stmt = tx
-            .prepare("SELECT id, tags FROM items WHERE json_valid(tags)")
+            .prepare(&format!("SELECT id, tags FROM {table} WHERE json_valid(tags)"))
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -1267,11 +1361,12 @@ fn delete_desktop_tag_in_db(conn: &mut Connection, name: &str) -> Result<(), Str
         if tags.len() != old_len {
             let new_tags = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
             tx.execute(
-                "UPDATE items SET tags = ?1 WHERE id = ?2",
+                &format!("UPDATE {table} SET tags = ?1 WHERE id = ?2"),
                 params![new_tags, id],
             )
             .map_err(|e| e.to_string())?;
         }
+    }
     }
     tx.execute(
         "DELETE FROM custom_tags WHERE name = ?1 COLLATE NOCASE",
@@ -1293,7 +1388,7 @@ fn list_desktop_tags(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 }
 
 fn list_desktop_tags_in_db(conn: &Connection) -> Result<Vec<String>, String> {
-    let mut stmt = conn.prepare("SELECT name FROM custom_tags UNION ALL SELECT json_each.value FROM items, json_each(CASE WHEN json_valid(items.tags) THEN items.tags ELSE '[]' END) WHERE json_each.type = 'text'")
+    let mut stmt = conn.prepare("SELECT name FROM custom_tags UNION ALL SELECT json_each.value FROM items, json_each(CASE WHEN json_valid(items.tags) THEN items.tags ELSE '[]' END) WHERE json_each.type = 'text' UNION ALL SELECT json_each.value FROM reader_notes, json_each(CASE WHEN json_valid(reader_notes.tags) THEN reader_notes.tags ELSE '[]' END) WHERE json_each.type = 'text'")
         .map_err(|e| e.to_string())?;
     let names = stmt
         .query_map([], |row| row.get::<_, String>(0))
@@ -1335,6 +1430,7 @@ fn set_item_tags(app: tauri::AppHandle, id: i64, tags: Vec<String>) -> Result<()
 
 #[derive(Serialize)]
 struct ReaderItem {
+    inspiration: Option<Inspiration>,
     id: i64,
     url: String,
     title: String,
@@ -1365,6 +1461,7 @@ fn get_reader_item_in_db(conn: &Connection, id: i64) -> Result<ReaderItem, Strin
         .map_err(|_| "找不到这条收藏".to_string())?;
     let images = image_store::refs(conn, Some(id))?;
     Ok(ReaderItem {
+        inspiration: (kind == "note").then(|| parse_inspiration(&body)).flatten(),
         id,
         content_type: content_kind::ContentKind::from_stored(&kind, &url),
         url,
@@ -1441,7 +1538,6 @@ async fn fetch_reader_content(
     }
     let settings = get_ai_settings(app.clone())?;
     let key = if settings.has_key { read_key(&app)? } else { String::new() };
-    let browser = existing.content_type == content_kind::ContentKind::Article;
     let (source, summary) = if ai_is_configured(&settings) {
         let available_tags = list_desktop_tags_in_db(&database(&app)?)?;
         let result = analysis::analyze(
@@ -1452,7 +1548,7 @@ async fn fetch_reader_content(
             &key,
             &available_tags,
             &settings.system_prompt,
-            browser,
+            analysis::Access::Interactive,
         )
         .await?;
         (
@@ -1468,7 +1564,7 @@ async fn fetch_reader_content(
             Some(result.summary),
         )
     } else {
-        let mut source = analysis::fetch_source(&app, &existing.url, browser).await?;
+        let mut source = analysis::fetch_source(&app, &existing.url, analysis::Access::Interactive).await?;
         let intro = source.page_intro();
         let summary = (!intro.is_empty()).then_some(intro);
         let note = if summary.as_ref().is_some_and(|value| !value.is_empty()) {
@@ -1614,6 +1710,7 @@ fn render_markdown(body: String, images: Vec<image_store::ImageRef>, url: Option
         return Err("正文过长，无法渲染".into());
     }
     markdown::render_refs(&markdown::reading_markdown(&body, url.as_deref().unwrap_or("")), &images)
+        .map(html_body::for_webview)
 }
 
 #[tauri::command]
@@ -1847,6 +1944,18 @@ async fn export_browser_extension(format: String) -> Result<Option<String>, Stri
 }
 
 #[tauri::command]
+fn convert_to_markdown(body: String, url: String) -> Result<String, String> {
+    export::as_markdown(&body, &url)
+}
+
+#[tauri::command]
+async fn export_html(app: tauri::AppHandle, id: i64) -> Result<Option<String>, String> {
+    let item = get_reader_item_in_db(&database(&app)?, id)?;
+    let images = export_images(&app, &item).await?;
+    export::html(item, images).await
+}
+
+#[tauri::command]
 async fn export_markdown(app: tauri::AppHandle, id: i64) -> Result<Option<String>, String> {
     let item = get_reader_item_in_db(&database(&app)?, id)?;
     let images = export_images(&app, &item).await?;
@@ -1908,6 +2017,8 @@ fn main() {
             export_browser_extension,
             open_edge_extension,
             export_markdown,
+            export_html,
+            convert_to_markdown,
             export_pdf,
             list_items,
             save_item,
@@ -1917,7 +2028,6 @@ fn main() {
             edit_item,
             delete_item,
             get_ai_settings,
-            set_ai_diagnostics_enabled,
             list_ai_models,
             save_ai_settings,
             analyze_url,
@@ -1931,6 +2041,7 @@ fn main() {
             set_item_state,
             list_reader_notes,
             list_all_reader_notes,
+            set_reader_note_tags,
             add_annotation,
             edit_reader_note,
             add_reader_note,
@@ -2442,6 +2553,39 @@ mod tests {
     }
 
     #[test]
+    fn browser_inspirations_and_shared_annotation_tags() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_database(&conn).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,tags) VALUES(1,'https://example.com/','文章','[\"共同\"]')", []).unwrap();
+        save_browser_inspiration_in_db(&conn, "https://example.com/", "来源", "<script>文字</script>\n第二行").unwrap();
+        save_browser_inspiration_in_db(&conn, "https://example.com/", "来源", "另一个选区").unwrap();
+        assert_eq!(conn.query_row("SELECT count(*) FROM items WHERE content_type='note' AND url IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+        let body: String = conn.query_row("SELECT body FROM items WHERE id=2", [], |r| r.get(0)).unwrap();
+        assert!(body.contains("&lt;script&gt;"));
+        let clip = get_reader_item_in_db(&conn, 2).unwrap().inspiration.unwrap();
+        assert_eq!(clip.preview, "<script>文字</script>\n第二行");
+        assert_eq!(clip.url, "https://example.com/");
+        let manual = format!("{}<!--pagehub:clip-->\n<blockquote>A &amp; B<br>文字</blockquote>", html_body::PREFIX);
+        assert_eq!(parse_inspiration(&manual).unwrap().preview, "A & B\n文字");
+        assert!(parse_inspiration("手写文章").is_none());
+        assert!(parse_inspiration(&format!("{}<blockquote>引用</blockquote>", html_body::PREFIX)).is_none());
+        let items = search::search(&conn, "", -1, 0, false).unwrap().items;
+        assert_eq!(items.iter().filter(|item| item.inspiration.is_some()).count(), 2);
+        assert!(parse_inspiration(&format!("{body}<p>补充</p>")).is_none());
+        assert!(parse_inspiration(&body.replace("https://example.com/", "javascript:alert(1)")).is_none());
+        assert!(body.contains("https://example.com/"));
+        assert!(save_browser_inspiration_in_db(&conn, "javascript:alert(1)", "非法", "选择").is_err());
+        add_annotation_in_db(&conn, 1, "", AnnotationAnchor { text: "引用".into(), start: 1, end: 3, element_index: None }).unwrap();
+        let id = conn.last_insert_rowid();
+        set_note_tags_in_db(&conn, id, 1, vec!["共同".into(), "灵感独有".into()]).unwrap();
+        assert!(list_desktop_tags_in_db(&conn).unwrap().contains(&"灵感独有".into()));
+        rename_desktop_tag_in_db(&mut conn, "共同", "改名").unwrap();
+        assert!(list_notes_in_db(&conn, Some(1)).unwrap()[0].tags.contains(&"改名".into()));
+        delete_desktop_tag_in_db(&mut conn, "改名").unwrap();
+        assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap()[0].tags, vec!["灵感独有"]);
+    }
+
+    #[test]
     fn annotation_migration_order_edit_and_legacy_notes() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE reader_notes (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); INSERT INTO reader_notes(item_id,body) VALUES (1,'旧笔记');").unwrap();
@@ -2879,6 +3023,47 @@ mod tests {
         assert_eq!(item.title, "手工标题");
         assert!(item.body.is_empty());
         assert!(get_reader_item_in_db(&conn, 999).is_err());
+    }
+
+    #[test]
+    fn long_article_keeps_all_images_in_reader_and_export() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let conn = Connection::open(dir.join("db")).unwrap();
+        initialize_database(&conn).unwrap();
+        let mut body = String::from("正文\n\n");
+        let mut images = Vec::new();
+        for i in 0..61 {
+            let source = format!("{i}.gif");
+            body.push_str(&format!("![图](<{source}>)\n\n"));
+            let mut bytes = b"GIF89a".to_vec();
+            bytes.resize(if i < 3 { 3 * 1024 * 1024 } else { 16 }, i);
+            images.push(assets::LocalImage {
+                source,
+                mime: "image/gif".into(),
+                data: STANDARD.encode(bytes),
+            });
+        }
+        assert_eq!(markdown::render(&body, &images).unwrap().matches("<img ").count(), 61);
+        let item = SaveItem {
+            url: "https://example.com/long".into(),
+            title: "长文章".into(),
+            summary: String::new(),
+            tags: vec![],
+            body: Some(body.clone()),
+            source_note: None,
+            images: Some(images),
+            source_incomplete: None,
+            content_type: None,
+        };
+        save_item_in_db(&conn, item).unwrap();
+        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        assert_eq!(saved.body, body);
+        assert_eq!(saved.images.len(), 61);
+        let html = markdown::render_refs(&body, &saved.images).unwrap();
+        assert_eq!(html.matches("pagehub-image:").count(), 61);
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

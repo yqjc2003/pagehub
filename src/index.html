@@ -17,7 +17,7 @@
       <button class="nav-item active" type="button" data-view="unread"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 10v9.5h13V10M9.5 19.5v-6h5v6"/></svg>首页</span><span id="count-unread"></span></button>
       <button class="nav-item" type="button" data-view="liked"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8.8c0 4.2-8.5 10.1-8.5 10.1S3.5 13 3.5 8.8a4.5 4.5 0 0 1 8.5-2.1 4.5 4.5 0 0 1 8.5 2.1Z"/></svg>喜欢</span><span id="count-liked"></span></button>
       <button class="nav-item" type="button" data-view="archive"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v4H4zM5.5 9v10h13V9M9 13h6"/></svg>归档</span><span id="count-archive"></span></button>
-      <button class="nav-item" type="button" data-view="notes"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v11l-5 4H5zM14 19.5v-4h5M8 8h8M8 11h7"/></svg>笔记</span><span id="count-notes"></span></button>
+      <button class="nav-item" type="button" data-view="notes"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><g id="inspiration-bulb" stroke-linecap="round"><path d="M9 17c0-2.8-3-3.2-3-6.8a6 6 0 1 1 12 0c0 3.6-3 4-3 6.8Z"/><path d="M10 20h4m-3 2h2M12 1v1M4.7 3l1.2 1.2M18.1 4.2 19.3 3M1.5 10h1.7m17.6 0h1.7"/></g></svg>灵感</span><span id="count-notes"></span></button>
       <div class="tag-module">
         <div class="sidebar-heading">
           <button id="toggle-tags" class="tag-toggle" type="button" aria-expanded="false" aria-controls="tag-filters"><span>标签</span><svg class="tag-toggle-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
@@ -62,11 +62,11 @@
       <div class="list-title"><button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="list-heading">首页</h1><span id="count"></span></div>
       <div class="top-actions">
         <div class="search-drawer"><label class="search-label"><span class="sr-only">搜索收藏</span><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input id="search" type="search" placeholder="全文搜索" title="搜索标题、标签、摘要、网址和正文，多个关键词用空格分隔"></label></div>
-        <button id="open-add" class="icon-button add-button" type="button" aria-label="添加收藏" title="添加收藏">＋</button>
+        <button id="open-add" class="icon-button add-button" type="button" aria-label="新增内容" title="新增内容">＋</button>
         <details id="library-settings-menu" class="library-settings-menu">
           <summary class="icon-button" aria-label="列表设置" title="列表设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>
           <div class="library-settings-panel">
-            <div class="tag-sort-label">排序文章</div>
+            <div class="tag-sort-label" id="list-sort-heading">排序文章</div>
             <button type="button" data-list-sort="relevance" hidden>按相关性</button>
             <button type="button" data-list-sort="newest">从新到旧</button>
             <button type="button" data-list-sort="oldest">从旧到新</button>
@@ -94,6 +94,7 @@
       <div class="reader-actions">
         <button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><button id="back" class="reader-icon-button" type="button" aria-label="关闭阅读" title="关闭阅读"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
         <div class="reader-action-group">
+          <button id="new-reader-note" class="reader-icon-button" type="button" aria-label="新增笔记" title="新增笔记"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v11l-5 5H4z M15 20v-5h5 M8 11h6 M11 8v6"/></svg></button>
           <button id="toggle-notes" type="button" aria-controls="reader-notes" aria-expanded="false" aria-label="笔记，0 条" title="显示或隐藏笔记"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v11l-5 4H5zM14 19.5v-4h5M8 8h8M8 11h7"/></svg><span id="notes-count">0</span></button>
           <button id="edit-reader-body" class="reader-icon-button" type="button" aria-label="编辑原文" title="编辑原文" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z M13 7l4 4"/></svg></button>
           <button id="toggle-fullscreen" class="reader-icon-button" type="button" aria-pressed="false" aria-label="展开阅读区" title="展开阅读区">
@@ -108,6 +109,7 @@
               <details id="reader-export" class="reader-export">
                 <summary>导出</summary>
                 <div class="reader-export-options">
+                  <button id="export-html" type="button">HTML</button>
                   <button id="export-md" type="button">Markdown</button>
                   <button id="export-pdf" type="button">PDF</button>
                 </div>
@@ -128,20 +130,30 @@
         <div id="reader-kind" class="reader-kind" hidden></div><h1 id="reader-title"></h1><p id="reader-url-container" class="reader-url"><span id="reader-host"></span><span id="reader-date"></span><a id="reader-url" href="#"></a></p>
         <div id="video-cover" class="video-cover" hidden><img id="video-cover-image" alt="视频封面" hidden><span id="video-cover-fallback" aria-label="视频">▶ 视频</span></div>
         <section id="reader-summary" class="reader-summary" aria-labelledby="reader-summary-heading" hidden><h2 id="reader-summary-heading">简介</h2><p id="reader-summary-text"></p></section>
-        <div id="reader-link-actions" class="reader-link-actions" hidden><button id="open-reader-link" class="reader-link" type="button">打开原网页 ↗</button><button id="reader-add-note" class="text-button" type="button">添加笔记</button></div>
-        <form id="reader-editor" class="reader-editor" hidden><div class="reader-editor-heading"><label for="reader-editor-input">编辑原文（Markdown）</label><span id="reader-edit-dirty" role="status">没有未保存的修改</span></div><textarea id="reader-editor-input" rows="20" spellcheck="false"></textarea><p class="hint">保存后会重新排版；已有图片和批注会保留。</p><div class="reader-editor-actions"><button id="cancel-reader-edit" type="button">取消</button><button id="save-reader-edit" type="submit">保存修改</button></div><p id="reader-edit-message" role="status"></p></form><div id="reader-body" class="reader-body"></div>
+        <div id="reader-link-actions" class="reader-link-actions" hidden><button id="open-reader-link" class="reader-link" type="button">打开原网页 ↗</button><button id="reader-add-note" class="text-button" type="button">新增笔记</button></div>
+        <form id="reader-editor" class="reader-editor" hidden><div class="reader-editor-heading"><label for="reader-editor-input">编辑原文</label><select id="reader-format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select><span id="reader-edit-dirty" role="status">没有未保存的修改</span></div><textarea id="reader-editor-input" rows="20" spellcheck="false"></textarea><p class="hint">格式决定如何解析当前源码，切换时不会转换内容。已有图片和批注会保留。</p><div class="reader-editor-actions"><button id="cancel-reader-edit" type="button">取消</button><button id="save-reader-edit" type="submit">保存修改</button></div><p id="reader-edit-message" role="status"></p></form><div id="reader-body" class="reader-body"></div>
         <div id="reader-empty" class="reader-empty" hidden><p>暂无保存的正文，请通过标题下的链接访问原网页。</p><button id="retry-reader-content" class="text-button" type="button">尝试重新获取正文</button></div>
-        </article><aside id="reader-notes" class="notes-section" aria-label="笔记" hidden><div class="notes-heading"><h2>笔记 <span id="sidebar-notes-count">0</span></h2><button id="close-notes" class="text-button" type="button" aria-label="收起笔记栏">✕</button></div><div id="notes"></div><form id="note-form"><label for="note-input">记录你的想法</label><textarea id="note-input" maxlength="10000" rows="3" placeholder="写笔记…" required></textarea><button type="submit">添加笔记</button><p id="note-message" role="status"></p></form></aside></div>
-      <footer class="reader-bottom-bar" aria-label="阅读状态栏"><span id="reading-estimate" class="reading-estimate" aria-label="阅读统计" hidden></span></footer>
+        </article>
+        <aside id="reader-notes" class="notes-section" aria-label="笔记" hidden>
+          <div class="notes-heading">
+            <h2>笔记 <span id="sidebar-notes-count">0</span></h2>
+            <button id="sidebar-add-note" type="button" class="text-button">＋ 新增笔记</button>
+            <button id="close-notes" class="text-button" type="button" aria-label="收起笔记栏">✕</button>
+          </div>
+          <div id="notes"></div>
+          <p id="note-message" role="status"></p>
+        </aside>
+      </div>
+      <footer class="reader-bottom-bar" aria-label="阅读状态栏">
+        <button id="reader-back-to-top" class="reader-icon-button" type="button" aria-label="回到顶部" title="回到顶部" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14M6 14l6-6 6 6M12 8v12"/></svg>
+        </button>
+        <span id="reading-estimate" class="reading-estimate" aria-label="阅读统计" hidden></span>
+      </footer>
     </div>
   </main>
 </div>
-<div id="annotation-context-menu" class="annotation-context-menu" role="menu" aria-label="阅读操作" hidden><button id="context-copy" type="button" role="menuitem">复制 <span>Ctrl+C</span></button><button id="context-annotate" type="button" role="menuitem">添加批注</button></div>
-<aside id="annotation-popover" class="annotation-popover" aria-label="批注内容" hidden><div class="annotation-popover-heading"><strong>批注</strong><button id="close-annotation-popover" class="text-button" type="button" aria-label="关闭批注">✕</button></div><div id="annotation-popover-content"></div></aside>
-<dialog id="annotation-dialog" aria-labelledby="annotation-heading">
-  <div class="dialog-head"><h2 id="annotation-heading">添加批注</h2><button id="close-annotation" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <form id="annotation-form" class="stack"><div><p class="hint">选中内容</p><blockquote id="annotation-quote" class="annotation-quote"></blockquote></div><label>批注<textarea id="annotation-input" maxlength="10000" rows="5" placeholder="可留空，仅收藏原文"></textarea></label><div><button type="submit">保存批注</button></div></form><p id="annotation-message" role="status"></p>
-</dialog>
+<div id="annotation-context-menu" class="annotation-context-menu" role="menu" aria-label="阅读操作" hidden><button id="context-copy" type="button" role="menuitem">复制 <span>Ctrl+C</span></button><button id="context-annotate" type="button" role="menuitem">新增笔记</button></div>
 <dialog class="preferences" id="bookmark-import-dialog" aria-labelledby="bookmark-import-heading">
   <div class="dialog-head"><div><h2 id="bookmark-import-heading">批量收录</h2><p>将已有的收藏带到 PageHub</p></div><button id="close-bookmark-import" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="bulk-layout">
@@ -170,36 +182,79 @@
     <button class="primary" id="bulk-submit" form="bookmark-import-form" type="submit">开始收录</button>
   </footer>
 </dialog>
-<dialog id="add-dialog" aria-labelledby="add-heading">
-  <div class="dialog-head"><h2 id="add-heading">添加收藏</h2><button id="close-add" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <form id="add-form" class="stack">
-    <div class="add-mode"><span>添加方式</span><select name="mode" class="sr-only" aria-label="添加方式"><option value="link">收录链接</option><option value="note">手写文章</option></select><div class="segmented" role="group" aria-label="添加方式"><button type="button" data-add-mode="link">收录链接</button><button type="button" data-add-mode="note">手写文章</button></div></div>
-    <div id="link-fields"><div class="fields"><label>网址<input name="url" type="url" placeholder="https://" required></label><button id="analyze" type="button">解析网页</button></div>
-    <p id="content-kind-hint" class="hint" role="status">文章提取正文，门户、资源站等网站只生成简介。</p>
-    <p class="hint">无法获取内容时，可手工填写标题、简介和标签；没有正文也可以保存。</p></div>
-    <label>标题<input name="title" maxlength="500" required></label>
-    <label>摘要<textarea name="summary" maxlength="2000" rows="3"></textarea></label>
-    <div><label>标签<input name="tags" placeholder="手工输入标签，多个标签用逗号分隔" autocomplete="off" aria-describedby="add-tags-hint"></label><p id="add-tags-hint" class="hint">点击已有标签可多选，再次点击取消；也可以输入新标签。</p><div id="add-tag-choices" class="tag-choices" role="group" aria-label="选择已有标签"></div></div>
-    <label id="collection-note-field">笔记（可选）<textarea name="collectionNote" maxlength="10000" rows="3" placeholder="记录收录时的想法"></textarea></label>
-    <label id="note-body-field" hidden>文章内容（支持 Markdown）<textarea name="body" rows="12"></textarea></label>
-    <p class="hint">AI 仅从已有标签中选择；没有合适标签时留空。你也可以手工修改。</p>
-  </form><div class="add-dialog-footer"><p id="message" role="status"></p><div><button id="cancel-add" type="button">取消</button><button type="submit" form="add-form">保存收藏</button></div></div>
+<template id="editor-tags">
+  <div class="editor-tags">
+    <label>标签<input name="tags" placeholder="选择已有标签，或输入新标签，用逗号分隔" autocomplete="off"></label>
+    <div class="tag-choices" role="group" aria-label="选择已有标签"></div>
+  </div>
+</template>
+<dialog class="preferences editor" id="add-dialog" aria-labelledby="add-heading">
+  <header class="dialog-head">
+    <h2 id="add-heading">新增内容</h2>
+    <button id="close-add" class="text-button" type="button" aria-label="关闭">✕</button>
+  </header>
+  <div class="editor-body">
+    <div class="segmented" role="group" aria-label="新增方式">
+      <button type="button" data-add-mode="link">收录链接</button>
+      <button type="button" data-add-mode="article">手写文章</button>
+      <button type="button" data-add-mode="clip">记录灵感</button>
+    </div>
+    <form id="add-form" class="stack" data-mode="link" hidden>
+      <div id="link-fields">
+        <div class="fields">
+          <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off" aria-describedby="content-kind-hint"></label>
+          <button id="analyze" class="backup-secondary" type="button">解析网页</button>
+        </div>
+        <p id="content-kind-hint" class="hint" role="status"></p>
+      </div>
+      <label id="web-format-field" class="format-field" hidden>保存正文为<select name="webFormat"><option value="html">HTML（保留网页结构）</option><option value="md">Markdown（转换后保存）</option></select></label>
+      <label>标题<input name="title" maxlength="500" placeholder="解析网页或手动填写标题" required></label>
+      <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
+      <details id="collection-note-field">
+        <summary>收录时添加笔记</summary>
+        <textarea name="collectionNote" aria-label="笔记内容" maxlength="10000" rows="3" placeholder="写下想法，保存后也会出现在「灵感」中"></textarea>
+      </details>
+    </form>
+    <form id="article-form" class="stack" data-mode="article" hidden>
+      <label>标题<input name="title" maxlength="500" placeholder="文章标题" required></label>
+      <div class="editor-field">
+        <div class="format-field">
+          <label for="article-body">正文</label>
+          <select name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
+        </div>
+        <textarea id="article-body" name="body" rows="7" placeholder="在这里写作或粘贴正文"></textarea>
+      </div>
+      <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
+    </form>
+    <form id="clip-form" class="stack" data-mode="clip" hidden>
+      <label>灵感内容<textarea name="body" id="clip-text" rows="7" placeholder="写下想法或粘贴文字片段…" required></textarea></label>
+      <div class="clip-source" id="clip-attribution" hidden>来源：<a></a></div>
+    </form>
+    <form id="annotation-form" class="stack" data-mode="note" hidden>
+      <div class="note-context">
+        <div id="annotation-source"></div>
+        <blockquote id="annotation-quote" class="annotation-quote" hidden></blockquote>
+      </div>
+      <label>笔记内容<textarea name="body" id="annotation-input" rows="6" maxlength="10000"></textarea></label>
+    </form>
+  </div>
+  <footer class="settings-foot">
+    <p id="message" role="status"></p>
+    <button id="cancel-add" type="button">取消</button>
+    <button id="save-add" class="primary" type="submit" title="Ctrl + Enter">保存</button>
+  </footer>
 </dialog>
-<dialog id="create-tag-dialog" aria-labelledby="create-tag-heading">
+<dialog class="preferences editor" id="create-tag-dialog" aria-labelledby="create-tag-heading">
   <div class="dialog-head"><h2 id="create-tag-heading">添加标签</h2><button id="close-create-tag" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <form id="create-tag-form" class="stack"><label>标签名称<input id="new-tag-name" maxlength="40" required autocomplete="off"></label><p id="create-tag-hint" class="hint">创建后可在文章的“编辑收藏”中使用。</p><div><button id="save-tag-button" type="submit">添加标签</button></div></form>
-  <p id="create-tag-message" role="status"></p>
-</dialog>
-<dialog id="edit-tags-dialog" aria-labelledby="edit-tags-heading">
-  <div class="dialog-head"><h2 id="edit-tags-heading">编辑收藏</h2><button id="close-edit-tags" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <form id="edit-tags-form" class="stack">
-    <label>标题<input id="edit-item-title" maxlength="500" required></label>
-    <label>简介<textarea id="edit-item-summary" maxlength="2000" rows="3"></textarea></label>
-    <label>文章标签<input id="edit-tags-input" placeholder="用逗号分隔标签" autocomplete="off"></label>
-    <label id="edit-note-body-field" hidden>文章内容（支持 Markdown）<textarea id="edit-note-body" rows="12"></textarea></label>
-    <div><p class="hint">点击标签可添加到文章，再次点击可移除。</p><div id="edit-tag-choices" class="tag-choices"></div></div>
-    <div><button type="submit">保存修改</button></div>
-  </form><p id="edit-tags-message" role="status"></p>
+  <form id="create-tag-form" class="stack">
+    <label>标签名称<input id="new-tag-name" maxlength="40" required autocomplete="off" autofocus></label>
+    <p id="create-tag-hint" class="hint"></p>
+  </form>
+  <footer class="settings-foot">
+    <p id="create-tag-message" role="status"></p>
+    <button id="cancel-create-tag" type="button">取消</button>
+    <button id="save-tag-button" class="primary" type="submit" form="create-tag-form">添加标签</button>
+  </footer>
 </dialog>
 <dialog class="preferences" id="backup-dialog" aria-labelledby="backup-heading">
   <div class="dialog-head"><h2 id="backup-heading">备份与同步</h2><button id="close-backup" class="text-button" type="button" aria-label="关闭">✕</button></div>
@@ -316,6 +371,7 @@
       <div><h3>PageHub 网页收录</h3><p class="hint">在 Microsoft Edge 加载项商店点击“获取”，确认添加扩展。</p></div>
     </div>
     <p>安装后，点击工具栏的 PageHub 图标，或在网页空白处右键选择“收录”，即可把当前网页保存到本机资料库。无需保持客户端运行或开启 MCP 服务。</p>
+    <p>只想保存一部分时，右键选择“收录指定元素”，点击高亮区域。用 ↑ 或 ↓ 调整范围，按 Enter 收录，按 Esc 取消。</p>
     <details>
       <summary>Chrome 或手动安装</summary>
       <p class="hint">将 ZIP 解压到固定文件夹。在 Chrome 打开 chrome://extensions，或在 Edge 打开 edge://extensions。开启开发者模式，选择“加载解压缩的扩展”，选中包含 manifest.json 的文件夹并保留它。</p>
@@ -344,14 +400,14 @@
     <div class="field-action"><label>模型<select id="ai-model-select" required><option value="">请选择模型</option><option value="__manual__">手动输入模型</option></select></label><button id="fetch-models" type="button">获取可用模型</button></div>
     <label id="manual-model-label" hidden>模型名称<input id="manual-model" placeholder="输入模型名称" autocomplete="off"></label>
     <div class="prompt-field"><label>系统提示词<textarea name="systemPrompt" id="ai-system-prompt" rows="3" maxlength="2000" aria-describedby="ai-system-prompt-hint"></textarea></label><span id="ai-system-prompt-hint" class="sr-only">系统会附加必要的 JSON 输出格式；留空使用默认提示词。</span><button id="reset-ai-prompt" type="button">恢复默认</button></div>
-    <section class="ai-diagnostics-settings"><label class="mcp-switch"><input role="switch" id="ai-diagnostics-enabled" type="checkbox" aria-describedby="ai-diagnostics-hint">启用 AI 诊断</label><span id="ai-diagnostics-hint" class="hint">立即生效。提示词和响应内容仅在本次会话中可见。</span><button id="open-ai-trace" type="button" hidden>查看本次调用详情</button><p id="ai-diagnostics-status" class="hint" role="status"></p></section>
+    <button id="open-ai-trace" type="button">查看本次调研详情</button>
 
     <footer class="settings-foot"><div id="settings-success" class="backup-result" role="status" aria-live="polite" hidden><strong>设置已保存</strong></div><p id="settings-message" class="backup-error" role="alert" hidden></p><button class="primary" type="submit">保存设置</button></footer>
   </form>
 </dialog>
 <dialog class="preferences" id="ai-trace-dialog" aria-labelledby="ai-trace-heading">
-  <div class="dialog-head"><div><h2 id="ai-trace-heading">AI 调用详情</h2><p class="hint">完整内容仅保留在当前会话，关闭窗口不会停止调用。</p></div><button id="close-ai-trace" class="text-button" type="button" aria-label="关闭">✕</button></div>
-  <div class="ai-trace-body"><label>调用记录<select id="ai-trace-select" aria-label="选择 AI 调用"></select></label><p id="ai-trace-status" class="ai-trace-status" role="status"></p><label>完整提示词<textarea id="ai-trace-prompt" readonly rows="8" spellcheck="false"></textarea></label><label>思考记录<textarea id="ai-trace-reasoning" readonly rows="5" spellcheck="false"></textarea></label><label>模型结果或错误<textarea id="ai-trace-result" readonly rows="8" spellcheck="false"></textarea></label></div><footer class="settings-foot"><button id="clear-ai-trace" type="button">清空本次会话记录</button></footer>
+  <div class="dialog-head"><div><h2 id="ai-trace-heading">AI 调用详情</h2><p class="hint">仅保留本次会话中最近一次 AI 调用，退出应用后清空。</p></div><button id="close-ai-trace" class="text-button" type="button" aria-label="关闭">✕</button></div>
+  <div class="ai-trace-body"><p id="ai-trace-status" class="ai-trace-status" role="status"></p><label>完整提示词<textarea id="ai-trace-prompt" readonly rows="8" spellcheck="false"></textarea></label><label>思考记录<textarea id="ai-trace-reasoning" readonly rows="5" spellcheck="false"></textarea></label><label>模型结果或错误<textarea id="ai-trace-result" readonly rows="8" spellcheck="false"></textarea></label></div><footer class="settings-foot"><button id="clear-ai-trace" type="button">清除本次记录</button></footer>
 </dialog>
 <dialog class="preferences" id="mcp-dialog" aria-labelledby="mcp-heading">
   <div class="dialog-head"><h2 id="mcp-heading">本地 MCP 服务</h2><button id="close-mcp" class="text-button" type="button" aria-label="关闭">✕</button></div>
