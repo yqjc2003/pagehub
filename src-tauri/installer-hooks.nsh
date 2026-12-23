@@ -1,8 +1,6 @@
 ; Tauri keys NSIS installations by product name. Use the previous per-user
 ; uninstaller before registering PageHub's shortcuts and native host.
 !macro NSIS_HOOK_PREINSTALL
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\pagehub-mcp.exe" "PageHub MCP"
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\pagehub-native.exe" "PageHub browser capture"
   ReadRegStr $4 HKCU "Software\catchlinger\CatchLinger" ""
   ReadRegStr $5 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CatchLinger" "UninstallString"
   ${If} $4 != ""
@@ -22,6 +20,40 @@
   ${EndIf}
 !macroend
 
+; Clients can restart a helper immediately after shutdown. Stage the new
+; image beside it and rename the old image even if it is still running.
+!macro InstallPageHubHelper name
+  Delete "$INSTDIR\${name}.old.*"
+  System::Call 'kernel32::GetCurrentProcessId() i .r1'
+  System::Call 'kernel32::CopyFileW(w "$INSTDIR\pagehub-desktop.exe", w "$INSTDIR\${name}.new", i 0) i .r0'
+  ${If} $0 == 0
+    Abort "Could not prepare ${name}. Check available disk space and write permissions."
+  ${EndIf}
+
+  StrCpy $2 20
+  ${Do}
+    ClearErrors
+    ${If} ${FileExists} "$INSTDIR\${name}"
+      Rename "$INSTDIR\${name}" "$INSTDIR\${name}.old.$1"
+    ${EndIf}
+    ${IfNot} ${Errors}
+      Rename "$INSTDIR\${name}.new" "$INSTDIR\${name}"
+      ${IfNot} ${Errors}
+        Delete "$INSTDIR\${name}.old.$1"
+        ClearErrors
+        ${ExitDo}
+      ${EndIf}
+      Rename "$INSTDIR\${name}.old.$1" "$INSTDIR\${name}"
+    ${EndIf}
+    IntOp $2 $2 - 1
+    ${If} $2 == 0
+      Delete "$INSTDIR\${name}.new"
+      Abort "Could not replace ${name}. Close the client using it and retry installation."
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
   ; Retain existing reading positions and preferences in the renamed WebView2 profile.
   ${If} ${FileExists} "$LOCALAPPDATA\tech.sxyicheng.catchlinger\EBWebView\*.*"
@@ -37,12 +69,8 @@
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\tech.sxyicheng.catchlinger"
   Delete "$INSTDIR\catchlinger-native.json"
   Delete "$INSTDIR\cl-native.exe"
-  ClearErrors
-  CopyFiles /SILENT "$INSTDIR\pagehub-desktop.exe" "$INSTDIR\pagehub-native.exe"
-  CopyFiles /SILENT "$INSTDIR\pagehub-desktop.exe" "$INSTDIR\pagehub-mcp.exe"
-  ${If} ${Errors}
-    Abort "Could not install the PageHub MCP or browser capture executable."
-  ${EndIf}
+  !insertmacro InstallPageHubHelper "pagehub-native.exe"
+  !insertmacro InstallPageHubHelper "pagehub-mcp.exe"
   FileOpen $0 "$INSTDIR\pagehub-native.json" w
   FileWrite $0 '{"name":"tech.sxyicheng.pagehub","description":"PageHub native capture","path":"pagehub-native.exe","type":"stdio","allowed_origins":["chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk/","chrome-extension://mfhkgglnbedlpdbiffbbcoohhfmnmplm/","chrome-extension://iekaipglnbnepjhmjlaloagidmhnlgoe/"]}'
   FileClose $0
@@ -56,4 +84,6 @@
   Delete "$INSTDIR\pagehub-native.json"
   Delete "$INSTDIR\pagehub-native.exe"
   Delete "$INSTDIR\pagehub-mcp.exe"
+  Delete "$INSTDIR\pagehub-native.exe.old.*"
+  Delete "$INSTDIR\pagehub-mcp.exe.old.*"
 !macroend

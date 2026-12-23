@@ -40,6 +40,9 @@ pub(super) struct Listing {
 pub(super) struct SearchQuery {
     /// Chinese queries are segmented automatically. Space-separated keywords must all match.
     pub query: Option<String>,
+    /// Default article. Section and paragraph require body access and a query.
+    #[serde(default)]
+    pub scope: search::Scope,
     #[serde(flatten)]
     pub listing: Listing,
 }
@@ -51,8 +54,37 @@ pub(super) fn list(
     excerpts: bool,
 ) -> Result<Value, String> {
     let (limit, offset) = args.page.bounds(10, 50);
-    let results = search::filtered(db, query, limit + 1, offset, excerpts, &args.filters)?;
+    let mode = if excerpts {
+        search::Excerpts::Markdown
+    } else {
+        search::Excerpts::None
+    };
+    let mut results = search::filtered(db, query, limit + 1, offset, mode, &args.filters)?;
+    // Desktop inspiration previews contain the full selected passage.
+    for item in &mut results.items {
+        item.inspiration = None;
+    }
     Ok(page(results.items, limit, offset))
+}
+
+pub(super) fn search(db: &Connection, args: SearchQuery, read_body: bool) -> Result<Value, String> {
+    let query = args.query.as_deref().unwrap_or("");
+    if matches!(args.scope, search::Scope::Article) {
+        return list(db, args.listing, query, read_body);
+    }
+    if !read_body {
+        return Err("请先在 MCP 设置中允许读取正文，再使用章节或段落检索".into());
+    }
+    let (limit, offset) = args.listing.page.bounds(10, 50);
+    let hits = search::passages(
+        db,
+        query,
+        args.scope,
+        &args.listing.filters,
+        limit + 1,
+        offset,
+    )?;
+    Ok(page(hits, limit, offset))
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]

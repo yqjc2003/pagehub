@@ -1,38 +1,9 @@
-use serde_json::{json, Value};
-use std::{io::Write, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Mutex}};
+use serde_json::Value;
 use tauri::Emitter;
 
-static LOG_LOCK: Mutex<()> = Mutex::new(());
-struct TraceSwitch(AtomicBool);
-impl TraceSwitch {
-    const fn new() -> Self { Self(AtomicBool::new(false)) }
-    fn set(&self, enabled: bool) { self.0.store(enabled, Ordering::SeqCst); }
-    fn enabled(&self) -> bool { self.0.load(Ordering::SeqCst) }
-}
-static TRACE_ENABLED: TraceSwitch = TraceSwitch::new();
-
-pub fn set_trace_enabled(enabled: bool) { TRACE_ENABLED.set(enabled); }
-
-pub fn log_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(crate::data_dir(app)?.join("logs").join("ai-diagnostics.jsonl"))
-}
-
-// Only callers' explicitly selected metadata is persisted. Prompts, responses,
-// API keys and provider error messages must never be passed as `details`.
-pub fn record(app: Option<&tauri::AppHandle>, id: &str, stage: &str, details: Value) {
-    let Some(app) = app else { return; };
-    let Ok(_guard) = LOG_LOCK.lock() else { return; };
-    let Ok(path) = log_path(app) else { return; };
-    let Some(parent) = path.parent() else { return; };
-    if std::fs::create_dir_all(parent).is_err() { return; }
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else { return; };
-    let entry = json!({"time": chrono::Local::now().to_rfc3339(), "request_id": id, "stage": stage, "details": details});
-    let _ = writeln!(file, "{entry}");
-}
-
 pub fn emit(app: Option<&tauri::AppHandle>, payload: Value) {
-    if TRACE_ENABLED.enabled() {
-        if let Some(app) = app { let _ = app.emit("ai-call-trace", payload); }
+    if let Some(app) = app {
+        let _ = app.emit_to("main", "ai-call-trace", payload);
     }
 }
 
@@ -60,14 +31,5 @@ mod tests {
         assert_eq!(provider_error_category("context length too long"), "context_limit");
         assert_eq!(provider_error_category("private content or key"), "other");
         assert_eq!(finish_reason(Some("private content")), "other");
-    }
-    #[test]
-    fn trace_switch_defaults_off_and_respects_changes() {
-        let setting = TraceSwitch::new();
-        assert!(!setting.enabled());
-        setting.set(true);
-        assert!(setting.enabled());
-        setting.set(false);
-        assert!(!setting.enabled());
     }
 }

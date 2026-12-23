@@ -69,6 +69,7 @@ fn tokens(text: &str) -> String {
 
 #[derive(Default)]
 struct Query {
+    groups: Vec<std::ops::Range<usize>>,
     expression: String,
     highlights: Vec<String>,
 }
@@ -81,6 +82,7 @@ impl Query {
         }
         let mut query = Self::default();
         for term in terms {
+            let start = query.highlights.len();
             if !query.expression.is_empty() {
                 query.expression.push_str(" AND ");
             }
@@ -109,10 +111,12 @@ impl Query {
                     } else {
                         write!(query.expression, "({literal} OR {parts})").unwrap();
                     }
+                    query.groups.push(start..query.highlights.len());
                     continue;
                 }
             }
             query.expression.push_str(&literal);
+            query.groups.push(start..query.highlights.len());
         }
         Ok(query)
     }
@@ -132,12 +136,12 @@ fn refresh_index(db: &Connection) -> Result<()> {
          );
          CREATE TABLE IF NOT EXISTS cache.versions(id INTEGER PRIMARY KEY, rev BLOB NOT NULL);",
     )?;
-    // Reuse the old sidecar file, but never trust character-only revisions.
-    if db.query_row("PRAGMA cache.user_version", [], |row| row.get::<_, i64>(0))? < 2 {
+    // Version 3 indexes visible text across inline formatting boundaries.
+    if db.query_row("PRAGMA cache.user_version", [], |row| row.get::<_, i64>(0))? < 3 {
         db.execute_batch(
             "INSERT INTO cache.docs(docs) VALUES('delete-all');
             DELETE FROM cache.versions;
-            PRAGMA cache.user_version=2;",
+            PRAGMA cache.user_version=3;",
         )?;
     }
     db.execute_batch(
@@ -167,7 +171,10 @@ fn refresh_index(db: &Connection) -> Result<()> {
             tokens(&tags.join(" ")),
             tokens(row.get_ref(3)?.as_str()?),
             tokens(row.get_ref(4)?.as_str()?),
-            tokens(row.get_ref(5)?.as_str()?)
+            tokens(&crate::knowledge::index_text(
+                row.get_ref(5)?.as_str()?,
+                row.get_ref(4)?.as_str()?
+            ))
         ])?;
         added = true;
     }
@@ -202,6 +209,8 @@ const FIELDS: &str = "i.id, coalesce(i.url,''), i.title, i.created_at, i.summary
 #[derive(Default, serde::Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 pub(super) struct Filters {
+    /// Restrict results to a single saved item.
+    item_id: Option<i64>,
     /// Exact tag names. Every listed tag must be present.
     tags: Option<Vec<String>>,
     /// Filter by favourite status. Omit to include both.
@@ -210,7 +219,7 @@ pub(super) struct Filters {
     archived: Option<bool>,
     /// Filter by presence of reading annotations, independent of handwritten articles.
     has_notes: Option<bool>,
-    /// article, note, video, website, repo, github_repo or profile. repo includes GitHub repositories.
+    /// article, note, video, website, repo, github_repo, project_readme or profile. repo includes projects with README content.
     content_type: Option<String>,
     /// Inclusive collection date in the desktop's local time (YYYY-MM-DD).
     date_from: Option<String>,
@@ -235,6 +244,9 @@ impl Filters {
                 .sql
                 .push_str(&predicate.replace('?', &format!("?{}", result.values.len() + 3)));
         };
+        if let Some(id) = self.item_id {
+            bind("i.id = ?", id.into());
+        }
         if let Some(tags) = &self.tags {
             if tags.len() > 32 || tags.iter().any(|tag| tag.trim().is_empty()) {
                 return Err("标签不能为空，最多指定 32 个标签".into());
@@ -257,10 +269,12 @@ impl Filters {
         }
         if let Some(kind) = &self.content_type {
             match kind.as_str() {
-                "repo" => bind("i.content_type IN (?, 'github_repo')", kind.clone().into()),
-                "article" | "note" | "video" | "website" | "github_repo" | "profile" => {
-                    bind("i.content_type = ?", kind.clone().into())
-                }
+                "repo" => bind(
+                    "i.content_type IN (?, 'github_repo', 'project_readme')",
+                    kind.clone().into(),
+                ),
+                "article" | "note" | "video" | "website" | "github_repo" | "project_readme"
+                | "profile" => bind("i.content_type = ?", kind.clone().into()),
                 _ => return Err("不支持的 content_type".into()),
             }
         }
@@ -283,13 +297,20 @@ impl Filters {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Excerpts {
+    None,
+    Reader,
+    Markdown,
+}
+
 fn collect(
     db: &Connection,
     query: &Query,
     filters: &Conditions,
     limit: i64,
     offset: i64,
-    excerpts: bool,
+    excerpts: Excerpts,
 ) -> Result<Vec<Item>> {
     let conditions = &filters.sql;
     let sql = if query.expression.is_empty() {
@@ -324,16 +345,34 @@ fn collect(
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let url = row.get::<_, String>(1)?;
-        let excerpt = if excerpts {
-            body.query_row([id], |r| {
-                Ok(snippet(r.get_ref(0)?.as_str()?, &query.highlights))
-            })?
-        } else {
-            None
-        };
+        let content_type = ContentKind::from_stored(row.get_ref(9)?.as_str()?, &url);
+        let (excerpt, inspiration) =
+            if excerpts != Excerpts::None || content_type == ContentKind::Note {
+                body.query_row([id], |r| {
+                    let source = r.get_ref(0)?.as_str()?;
+                    let excerpt = match excerpts {
+                        Excerpts::None => None,
+                        Excerpts::Reader => {
+                            snippet(&crate::html_body::plain(source), &query.highlights)
+                        }
+                        Excerpts::Markdown => crate::export::as_markdown(source, &url)
+                            .ok()
+                            .and_then(|md| crate::knowledge::excerpt(&md, &query.highlights)),
+                    };
+                    let inspiration = if content_type == ContentKind::Note {
+                        crate::parse_inspiration(source)
+                    } else {
+                        None
+                    };
+                    Ok((excerpt, inspiration))
+                })?
+            } else {
+                (None, None)
+            };
         items.push(Item {
             id,
-            content_type: ContentKind::from_stored(row.get_ref(9)?.as_str()?, &url),
+            content_type,
+            inspiration,
             url,
             title: row.get(2)?,
             created_at: row.get(3)?,
@@ -356,7 +395,18 @@ pub(super) fn search(
     offset: i64,
     excerpts: bool,
 ) -> std::result::Result<Results, String> {
-    filtered(db, query, limit, offset, excerpts, &Filters::default())
+    filtered(
+        db,
+        query,
+        limit,
+        offset,
+        if excerpts {
+            Excerpts::Reader
+        } else {
+            Excerpts::None
+        },
+        &Filters::default(),
+    )
 }
 
 pub(super) fn filtered(
@@ -364,25 +414,38 @@ pub(super) fn filtered(
     query: &str,
     limit: i64,
     offset: i64,
-    excerpts: bool,
+    excerpts: Excerpts,
     filters: &Filters,
 ) -> std::result::Result<Results, String> {
     let filters = filters.conditions()?;
     let query = Query::parse(query)?;
     if query.expression.is_empty() {
-        let items =
-            collect(db, &query, &filters, limit, offset, false).map_err(|e| e.to_string())?;
+        let items = collect(db, &query, &filters, limit, offset, Excerpts::None)
+            .map_err(|e| e.to_string())?;
         return Ok(Results {
             items,
             highlights: Vec::new(),
         });
     }
-    let run = |path: &str| -> Result<Vec<Item>> {
+    let items = with_index(db, |tx| {
+        collect(tx, &query, &filters, limit, offset, excerpts)
+    })?;
+    Ok(Results {
+        items,
+        highlights: query.highlights,
+    })
+}
+
+fn with_index<T>(
+    db: &Connection,
+    read: impl Fn(&Connection) -> Result<T>,
+) -> std::result::Result<T, String> {
+    let run = |path: &str| -> Result<T> {
         db.execute("ATTACH DATABASE ?1 AS cache", [path])?;
         let result = (|| {
             let tx = db.unchecked_transaction()?;
             refresh_index(&tx)?;
-            let results = collect(&tx, &query, &filters, limit, offset, excerpts)?;
+            let results = read(&tx)?;
             tx.commit()?;
             Ok(results)
         })();
@@ -397,18 +460,97 @@ pub(super) fn filtered(
         let cache = dir.join("indexes");
         if std::fs::create_dir_all(&cache).is_ok() {
             if let Ok(results) = run(&cache.join("fulltext-v1.db").to_string_lossy()) {
-                return Ok(Results {
-                    items: results,
-                    highlights: query.highlights,
-                });
+                return Ok(results);
             }
         }
     }
     // A damaged or unwritable cache must never make the user's library unsearchable.
-    let items = run(":memory:").map_err(|e| format!("无法搜索收藏：{e}"))?;
-    Ok(Results {
-        items,
-        highlights: query.highlights,
+    run(":memory:").map_err(|e| format!("无法搜索收藏：{e}"))
+}
+
+#[derive(
+    Clone, Copy, Default, serde::Serialize, serde::Deserialize, rmcp::schemars::JsonSchema,
+)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Scope {
+    #[default]
+    Article,
+    Section,
+    Paragraph,
+}
+
+// Rank candidate articles using the existing FTS index, then require all query
+// terms within the same passage. Apply pagination to passages, not articles.
+pub(super) fn passages(
+    db: &Connection,
+    query: &str,
+    scope: Scope,
+    filters: &Filters,
+    limit: i64,
+    offset: i64,
+) -> std::result::Result<Vec<serde_json::Value>, String> {
+    let filters = filters.conditions()?;
+    let query = Query::parse(query)?;
+    if query.expression.is_empty() {
+        return Err("章节或段落检索需要提供关键词".into());
+    }
+    with_index(db, |tx| {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT docs.rowid FROM cache.docs JOIN items i ON i.id=docs.rowid
+             WHERE docs MATCH ?3 {} ORDER BY bm25(docs), docs.rowid DESC",
+            filters.sql
+        ))?;
+        stmt.raw_bind_parameter(3, format!("body : ({})", query.expression))?;
+        for (index, value) in filters.values.iter().enumerate() {
+            stmt.raw_bind_parameter(index + 4, value)?;
+        }
+        let mut rows = stmt.raw_query();
+        let mut fetch = tx.prepare("SELECT title,coalesce(url,''),body FROM items WHERE id=?1")?;
+        let mut results = Vec::new();
+        let mut skip = offset;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let (title, url, body): (String, String, String) =
+                fetch.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let md = crate::export::as_markdown(&body, &url)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+            let mut byte = 0;
+            let mut start = 0;
+            for block in crate::knowledge::passages(&md, matches!(scope, Scope::Section)) {
+                let source = &md[block.bytes.clone()];
+                let visible = crate::knowledge::text(source).to_ascii_lowercase();
+                if !query.groups.iter().all(|group| {
+                    let terms = &query.highlights[group.clone()];
+                    visible.contains(&terms[0])
+                        || (terms.len() > 1 && terms[1..].iter().all(|word| visible.contains(word)))
+                }) {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                start += md[byte..block.bytes.start].chars().count();
+                byte = block.bytes.start;
+                let chars = source.chars().count();
+                let (excerpt, pos) = if chars <= 200 {
+                    (source.to_owned(), 0)
+                } else {
+                    crate::knowledge::excerpt(source, &query.highlights)
+                        .unwrap_or_else(|| (source.chars().take(200).collect(), 0))
+                };
+                results.push(serde_json::json!({
+                    "id":id, "title":title, "url":url, "scope":scope, "body_format":"markdown",
+                    "heading_path":block.heading_path.as_ref(), "snippet":excerpt,"snippet_offset":start+pos,
+                    "offset":start, "end_offset":start + chars,
+                }));
+                if results.len() as i64 >= limit {
+                    return Ok(results);
+                }
+            }
+        }
+        Ok(results)
     })
 }
 

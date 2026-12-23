@@ -43,6 +43,12 @@ pub fn run() -> Result<(), String> {
     tauri::async_runtime::spawn(async move {
         let result: Result<Value, String> = async {
             let url = request.get("url").and_then(Value::as_str).ok_or("缺少网址")?.to_owned();
+            if request.get("kind").and_then(Value::as_str) == Some("inspiration") {
+                let selection = request.get("selection").and_then(Value::as_str).ok_or("缺少选中文字")?;
+                let title = request.get("title").and_then(Value::as_str).unwrap_or("");
+                crate::save_browser_inspiration_in_db(&crate::database(&handle)?, &url, title, selection)?;
+                return Ok(json!({"status":"created"}));
+            }
             let page = match request.get("page") { Some(value) if !value.is_null() => Some(serde_json::from_value(value.clone()).map_err(|e| format!("页面数据无效：{e}"))?), _ => None };
             let result = crate::local_mcp::LocalServer::new(handle.clone())
                 .pagehub_save(Parameters(crate::local_mcp::CaptureUrl { url, page })).await.map_err(|e| e.message.to_string())?;

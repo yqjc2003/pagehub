@@ -51,9 +51,37 @@
     const originals = root.querySelectorAll('img');
     clone.querySelectorAll('img').forEach((image, index) => {
       const current = originals[index]?.currentSrc;
-      const hasLazySource = ['data-original', 'data-src', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'].some(attr => image.getAttribute(attr));
-      if (!hasLazySource && (!image.getAttribute('src') || /^(?:data|blob):/i.test(image.getAttribute('src'))) && /^https?:/i.test(current || '')) image.setAttribute('src', current);
+      const hasLazySource = ['data-original', 'data-src', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'].some(attr => {
+        const value = image.getAttribute(attr);
+        if (!value?.trim()) return false;
+        try { return /^https?:$/.test(new URL(value, document.baseURI).protocol); } catch { return false; }
+      });
+      if (!hasLazySource && /^https?:/i.test(current || '')) {
+        image.setAttribute('src', current);
+        image.removeAttribute('srcset');
+      }
     });
+    // Preserve meaningful CSS-driven typography on otherwise generic nodes.
+    // Only differences from the parent are captured; the normal reader theme
+    // and semantic element defaults remain in control.
+    if (typeof getComputedStyle === 'function') {
+      const selector = 'span[class],div[class],p[class],code[class]';
+      const sources = root.querySelectorAll(selector);
+      const copies = clone.querySelectorAll(selector);
+      for (let i = 0; i < sources.length; i++) {
+        const original = sources[i];
+        const copy = copies[i];
+        if (!copy || !original.parentElement) continue;
+        const css = getComputedStyle(original);
+        const parent = getComputedStyle(original.parentElement);
+        if (css.display === 'none') { copy.setAttribute('hidden', ''); continue; }
+        for (const prop of ['font-weight', 'font-style', 'text-decoration-line', 'white-space', 'text-align']) {
+          const value = css.getPropertyValue(prop);
+          if (value && value !== parent.getPropertyValue(prop) && !copy.style.getPropertyValue(prop)) copy.style.setProperty(prop, value);
+        }
+        if (original.closest('pre,code') && css.color !== parent.color && !copy.style.color) copy.style.color = css.color;
+      }
+    }
     clone.querySelectorAll('script,style,noscript,template,iframe,object,embed,form,input,button,nav,[hidden],[aria-hidden="true"]').forEach(el => el.remove());
     clone.querySelectorAll('a[href],img').forEach(el => {
       for (const attr of el.tagName === 'IMG' ? ['src', 'data-src', 'data-original', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src'] : ['href']) {
@@ -61,6 +89,18 @@
         if (value) { try { el.setAttribute(attr, new URL(value, document.baseURI).href); } catch { el.removeAttribute(attr); } }
       }
     });
+    // Avoid shipping application state, event handlers and framework attributes.
+    // Keep class/id until the desktop can identify page chrome and WeChat code.
+    const retained = new Set(['class', 'id', 'style', 'role', 'hidden', 'aria-hidden', 'data-testid',
+      'lang', 'dir', 'title', 'href', 'hreflang', 'src', 'srcset', 'alt', 'width', 'height',
+      'data-src', 'data-original', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src', 'data-lang',
+      'colspan', 'rowspan', 'scope', 'headers', 'span', 'start', 'reversed', 'type', 'value',
+      'open', 'datetime', 'cite', 'align', 'summary']);
+    for (const el of [clone, ...clone.querySelectorAll('*')]) {
+      for (const attr of [...(el.attributes || [])]) {
+        if (!retained.has(attr.name)) el.removeAttribute(attr.name);
+      }
+    }
     const html = clone.outerHTML;
     if (html.length > 2 * 1024 * 1024) return { error: chrome.i18n.getMessage('articleTooLarge') };
     return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata };

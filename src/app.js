@@ -1,13 +1,15 @@
+import { initContentEditor } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
-import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint, annotationPopoverPosition } from './annotation-anchor.mjs';
+import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
-import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag } from './library-filter.mjs';
+import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { AI_DIAGNOSTICS_PREFERENCE, readAiDiagnosticsPreference, shouldCaptureAiTrace } from './ai-diagnostics-preference.mjs';
+import { updateAiTrace } from './ai-trace.mjs';
+import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 document.querySelector('#window-minimize').addEventListener('click', () => appWindow.minimize());
@@ -70,69 +72,27 @@ compactNavigation.addEventListener('change', () => setSidebarOpen(false));
 
 const { invoke } = window.__TAURI__.core;
 const aiTraceDialog = document.querySelector('#ai-trace-dialog');
-const aiTraceSelect = document.querySelector('#ai-trace-select');
-const aiTraces = new Map();
-const aiDiagnosticsCheckbox = document.querySelector('#ai-diagnostics-enabled');
-const aiDiagnosticsStatus = document.querySelector('#ai-diagnostics-status');
-const openAiTrace = document.querySelector('#open-ai-trace');
-let aiDiagnosticsEnabled = false;
+let latestAiTrace = null;
 function renderAiTrace() {
-  const trace = aiTraces.get(aiTraceSelect.value);
-  document.querySelector('#ai-trace-status').textContent = trace?.status || '本次会话暂无调用记录。';
+  const trace = latestAiTrace;
+  document.querySelector('#ai-trace-status').textContent = trace ? trace.label + ' · ' + trace.status : '本次会话暂无调用记录。';
   document.querySelector('#ai-trace-prompt').value = trace?.prompt || '';
   document.querySelector('#ai-trace-reasoning').value = trace ? (trace.reasoning || '服务尚未返回思考记录，或该服务未提供。') : '';
   document.querySelector('#ai-trace-result').value = trace?.result || '';
 }
-aiTraceSelect.addEventListener('change', renderAiTrace);
 document.querySelector('#close-ai-trace').addEventListener('click', () => aiTraceDialog.close());
-document.querySelector('#clear-ai-trace').addEventListener('click', () => { aiTraces.clear(); aiTraceSelect.replaceChildren(); renderAiTrace(); });
-openAiTrace.addEventListener('click', () => { if (aiDiagnosticsEnabled) { renderAiTrace(); if (!aiTraceDialog.open) aiTraceDialog.showModal(); } });
+document.querySelector('#clear-ai-trace').addEventListener('click', () => {
+  latestAiTrace = null;
+  renderAiTrace();
+});
+document.querySelector('#open-ai-trace').addEventListener('click', () => {
+  renderAiTrace();
+  aiTraceDialog.showModal();
+});
 window.__TAURI__.event.listen('ai-call-trace', ({ payload }) => {
-  if (!shouldCaptureAiTrace(aiDiagnosticsEnabled, payload)) return;
-  if (payload.stage === 'started') {
-    const trace = { prompt: payload.prompt || '', reasoning: '', result: '', thinkingDisabled: !!payload.thinking_disabled, status: payload.thinking_disabled ? '模型输出额度耗尽，正在关闭思考后重试…' : '调用中…' };
-    aiTraces.set(payload.id, trace);
-    const option = document.createElement('option'); option.value = payload.id;
-    option.textContent = `${new Date().toLocaleTimeString()}  ${payload.model || 'AI 调用'}`;
-    aiTraceSelect.prepend(option); aiTraceSelect.value = payload.id;
-    while (aiTraces.size > 20) { const oldest = aiTraces.keys().next().value; aiTraces.delete(oldest); [...aiTraceSelect.options].find((item) => item.value === oldest)?.remove(); }
-    renderAiTrace();
-    if (!aiTraceDialog.open) aiTraceDialog.showModal();
-    return;
-  }
-  const trace = aiTraces.get(payload.id);
-  if (!trace) return;
-  if (payload.stage === 'response') { trace.reasoning = payload.reasoning || ''; trace.result = payload.content || ''; trace.status = `已收到模型结果（结束状态：${payload.finish_reason || '未知'}${trace.thinkingDisabled ? '；关闭思考后重试' : ''}）`; }
-  if (payload.stage === 'failed' || payload.stage === 'parse_failed') { trace.status = payload.error || '调用未完成。'; if (payload.stage === 'failed') trace.result = payload.error || ''; }
-  if (aiTraceSelect.value === payload.id) renderAiTrace();
+  latestAiTrace = updateAiTrace(latestAiTrace, payload);
+  renderAiTrace();
 }).catch(() => {});
-async function applyAiDiagnostics(enabled, persist) {
-  const previous = aiDiagnosticsEnabled;
-  aiDiagnosticsEnabled = false;
-  aiDiagnosticsCheckbox.disabled = true;
-  aiDiagnosticsStatus.textContent = '';
-  if (!enabled) {
-    aiTraces.clear(); aiTraceSelect.replaceChildren(); renderAiTrace();
-    if (aiTraceDialog.open) aiTraceDialog.close();
-  }
-  try {
-    await invoke('set_ai_diagnostics_enabled', { enabled });
-    aiDiagnosticsEnabled = enabled;
-    aiDiagnosticsCheckbox.checked = enabled;
-    openAiTrace.hidden = !enabled;
-    if (persist) {
-      try { localStorage.setItem(AI_DIAGNOSTICS_PREFERENCE, String(enabled)); }
-      catch { aiDiagnosticsStatus.textContent = '本次已生效，但无法保存下次启动的设置。'; }
-    }
-  } catch {
-    aiDiagnosticsEnabled = previous;
-    aiDiagnosticsCheckbox.checked = previous;
-    openAiTrace.hidden = !previous;
-    aiDiagnosticsStatus.textContent = '无法更新 AI 诊断设置，请重试。';
-  } finally { aiDiagnosticsCheckbox.disabled = false; }
-}
-aiDiagnosticsCheckbox.addEventListener('change', () => { applyAiDiagnostics(aiDiagnosticsCheckbox.checked, true); });
-applyAiDiagnostics(readAiDiagnosticsPreference(localStorage), false);
 const cloudAuthForm = document.querySelector('#cloud-auth-form');
 const backupDialog = document.querySelector('#backup-dialog');
 let baiduAuthorizationUrl = '';
@@ -484,14 +444,39 @@ function snapshotLocalStorage() {
   const snapshot = {};
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
-    if (key !== AI_DIAGNOSTICS_PREFERENCE) snapshot[key] = localStorage.getItem(key);
+    if (key !== 'ai-diagnostics-enabled') snapshot[key] = localStorage.getItem(key);
   }
   return snapshot;
 }
-const form = document.querySelector('#add-form');
 const settingsForm = document.querySelector('#ai-form');
 const items = document.querySelector('#items');
-const message = document.querySelector('#message');
+const libraryScroll = document.querySelector('#library-scroll');
+function closeItemMenu(event) {
+  const open = items.querySelector('.item-more[open]');
+  if (!open || (event.type === 'click' && open.contains(event.target))) return;
+  open.open = false;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    open.querySelector('summary').focus();
+  }
+}
+document.addEventListener('click', closeItemMenu, true);
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') closeItemMenu(event);
+});
+libraryScroll.addEventListener('scroll', closeItemMenu);
+window.addEventListener('resize', closeItemMenu);
+
+function positionItemMenu(more, menu) {
+  const bounds = libraryScroll.getBoundingClientRect();
+  const anchor = more.getBoundingClientRect();
+  const above = anchor.top - bounds.top - 4;
+  const below = bounds.bottom - anchor.bottom - 4;
+  menu.style.removeProperty('max-height');
+  const upward = below < menu.offsetHeight && above > below;
+  menu.classList.toggle('opens-up', upward);
+  menu.style.maxHeight = Math.max(0, upward ? above : below) + 'px';
+}
 const libraryMessage = document.querySelector('#library-message');
 document.querySelector('#library-notice-dismiss').addEventListener('click', () => { libraryMessage.textContent = ''; });
 document.querySelector('#backup-now').addEventListener('click', () => {
@@ -516,10 +501,8 @@ document.querySelector('#restore-backup').addEventListener('click', async (event
     if (!result) return;
     await invoke('mark_collection_read');
     if (result.local_storage) {
-      const diagnostics = localStorage.getItem(AI_DIAGNOSTICS_PREFERENCE);
-      delete result.local_storage[AI_DIAGNOSTICS_PREFERENCE];
+      delete result.local_storage['ai-diagnostics-enabled'];
       localStorage.clear();
-      if (diagnostics !== null) localStorage.setItem(AI_DIAGNOSTICS_PREFERENCE, diagnostics);
       for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
     }
     window.alert(`备份已还原。还原前的数据保存在：${result.safety_backup}\n界面将重新加载。`);
@@ -576,19 +559,33 @@ document.addEventListener('keydown', (event) => {
 readerLike.addEventListener('click', () => { if (currentItem) toggleItemState(currentItem, 'liked'); });
 readerArchive.addEventListener('click', () => { if (currentItem) toggleItemState(currentItem, 'archived'); });
 document.querySelector('#reader-delete').addEventListener('click', () => { if (currentItem) deleteCollectionItem(currentItem); });
+function loadBodySource(body, formatId, input) {
+  const { format, source, marker } = decodeBodySource(body);
+  const select = document.getElementById(formatId);
+  select.value = format;
+  select.dataset.htmlMarker = marker;
+  input.value = source;
+}
+function encodeBody(source, formatId) {
+  const select = document.getElementById(formatId);
+  return encodeBodySource(source, select.value, select.dataset.htmlMarker);
+}
+function editedBody() { return encodeBody(readerEditorInput.value, 'reader-format'); }
+document.querySelector('#reader-format').addEventListener('change', updateEditorDirty);
 async function exportReaderContent(format) {
   if (!currentItem) return;
   if (readerEditing) { setReaderStatus('请先保存或取消正文编辑，再导出。'); return; }
   const version = readerVersion;
-  const buttons = [document.querySelector('#export-md'), document.querySelector('#export-pdf')];
+  const buttons = [document.querySelector('#export-html'), document.querySelector('#export-md'), document.querySelector('#export-pdf')];
   buttons.forEach(button => { button.disabled = true; });
   setReaderStatus('请选择保存路径……', 'info');
   try {
-    const path = await invoke(format === 'pdf' ? 'export_pdf' : 'export_markdown', { id: currentItem.id });
+    const path = await invoke(format === 'pdf' ? 'export_pdf' : format === 'html' ? 'export_html' : 'export_markdown', { id: currentItem.id });
     if (version === readerVersion) setReaderStatus(path ? `已导出：${path}` : '已取消导出。', path ? 'success' : 'info');
   } catch (error) { if (version === readerVersion) setReaderStatus(`导出失败：${error}`); }
   finally { buttons.forEach(button => { button.disabled = false; }); }
 }
+document.querySelector('#export-html').addEventListener('click', () => exportReaderContent('html'));
 document.querySelector('#export-md').addEventListener('click', () => exportReaderContent('md'));
 document.querySelector('#export-pdf').addEventListener('click', () => exportReaderContent('pdf'));
 function showSettingsFeedback(prefix, message = '', success = false) {
@@ -598,19 +595,12 @@ function showSettingsFeedback(prefix, message = '', success = false) {
   error.hidden = success || !message;
   error.textContent = success ? '' : message;
 }
-const analyzeButton = document.querySelector('#analyze');
-const saveButton = document.querySelector('#add-dialog button[form="add-form"]');
 const aiDialog = document.querySelector('#ai-dialog');
 const mcpDialog = document.querySelector('#mcp-dialog');
 const readerSettingsDialog = document.querySelector('#reader-settings-dialog');
-const addDialog = document.querySelector('#add-dialog');
 const createTagDialog = document.querySelector('#create-tag-dialog');
-const editTagsDialog = document.querySelector('#edit-tags-dialog');
 const createTagForm = document.querySelector('#create-tag-form');
-const editTagsForm = document.querySelector('#edit-tags-form');
-const editTagsInput = document.querySelector('#edit-tags-input');
 const createTagMessage = document.querySelector('#create-tag-message');
-const editTagsMessage = document.querySelector('#edit-tags-message');
 const tagToggle = document.querySelector('#toggle-tags');
 const tagFilters = document.querySelector('#tag-filters');
 const tagSortMenu = document.querySelector('#tag-sort-menu');
@@ -645,7 +635,6 @@ let tagsExpanded = true;
 try { tagsExpanded = localStorage.getItem('tags-dropdown-expanded') !== 'false'; } catch { /* 默认展开标签列表 */ }
 setTagsExpanded(tagsExpanded);
 tagToggle.addEventListener('click', () => setTagsExpanded(tagToggle.getAttribute('aria-expanded') !== 'true'));
-let editingItem = null;
 let editingTag = null;
 let availableTags = [];
 const bookmarkImportDialog = document.querySelector('#bookmark-import-dialog');
@@ -710,14 +699,14 @@ onlineImportForm.addEventListener('submit', async (event) => {
   } catch (error) { bookmarkImportMessage.textContent = String(error); }
   finally { button.disabled = false; document.querySelectorAll('[data-bulk-source]').forEach((item) => { item.disabled = false; }); }
 });
-document.querySelector('#open-add').addEventListener('click', () => { renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices')); addDialog.showModal(); });
-document.querySelector('#close-add').addEventListener('click', () => addDialog.close());
-document.querySelector('#cancel-add').addEventListener('click', () => addDialog.close());
+const openAddButton = document.querySelector('#open-add');
+const editor = initContentEditor({ invoke, getItems: () => allInspirationItems, onSaved: contentSaved });
+openAddButton.addEventListener('click', () => editor.create(currentView === 'notes' ? 'clip' : 'link', selectedTags));
 document.querySelector('#add-tag').addEventListener('click', () => {
   tagSortMenu.open = false;
   editingTag = null;
   document.querySelector('#create-tag-heading').textContent = '添加标签';
-  document.querySelector('#create-tag-hint').textContent = '创建后可在文章的“编辑收藏”中使用。';
+  document.querySelector('#create-tag-hint').textContent = '文章、灵感和笔记都可以使用这个标签。';
   document.querySelector('#save-tag-button').textContent = '添加标签';
   document.querySelector('#new-tag-name').value = '';
   createTagForm.reset();
@@ -725,7 +714,7 @@ document.querySelector('#add-tag').addEventListener('click', () => {
   createTagDialog.showModal();
 });
 document.querySelector('#close-create-tag').addEventListener('click', () => createTagDialog.close());
-document.querySelector('#close-edit-tags').addEventListener('click', () => editTagsDialog.close());
+document.querySelector('#cancel-create-tag').addEventListener('click', () => createTagDialog.close());
 createTagForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   createTagMessage.textContent = '';
@@ -783,66 +772,44 @@ document.addEventListener('click', (event) => {
   if (tagSortMenu.open && !tagSortMenu.contains(event.target)) tagSortMenu.open = false;
   if (librarySettingsMenu.open && !librarySettingsMenu.contains(event.target)) librarySettingsMenu.open = false;
 });
-function parsedTags(value) {
-  return value.split(/[,，]/).map((tag) => tag.trim()).filter(Boolean);
-}
-function renderTagChoices(input = editTagsInput, choices = document.querySelector('#edit-tag-choices')) {
-  const selected = parsedTags(input.value);
-  choices.replaceChildren();
-  const tags = [...availableTags];
-  for (const tag of selected) {
-    if (!tags.some((candidate) => candidate.toLowerCase() === tag.toLowerCase())) tags.push(tag);
-  }
-  for (const tag of tags) {
-    const active = selected.some((candidate) => candidate.toLowerCase() === tag.toLowerCase());
-    const button = document.createElement('button');
-    button.type = 'button'; button.textContent = tag; button.classList.toggle('active', active);
-    button.setAttribute('aria-pressed', String(active));
-    button.addEventListener('click', () => {
-      const current = parsedTags(input.value);
-      const exists = current.some((candidate) => candidate.toLowerCase() === tag.toLowerCase());
-      input.value = (exists ? current.filter((candidate) => candidate.toLowerCase() !== tag.toLowerCase()) : [...current, tag]).join(', ');
-      renderTagChoices(input, choices);
-      [...choices.children].find((choice) => choice.textContent === tag)?.focus();
-    });
-    choices.append(button);
-  }
-}
-editTagsInput.addEventListener('input', () => renderTagChoices());
-form.elements.tags.addEventListener('input', () => renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices')));
 async function openTagEditor(item) {
   if (!mayLeaveReaderEditor()) return;
   if (readerEditing) await leaveReaderEditor();
-  editingItem = item;
-  document.querySelector('#edit-item-title').value = item.title;
-  document.querySelector('#edit-item-summary').value = item.summary;
-  editTagsInput.value = item.tags.join(', ');
-  editTagsMessage.textContent = '';
-  document.querySelector('#edit-note-body-field').hidden = item.content_type !== 'note';
-  if (item.content_type === 'note') {
-    try { document.querySelector('#edit-note-body').value = (await invoke('get_reader_item', { id: item.id })).body; }
-    catch (error) { libraryMessage.textContent = String(error); return; }
-  }
-  renderTagChoices();
-  editTagsDialog.showModal();
-}
-editTagsForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!editingItem) return;
-  editTagsMessage.textContent = '';
   try {
-    const item = { id: editingItem.id, title: document.querySelector('#edit-item-title').value, summary: document.querySelector('#edit-item-summary').value, tags: parsedTags(editTagsInput.value), body: editingItem.content_type === 'note' ? document.querySelector('#edit-note-body').value : null };
-    await invoke('edit_item', { item });
-    if (currentItem?.id === item.id) {
-      currentItem = { ...currentItem, title: item.title.trim(), summary: item.summary.trim(), tags: item.tags };
-      readerTitle.textContent = currentItem.title;
-      if (isLinkOnly(currentItem)) showReaderKind(currentItem);
-      if (item.body !== null) await openReader(currentItem);
+    const data = item.content_type === 'note' ? await invoke('get_reader_item', { id: item.id }) : null;
+    editor.edit(item, data);
+  } catch (error) { libraryMessage.textContent = String(error); }
+}
+
+async function contentSaved({ mode, item, note, noteId, tags }) {
+  try {
+    if (!item) {
+      currentView = mode === 'clip' ? 'notes' : 'unread';
+      if (selectedUncategorized && tags.length) selectedUncategorized = false;
+      selectedTags = selectedTags.filter(tag => tags.some(value => value.toLowerCase() === tag.toLowerCase()));
+      clearTimeout(searchTimer);
+      document.querySelector('#search').value = '';
     }
     await refresh();
-    editTagsDialog.close();
-  } catch (error) { editTagsMessage.textContent = String(error); }
-});
+    if (!item) {
+      libraryScroll.scrollTop = listSort === 'oldest' ? libraryScroll.scrollHeight : 0;
+      return;
+    }
+    if (currentItem?.id !== item.id) return;
+    if (mode === 'note') {
+      window.getSelection()?.removeAllRanges();
+      const notes = await refreshNotes(item.id);
+      if (!notes) return;
+      const savedNote = notes.find(entry => entry.id === noteId);
+      if (savedNote && (!note || !readerNotesSection.hidden)) revealNote(savedNote);
+    } else {
+      const updated = allInspirationItems.find(entry => entry.id === item.id);
+      if (updated) await openReader(updated);
+    }
+  } catch (error) {
+    libraryMessage.textContent = '已保存，刷新失败：' + error;
+  }
+}
 document.querySelector('#open-ai').addEventListener('click', () => {
   document.querySelector('#settings-menu').open = false;
   showSettingsFeedback('settings');
@@ -972,141 +939,30 @@ document.querySelector('#fetch-models').addEventListener('click', async (event) 
   } catch (error) { status.textContent = `${error}；也可手动输入模型名称。`; }
   finally { button.disabled = false; }
 });
-let lastAnalyzedUrl = '';
-let pendingBody = '';
-let pendingSourceNote = '';
-let pendingImages = [];
-let pendingSourceIncomplete = false;
-let pendingContentType = null;
-let classificationVersion = 0;
-let classificationTimer;
-const contentKindHint = document.querySelector('#content-kind-hint');
-function setAddMode() {
-  const note = form.elements.mode.value === 'note';
-  document.querySelector('#link-fields').hidden = note;
-  document.querySelector('#note-body-field').hidden = !note;
-  document.querySelector('#collection-note-field').hidden = note;
-  document.querySelectorAll('[data-add-mode]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.addMode === form.elements.mode.value)));
-  form.elements.url.required = !note;
-  form.elements.url.disabled = note;
-  message.textContent = '';
-}
-form.elements.mode.addEventListener('change', setAddMode);
-document.querySelectorAll('[data-add-mode]').forEach((button) => button.addEventListener('click', () => { form.elements.mode.value = button.dataset.addMode; setAddMode(); }));
-setAddMode();
-const contentHints = {
-  article: '将读取网页来判断类型。文章提取正文，其他网站只生成简介。',
-  website: '已识别为网站，仅保存标题、链接和简介。',
-  repo: '识别为代码仓库：根据公开项目信息生成简介。',
-  github_repo: '识别为 GitHub 项目：保存 README 正文并生成简介。',
-  profile: '识别为 GitHub 用户：根据公开资料生成简介。',
-  video: '识别为视频：保存视频简介，正文页提供观看入口。',
-};
-async function showContentKind(url) {
-  const version = ++classificationVersion;
-  if (!url || !form.elements.url.checkValidity()) {
-    contentKindHint.textContent = '文章提取正文，门户、资源站等网站只生成简介。';
-    return;
-  }
-  try {
-    const kind = await invoke('classify_url', { url });
-    if (version === classificationVersion && form.elements.url.value.trim() === url) {
-      contentKindHint.textContent = contentHints[kind] || contentHints.article;
-    }
-  } catch {
-    if (version === classificationVersion) contentKindHint.textContent = '请输入有效的 HTTP 或 HTTPS 网址。';
-  }
-}
-async function analyzeUrl() {
-  if (analyzeButton.disabled) return;
-  const url = form.elements.url.value.trim();
-  if (!url || !form.elements.url.reportValidity()) return;
-  const existing = allItems.find(item => item.url === new URL(url).href);
-  if (existing) {
-    message.textContent = '该链接已收录，请在收藏列表中打开已有内容。';
-    return;
-  }
-  analyzeButton.disabled = true;
-  saveButton.disabled = true;
-  const initial = { title: form.elements.title.value, summary: form.elements.summary.value, tags: form.elements.tags.value };
-  message.textContent = '正在读取网页并生成摘要，请稍候……';
-  try {
-    const result = await invoke('analyze_url', { url });
-    if (form.elements.mode.value !== 'link' || form.elements.url.value.trim() !== url) return;
-    if (form.elements.title.value === initial.title) form.elements.title.value = result.title;
-    if (form.elements.summary.value === initial.summary) form.elements.summary.value = result.summary;
-    if (!initial.tags.trim() && form.elements.tags.value === initial.tags) {
-      form.elements.tags.value = result.tags.join(', ');
-      renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices'));
-    }
-    pendingBody = result.body;
-    pendingSourceNote = result.warning || '';
-    pendingImages = result.images || [];
-    pendingSourceIncomplete = !!result.source_incomplete;
-    pendingContentType = result.content_type;
-    classificationVersion++;
-    clearTimeout(classificationTimer);
-    if (result.deleted) {
-      contentKindHint.textContent = '';
-    } else {
-      contentKindHint.textContent = result.content_type === 'article' && result.body.trim()
-        ? '已识别为文章，收录时会保存正文。'
-        : contentHints[result.content_type];
-    }
-    lastAnalyzedUrl = url;
-    message.textContent = result.warning || '解析完成，可以检查或修改后保存。';
-  } catch (error) {
-    if (form.elements.url.value.trim() === url) {
-      lastAnalyzedUrl = url;
-      message.textContent = `${String(error)}；可手工填写标题、简介和标签后保存。`;
-    }
-  }
-  finally { analyzeButton.disabled = false; saveButton.disabled = false; }
-}
-analyzeButton.addEventListener('click', analyzeUrl);
-form.elements.url.addEventListener('input', () => {
-  clearTimeout(classificationTimer);
-  classificationVersion++;
-  const url = form.elements.url.value.trim();
-  classificationTimer = setTimeout(() => showContentKind(url), 150);
-  if (lastAnalyzedUrl && form.elements.url.value.trim() !== lastAnalyzedUrl) {
-    form.elements.title.value = '';
-    form.elements.summary.value = '';
-    form.elements.tags.value = '';
-    renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices'));
-    pendingBody = '';
-    pendingSourceNote = '';
-    pendingImages = [];
-    pendingSourceIncomplete = false;
-    pendingContentType = null;
-    lastAnalyzedUrl = '';
-  }
-});
-form.elements.url.addEventListener('blur', () => {
-  const url = form.elements.url.value.trim();
-  if (url && url !== lastAnalyzedUrl && form.elements.url.checkValidity()) analyzeUrl();
-});
 let refreshVersion = 0;
 async function refresh() {
   const version = ++refreshVersion;
   const query = document.querySelector('#search').value.trim();
-  const [result, tags, notes] = await Promise.all([
+  const [result, tags, notes, full] = await Promise.all([
     invoke('list_items', { query }),
     invoke('list_desktop_tags'),
     invoke('list_all_reader_notes'),
+    query ? invoke('list_items', { query: '' }) : Promise.resolve(null),
   ]);
   if (version !== refreshVersion) return;
   if (query !== activeQuery) searchSort = 'relevance';
   activeQuery = query;
   libraryMessage.textContent = '';
   allItems = result.items;
+  allInspirationItems = full?.items || result.items;
   searchHighlights = matchPattern(result.highlights.join(' '));
   allNotes = notes;
   availableTags = tags;
-  if (addDialog.open) renderTagChoices(form.elements.tags, document.querySelector('#add-tag-choices'));
+  editor.setTags(tags);
   renderItems();
 }
 let allItems = [];
+let allInspirationItems = [];
 let allNotes = [];
 let currentView = 'unread';
 let selectedTags = [];
@@ -1166,18 +1022,166 @@ function collectionDate(value) {
   if (Number.isNaN(date.getTime())) return value;
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 }
+function bindTagFilter(button, tag) {
+  const selected = selectedTags.some(value => value.toLowerCase() === tag.toLowerCase());
+  button.classList.toggle('active', selected);
+  button.setAttribute('aria-pressed', String(selected));
+  button.addEventListener('click', (event) => {
+    selectedUncategorized = false;
+    selectedTags = selected || event.shiftKey ? toggleTag(selectedTags, tag) : [tag];
+    renderItems();
+  });
+}
+function tagLabels(tags = [], filterable = false) {
+  const container = document.createElement('div');
+  container.className = filterable ? 'item-tags' : 'note-tags';
+  for (const tag of filterable ? tags.slice(0, 3) : tags) {
+    const label = document.createElement(filterable ? 'button' : 'span');
+    label.className = 'item-tag';
+    label.textContent = tag;
+    if (filterable) {
+      label.type = 'button';
+      label.title = tag + ' · 点击筛选，按住 Shift 多选';
+      bindTagFilter(label, tag);
+    }
+    container.append(label);
+  }
+  if (filterable && tags.length > 3) {
+    const more = document.createElement('span');
+    more.className = 'item-tags-more';
+    more.textContent = '+' + (tags.length - 3);
+    more.title = tags.slice(3).join('、');
+    container.append(more);
+  }
+  return container;
+}
+function actionButton(label, path, active = false) {
+  const button = document.createElement('button'); button.type = 'button'; button.title = label; button.setAttribute('aria-label', label);
+  if (active) button.classList.add('active');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
+  const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path'); shape.setAttribute('d', path); svg.append(shape); button.append(svg);
+  return button;
+}
+
+function inspirationSource(item) {
+  const source = document.createElement('div');
+  source.className = 'clip-source';
+  const link = document.createElement('a');
+  link.href = item.inspiration.url;
+  link.title = link.href;
+  link.textContent = item.title;
+  source.append('来源：', link);
+  return source;
+}
+
+function appendMatches(element, text) {
+  const pattern = searchHighlights;
+  if (!pattern) { element.textContent = text; return; }
+  text.split(pattern).forEach((part, index) => {
+    if (index % 2 === 0) { element.append(part); return; }
+    const mark = document.createElement('mark');
+    mark.textContent = part;
+    element.append(mark);
+  });
+}
+
+function updateRowSelection() {
+  for (const row of items.querySelectorAll('.item')) {
+    const matches = row.dataset.itemId === String(currentItem?.id)
+      && (currentView !== 'notes' || row.dataset.noteId === String(currentNoteId ?? ''));
+    row.classList.toggle('selected', matches);
+  }
+}
+
+async function deleteNote(note) {
+  if (!window.confirm('删除这条笔记？')) return;
+  try {
+    await invoke('delete_reader_note', { id: note.id, itemId: note.item_id });
+    if (currentNoteId === note.id) currentNoteId = null;
+    if (currentItem?.id === note.item_id) await refreshNotes(note.item_id);
+    await refresh();
+  } catch (error) {
+    const status = readerNotesSection.hidden ? libraryMessage : document.querySelector('#note-message');
+    status.textContent = String(error);
+  }
+}
+
+function renderInspiration({ item, note, created_at }) {
+  const row = document.createElement('div');
+  row.className = 'item inspiration';
+  row.dataset.itemId = item.id;
+  row.dataset.noteId = note?.id ?? '';
+  row.addEventListener('click', event => {
+    if (!event.target.closest('button, a')) openReader(item, note);
+  });
+  const preview = document.createElement('button');
+  preview.type = 'button';
+  preview.className = 'clip-preview';
+  appendMatches(preview, note ? note.body || note.anchor_text || '图片批注' : item.inspiration.preview);
+  preview.addEventListener('click', () => openReader(item, note));
+  row.append(preview);
+  if (note?.anchor_text && note.body) {
+    const quote = document.createElement('p');
+    quote.className = 'clip-quote';
+    appendMatches(quote, note.anchor_text);
+    row.append(quote);
+  }
+
+  const source = document.createElement('small');
+  source.className = 'item-source';
+  const label = document.createElement('span');
+  label.textContent = note ? '阅读笔记' : item.inspiration.url ? '网页摘录' : '灵感';
+  source.append(label);
+  if (note || item.inspiration.url) {
+    const title = document.createElement('button');
+    title.type = 'button';
+    title.className = 'source-title';
+    title.title = (note ? '查看原文 · ' : '打开网页 · ') + item.title;
+    title.textContent = item.title;
+    title.addEventListener('click', async () => {
+      if (note) return openReader(item, note);
+      try { await invoke('open_original', { url: item.inspiration.url }); }
+      catch (error) { libraryMessage.textContent = String(error); }
+    });
+    source.append(title);
+  }
+  const date = document.createElement('span');
+  date.className = 'item-time';
+  date.textContent = collectionDate(created_at);
+  source.append(date);
+  const actions = document.createElement('div');
+  actions.className = 'item-actions';
+  const edit = actionButton(note ? '编辑笔记' : '编辑灵感', 'M4 20h4l11-11-4-4L4 16z M13 7l4 4');
+  edit.addEventListener('click', () => note ? editor.note(item, note) : openTagEditor(item));
+  const remove = actionButton(note ? '删除笔记' : '删除灵感', 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v5 M14 11v5');
+  remove.addEventListener('click', () => note ? deleteNote(note) : deleteCollectionItem(item));
+  actions.append(edit, remove);
+  const footer = document.createElement('div');
+  footer.className = 'item-footer';
+  footer.append(tagLabels((note || item).tags, true), actions);
+  row.append(source, footer);
+  items.append(row);
+}
+
 function renderItems() {
+  document.querySelector('#list-sort-heading').textContent = currentView === 'notes' ? '排序灵感' : '排序文章';
+  openAddButton.title = currentView === 'notes' ? '记录灵感' : '新增内容';
+  openAddButton.setAttribute('aria-label', openAddButton.title);
   document.querySelector('#clear-tag-filters').hidden = selectedTags.length === 0 && !selectedUncategorized;
-  document.querySelector('#count-unread').textContent = allItems.filter((item) => !item.archived).length;
+  document.querySelector('#count-unread').textContent = allItems.filter((item) => matchesLibraryView(item, 'unread', [])).length;
   document.querySelector('#count-liked').textContent = allItems.filter((item) => item.liked && !item.archived).length;
   document.querySelector('#count-archive').textContent = allItems.filter((item) => item.archived).length;
-  document.querySelector('#count-notes').textContent = allItems.filter((item) => item.note_count > 0 || item.content_type === 'note').length;
+  const groupsFor = (tags = [], uncategorized = false) => inspirationGroups(allInspirationItems, allNotes, tags, uncategorized, activeQuery, new Set(allItems.map(item => item.id)));
+  const countGroups = groups => groups.reduce((count, group) => count + Number(group.standalone) + group.entries.length, 0);
+  const countFor = tag => currentView === 'notes' ? countGroups(groupsFor([tag])) : countTagItems(allItems, currentView, tag);
+  document.querySelector('#count-notes').textContent = countGroups(groupsFor());
   const tagFilters = document.querySelector('#tag-filters');
   tagFilters.replaceChildren();
-  const tagDates = (tag) => allItems.filter((item) => item.tags.some((value) => value.toLowerCase() === tag.toLowerCase()))
-    .map((item) => item.created_at || '').sort();
+  const tagDates = (tag) => currentView === 'notes'
+    ? groupsFor([tag]).flatMap(group => [...(group.standalone ? [group.item.created_at || ''] : []), ...group.entries.map(note => note.created_at || '')]).sort()
+    : allItems.filter((item) => item.tags.some((value) => value.toLowerCase() === tag.toLowerCase())).map((item) => item.created_at || '').sort();
   const orderedTags = [...availableTags].sort((a, b) => {
-    if (tagSort === 'count') return countTagItems(allItems, currentView, b) - countTagItems(allItems, currentView, a) || a.localeCompare(b);
+    if (tagSort === 'count') return countFor(b) - countFor(a) || a.localeCompare(b);
     if (tagSort === 'oldest') return (tagDates(a)[0] || '').localeCompare(tagDates(b)[0] || '') || a.localeCompare(b);
     if (tagSort === 'newest') return (tagDates(b)[0] || '').localeCompare(tagDates(a)[0] || '') || a.localeCompare(b);
     if (tagSort === 'recent') return (tagDates(b).at(-1) || '').localeCompare(tagDates(a).at(-1) || '') || a.localeCompare(b);
@@ -1189,19 +1193,12 @@ function renderItems() {
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'tag-filter';
     const name = document.createElement('span'); name.className = 'tag-name'; name.textContent = tag;
-    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${countTagItems(allItems, currentView, tag)})`;
+    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${countFor(tag)})`;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true'); icon.classList.add('tag-row-icon');
     const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path'); shape.setAttribute('d', 'M4 5h7l9 9-6 6-9-9z M8 8h.01'); icon.append(shape);
     button.append(icon, name, count);
-    const selected = selectedTags.some((value) => value.toLowerCase() === tag.toLowerCase());
-    button.classList.toggle('active', selected);
-    button.setAttribute('aria-pressed', String(selected));
-    button.addEventListener('click', (event) => {
-      selectedUncategorized = false;
-      selectedTags = selected || event.shiftKey ? toggleTag(selectedTags, tag) : [tag];
-      renderItems();
-    });
+    bindTagFilter(button, tag);
     row.append(button);
     tagFilters.append(row);
   }
@@ -1211,7 +1208,7 @@ function renderItems() {
   uncategorizedButton.type = 'button'; uncategorizedButton.className = 'tag-filter';
   const uncategorizedName = document.createElement('span'); uncategorizedName.className = 'tag-name'; uncategorizedName.textContent = '无标签';
   const uncategorizedCount = document.createElement('span'); uncategorizedCount.className = 'tag-count';
-  uncategorizedCount.textContent = `(${allItems.filter((item) => !item.tags.length && matchesLibraryView(item, currentView, [])).length})`;
+  uncategorizedCount.textContent = `(${currentView === 'notes' ? countGroups(groupsFor([], true)) : allItems.filter((item) => !item.tags.length && matchesLibraryView(item, currentView, [])).length})`;
   uncategorizedButton.append(uncategorizedName, uncategorizedCount);
   uncategorizedButton.classList.toggle('active', selectedUncategorized);
   uncategorizedButton.setAttribute('aria-pressed', String(selectedUncategorized));
@@ -1222,7 +1219,7 @@ function renderItems() {
   });
   uncategorizedRow.append(uncategorizedButton);
   tagFilters.append(uncategorizedRow);
-  const titles = { unread: '首页', liked: '喜欢', archive: '归档', notes: '笔记' };
+  const titles = { unread: '首页', liked: '喜欢', archive: '归档', notes: '灵感' };
   const singleSelectedTag = selectedTags.length === 1 ? selectedTags[0] : null;
   document.querySelector('#list-heading').textContent = singleSelectedTag || titles[currentView];
   document.querySelector('#tag-management-actions').hidden = !singleSelectedTag;
@@ -1232,50 +1229,26 @@ function renderItems() {
     button.dataset.selected = String(button.dataset.listSort === order);
   });
   document.querySelectorAll('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === currentView));
-  const result = allItems.filter((item) => matchesLibraryView(item, currentView, selectedTags)
-    && (!selectedUncategorized || !item.tags.length));
-  sortLibraryResults(result, order);
-  document.querySelector('#reader-context').hidden = !currentItem || result.some((item) => item.id === currentItem.id);
+  const groups = currentView === 'notes' ? groupsFor(selectedTags, selectedUncategorized) : [];
+  const result = currentView === 'notes'
+    ? inspirationRows(groups, order)
+    : sortLibraryResults(allItems.filter(item => matchesLibraryView(item, currentView, selectedTags)
+      && (!selectedUncategorized || !item.tags.length)), order);
+  document.querySelector('#reader-context').hidden = !currentItem || result.some(row => (row.item || row).id === currentItem.id);
   items.replaceChildren();
-  document.querySelector('#count').textContent = `${result.length} 条`;
+  document.querySelector('#count').textContent = result.length + ' 条';
   if (!result.length) {
     const empty = document.createElement('p');
     empty.className = 'library-empty';
     const searching = !!document.querySelector('#search').value.trim();
     const filtered = selectedTags.length > 0 || selectedUncategorized;
-    empty.textContent = searching ? '没有找到匹配的收藏，请尝试其他关键词。' : filtered ? '此标签下暂无符合条件的收藏。' : ({ unread: '还没有收藏，点击上方 + 添加链接或文章。', liked: '喜欢的收藏会显示在这里。', archive: '归档后的收藏会显示在这里。', notes: '手写文章和阅读批注会显示在这里。' })[currentView];
+    empty.textContent = searching ? '没有找到匹配的收藏，请尝试其他关键词。' : filtered ? '此标签下暂无符合条件的收藏。' : ({ unread: '还没有收藏，点击上方 + 添加链接或文章。', liked: '喜欢的收藏会显示在这里。', archive: '归档后的收藏会显示在这里。', notes: '点击 ＋ 写下文字片段，也可以从网页摘录文字，或在文章中添加批注。' })[currentView];
     items.append(empty);
   }
   if (currentView === 'notes') {
-    for (const item of result) {
-      const group = document.createElement('section'); group.className = 'annotation-group';
-      const heading = document.createElement('button'); heading.type = 'button'; heading.className = 'annotation-group-title'; heading.textContent = item.title;
-      heading.addEventListener('click', () => openReader(item)); group.append(heading);
-      const itemNotes = allNotes.filter((entry) => entry.item_id === item.id);
-      const meta = document.createElement('p'); meta.className = 'annotation-group-meta';
-      meta.textContent = `${item.content_type === 'note' ? '手写文章' : '收藏文章'} · ${itemNotes.length} 条阅读笔记`; group.append(meta);
-      for (const note of itemNotes) {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'annotation-list-entry';
-        if (note.anchor_text) {
-          const quote = document.createElement('span'); quote.className = 'annotation-list-quote'; quote.textContent = note.anchor_text; button.append(quote);
-        }
-        const date = document.createElement('small'); date.textContent = noteTime(note.created_at);
-        if (note.body) { const text = document.createElement('span'); text.className = 'annotation-list-body'; text.textContent = note.body; button.append(text); }
-        button.append(date); button.addEventListener('click', () => openReader(item, note)); group.append(button);
-      }
-      items.append(group);
-    }
+    result.forEach(renderInspiration);
+    updateRowSelection();
     return;
-  }
-  const pattern = searchHighlights;
-  function appendMatches(element, text) {
-    if (!pattern) { element.textContent = text; return; }
-    text.split(pattern).forEach((part, index) => {
-      if (index % 2 === 0) { element.append(part); return; }
-      const mark = document.createElement('mark');
-      mark.textContent = part;
-      element.append(mark);
-    });
   }
   for (const item of result) {
     const row = document.createElement('div'); row.className = 'item';
@@ -1287,7 +1260,7 @@ function renderItems() {
     title.title = item.title;
     title.addEventListener('click', () => openReader(item));
     const url = document.createElement('small'); url.className = 'item-source';
-    const type = ['profile', 'github_repo'].includes(item.content_type) ? 'repo' : item.content_type;
+    const type = ['profile', 'github_repo', 'project_readme'].includes(item.content_type) ? 'repo' : item.content_type;
     const icons = { article: ['文章链接', 'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6'], website: ['网站链接', 'M4 5h16v14H4z M4 9h16 M7 7h.1'], video: ['视频链接', 'M3 5h18v14H3z M10 9l5 3-5 3z'], repo: ['代码库', 'M5 3h13v18H5z M8 3v18 M11 8l-2 2 2 2 M14 8l2 2-2 2'], note: ['笔记文章', 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'] };
     const [label, path] = icons[type] || icons.article;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -1306,30 +1279,24 @@ function renderItems() {
     const date = document.createElement('span'); date.className = 'item-time'; date.textContent = collectionDate(item.created_at); url.append(date);
     const summary = document.createElement('p'); appendMatches(summary, item.snippet || item.summary);
     const footer = document.createElement('div'); footer.className = 'item-footer';
-    const tags = document.createElement('div'); tags.className = 'item-tags';
-    for (const name of item.tags.slice(0, 3)) {
-      const tag = document.createElement('span'); tag.className = 'item-tag'; tag.classList.toggle('is-filtered', selectedTags.some((value) => value.toLowerCase() === name.toLowerCase())); tag.textContent = name; tag.title = name; tags.append(tag);
-    }
-    if (item.tags.length > 3) {
-      const more = document.createElement('span'); more.className = 'item-tags-more'; more.textContent = `+${item.tags.length - 3}`;
-      more.title = item.tags.slice(3).join('、'); more.setAttribute('aria-label', `还有 ${item.tags.length - 3} 个标签：${more.title}`); tags.append(more);
-    }
+    const tags = tagLabels(item.tags, true);
     const actions = document.createElement('div'); actions.className = 'item-actions';
     if (item.note_count > 0) {
-      const count = document.createElement('span'); count.className = 'item-note-count';
-      count.setAttribute('role', 'img'); count.setAttribute('aria-label', `笔记，${item.note_count} 条`); count.title = `笔记 ${item.note_count} 条`;
+      const count = document.createElement('button');
+      count.type = 'button';
+      count.className = 'item-note-count';
+      count.title = `查看笔记，${item.note_count} 条`;
+      count.setAttribute('aria-label', count.title);
+      count.addEventListener('click', async () => {
+        if (currentItem?.id !== item.id || !document.body.classList.contains('reading-active')) await openReader(item);
+        if (currentItem?.id === item.id && !readerEditing) setNotesOpen(true);
+      });
       const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true');
       const path = document.createElementNS('http://www.w3.org/2000/svg', 'path'); path.setAttribute('d', 'M5 4.5h14v11l-5 4H5zM14 19.5v-4h5M8 8h8M8 11h7'); icon.append(path);
       const number = document.createElement('span'); number.textContent = String(item.note_count); count.append(icon, number); actions.append(count);
     }
-    function actionButton(label, path, active = false) {
-      const button = document.createElement('button'); button.type = 'button'; button.title = label; button.setAttribute('aria-label', label);
-      if (active) button.classList.add('active');
-      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
-      const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path'); shape.setAttribute('d', path); svg.append(shape); button.append(svg);
-      return button;
-    }
-    const editTags = actionButton('编辑收藏', 'M4 20h4l11-11-4-4L4 16z M13 7l4 4');
+    const editLabel = item.inspiration ? '编辑灵感' : item.content_type === 'note' ? '编辑文章' : '编辑收藏';
+    const editTags = actionButton(editLabel, 'M4 20h4l11-11-4-4L4 16z M13 7l4 4');
     editTags.addEventListener('click', () => openTagEditor(item));
     const like = actionButton(item.liked ? '取消喜欢' : '喜欢', 'M20.5 8.8c0 4.2-8.5 10.1-8.5 10.1S3.5 13 3.5 8.8a4.5 4.5 0 0 1 8.5-2.1 4.5 4.5 0 0 1 8.5 2.1Z', item.liked);
     like.setAttribute('aria-pressed', String(item.liked));
@@ -1350,13 +1317,12 @@ function renderItems() {
     const more = document.createElement('details'); more.className = 'item-more';
     const summaryButton = document.createElement('summary'); summaryButton.setAttribute('aria-label', '更多收藏操作'); summaryButton.title = '更多收藏操作'; summaryButton.textContent = '⋯';
     const menu = document.createElement('div'); menu.className = 'item-more-menu';
-    const addNote = actionButton('新增笔记', 'M4 4h16v11l-5 5H4z M15 20v-5h5 M8 11h6 M11 8v6');
-    addNote.addEventListener('click', async () => {
-      await openReader(item);
-      if (currentItem?.id !== item.id) return;
-      setNotesOpen(true);
-      if (!readerNotesSection.hidden) document.querySelector('#note-input').focus();
+    more.name = 'item-actions';
+    more.addEventListener('toggle', () => {
+      if (more.open) positionItemMenu(more, menu);
     });
+    const addNote = actionButton('新增笔记', 'M4 4h16v11l-5 5H4z M15 20v-5h5 M8 11h6 M11 8v6');
+    addNote.addEventListener('click', () => editor.note(item));
     for (const action of [addNote, archive, editTags, remove]) {
       action.append(document.createTextNode(action.title));
       action.addEventListener('click', () => { more.open = false; });
@@ -1378,20 +1344,6 @@ document.querySelector('#search').addEventListener('input', () => {
   ++refreshVersion;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => refresh().catch((error) => { libraryMessage.textContent = String(error); }), 180);
-});
-form.addEventListener('submit', async (event) => {
-  event.preventDefault(); message.textContent = '';
-  const data = new FormData(form);
-  if (data.get('mode') === 'note') {
-    try {
-      await invoke('create_note_article', { note: { title: data.get('title'), summary: data.get('summary'), tags: parsedTags(data.get('tags')), body: data.get('body') } });
-      form.reset(); setAddMode(); lastAnalyzedUrl = ''; pendingBody = ''; pendingSourceNote = ''; pendingImages = []; pendingSourceIncomplete = false; pendingContentType = null; classificationVersion++; await refresh(); addDialog.close();
-    } catch (error) { message.textContent = String(error); }
-    return;
-  }
-  const item = { url: data.get('url'), title: data.get('title'), summary: data.get('summary'), tags: data.get('tags').split(/[,，]/).map((tag) => tag.trim()).filter(Boolean), body: pendingBody, source_note: pendingSourceNote, images: pendingImages, source_incomplete: pendingSourceIncomplete, content_type: pendingContentType };
-  try { await invoke('save_item', { item, note: data.get('collectionNote') }); form.reset(); setAddMode(); lastAnalyzedUrl = ''; pendingBody = ''; pendingSourceNote = ''; pendingImages = []; pendingSourceIncomplete = false; pendingContentType = null; classificationVersion++; await showContentKind(''); await refresh(); addDialog.close(); }
-  catch (error) { message.textContent = String(error); }
 });
 refreshSettings().catch((error) => { showSettingsFeedback('settings', String(error)); });
 refresh().catch((error) => { libraryMessage.textContent = String(error); });
@@ -1431,6 +1383,10 @@ function renderReaderImages(html, itemId, version) {
   readerImageObserver?.disconnect();
   const template = document.createElement('template');
   template.innerHTML = html;
+  for (const element of template.content.querySelectorAll('[data-pagehub-style]')) {
+    element.style.cssText = element.dataset.pagehubStyle;
+    element.removeAttribute('data-pagehub-style');
+  }
   const images = template.content.querySelectorAll('img[src^="pagehub-image:"]');
   const pending = new Map();
   async function load(image) {
@@ -1478,21 +1434,44 @@ const saveReaderEdit = document.querySelector('#save-reader-edit');
 const cancelReaderEdit = document.querySelector('#cancel-reader-edit');
 const readerNotesSection = document.querySelector('.notes-section');
 const toggleNotes = document.querySelector('#toggle-notes');
-const MIN_NOTES_READER_WIDTH = 700;
-let notesRequested = false;
-function syncNotesAvailability() {
-  const narrow = reader.clientWidth < MIN_NOTES_READER_WIDTH;
-  const open = notesRequested && !narrow;
+const newReaderNote = document.querySelector('#new-reader-note');
+const noteList = document.querySelector('#notes');
+let currentNoteId = null;
+function setNotesOpen(open) {
+  const changed = open === readerNotesSection.hidden;
+  const position = changed && readerReady && reader.scrollTop && reader.clientWidth >= 700 ? capturePosition() : null;
   readerNotesSection.hidden = !open;
   toggleNotes.setAttribute('aria-expanded', String(open));
-  toggleNotes.title = narrow ? '拉宽阅读区以显示笔记' : '显示或隐藏笔记';
+  toggleNotes.title = open ? '收起笔记' : '查看笔记';
+  if (position) restorePosition(position);
+  if (changed) scheduleReadingEstimate();
 }
-function setNotesOpen(open) { notesRequested = open; syncNotesAvailability(); }
-document.querySelector('#close-notes').addEventListener('click', () => setNotesOpen(false));
-new ResizeObserver(syncNotesAvailability).observe(reader);
-toggleNotes.addEventListener('click', () => {
-  if (reader.clientWidth < MIN_NOTES_READER_WIDTH) { setNotesOpen(true); return; }
-  setNotesOpen(!notesRequested);
+function revealNote(note) {
+  setNotesOpen(true);
+  currentNoteId = note.id;
+  updateRowSelection();
+  highlightCurrentNote();
+  for (const row of noteList.children) {
+    const active = row.dataset.noteId === String(note.id);
+    row.classList.toggle('selected', active);
+    if (active) noteList.scrollTop += row.getBoundingClientRect().top - noteList.getBoundingClientRect().top;
+  }
+}
+function highlightCurrentNote() {
+  if (!window.CSS?.highlights || !window.Highlight) return;
+  const entry = resolvedAnnotations.find(({ note }) => note.id === currentNoteId);
+  CSS.highlights.delete('active-annotation');
+  if (entry?.target.range) CSS.highlights.set('active-annotation', new Highlight(entry.target.range));
+}
+document.querySelector('#close-notes').addEventListener('click', () => {
+  setNotesOpen(false);
+  toggleNotes.focus();
+});
+toggleNotes.addEventListener('click', () => setNotesOpen(readerNotesSection.hidden));
+document.querySelector('#sidebar-add-note').addEventListener('click', () => editor.note(currentItem));
+newReaderNote.addEventListener('mousedown', event => event.preventDefault());
+newReaderNote.addEventListener('click', () => {
+  editor.note(currentItem, null, selectionAnchor(annotationRoot(), window.getSelection()));
 });
 function annotationRoot() { return isLinkOnly(currentItem) ? readerSummaryText : readerBody; }
 const readingEstimate = document.querySelector('#reading-estimate');
@@ -1504,13 +1483,9 @@ const readerUrl = document.querySelector('#reader-url');
 const openReaderLink = document.querySelector('#open-reader-link');
 const readerSummary = document.querySelector('#reader-summary');
 const readerSummaryText = document.querySelector('#reader-summary-text');
-const annotationDialog = document.querySelector('#annotation-dialog');
-const annotationForm = document.querySelector('#annotation-form');
 const annotationMenu = document.querySelector('#annotation-context-menu');
 const contextCopy = document.querySelector('#context-copy');
 const contextAnnotate = document.querySelector('#context-annotate');
-const annotationPopover = document.querySelector('#annotation-popover');
-const annotationPopoverContent = document.querySelector('#annotation-popover-content');
 let resolvedAnnotations = [];
 function layoutAnnotationMarkers() {
   const pageRect = page.getBoundingClientRect();
@@ -1530,7 +1505,6 @@ function layoutAnnotationMarkers() {
 window.addEventListener('resize', () => requestAnimationFrame(layoutAnnotationMarkers));
 new ResizeObserver(() => requestAnimationFrame(layoutAnnotationMarkers)).observe(page);
 let selectedAnchor = null;
-let editingAnnotation = null;
 let contextRange = null;
 const font = document.querySelector('#reader-font');
 const size = document.querySelector('#reader-size');
@@ -1545,11 +1519,11 @@ let currentReaderData = null;
 let readerEditing = false;
 let readerSaving = false;
 let editorExpandedReader = false;
-function updateEditorDirty() { document.querySelector('#reader-edit-dirty').textContent = readerEditorInput.value === currentReaderData?.body ? '没有未保存的修改' : '有未保存的修改'; }
+function updateEditorDirty() { document.querySelector('#reader-edit-dirty').textContent = editedBody() === currentReaderData?.body ? '没有未保存的修改' : '有未保存的修改'; }
 readerEditorInput.addEventListener('input', updateEditorDirty);
 function mayLeaveReaderEditor() {
   if (readerSaving) return false;
-  return !readerEditing || readerEditorInput.value === currentReaderData?.body || window.confirm('正文有未保存的修改，确定放弃吗？');
+  return !readerEditing || editedBody() === currentReaderData?.body || window.confirm('正文有未保存的修改，确定放弃吗？');
 }
 function setReaderEditing(editing) {
   const linkOnly = isLinkOnly(currentItem);
@@ -1558,6 +1532,7 @@ function setReaderEditing(editing) {
   readerEditor.hidden = !editing;
   readerBody.hidden = editing || linkOnly;
   if (editing) setNotesOpen(false);
+  newReaderNote.hidden = toggleNotes.hidden = editing;
   readerEmpty.hidden = editing || linkOnly || !!currentReaderData?.body.trim();
   editReaderButton.hidden = editing || linkOnly;
   refreshReaderContent.hidden = editing || !currentItem?.url;
@@ -1571,10 +1546,11 @@ async function leaveReaderEditor() {
 }
 editReaderButton.addEventListener('click', () => {
   if (!currentItem || !currentReaderData || readerEditing) return;
+  if (currentItem.inspiration) return openTagEditor(currentItem);
   clearTimeout(positionTimer); saveReaderPosition();
   readerReady = false;
   closeAnnotationMenu();
-  readerEditorInput.value = currentReaderData.body;
+  loadBodySource(currentReaderData.body, 'reader-format', readerEditorInput);
   document.querySelector('#reader-edit-message').textContent = '';
   setReaderStatus('');
   editorExpandedReader = !document.body.classList.contains('reader-fullscreen');
@@ -1589,7 +1565,7 @@ cancelReaderEdit.addEventListener('click', async () => {
 readerEditor.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!currentItem || !currentReaderData || readerSaving) return;
-  const item = currentItem; const version = readerVersion; const body = readerEditorInput.value;
+  const item = currentItem; const version = readerVersion; const body = editedBody();
   document.querySelector('#reader-edit-message').textContent = '';
   readerSaving = true; saveReaderEdit.disabled = true; cancelReaderEdit.disabled = true;
   try {
@@ -1604,7 +1580,7 @@ readerEditor.addEventListener('submit', async (event) => {
   finally { readerSaving = false; saveReaderEdit.disabled = false; cancelReaderEdit.disabled = false; }
 });
 window.addEventListener('beforeunload', (event) => {
-  if (readerEditing && readerEditorInput.value !== currentReaderData?.body) { event.preventDefault(); event.returnValue = ''; }
+  if (editor.hasChanges() || (readerEditing && editedBody() !== currentReaderData?.body)) { event.preventDefault(); event.returnValue = ''; }
 });
 let readingBlocks = [];
 let estimateFrame = 0;
@@ -1640,7 +1616,13 @@ function restorePosition(position) {
 function loadReaderPosition(item) {
   try { return JSON.parse(localStorage.getItem(positionKey(item)) || 'null'); } catch { return null; }
 }
+const readerBackToTop = document.querySelector('#reader-back-to-top');
+readerBackToTop.addEventListener('click', () => {
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  reader.scrollTo({ top: 0, behavior: reducedMotion ? 'instant' : 'smooth' });
+});
 reader.addEventListener('scroll', () => {
+  readerBackToTop.hidden = reader.scrollTop <= 300;
   const extent = reader.scrollHeight - reader.clientHeight;
   document.querySelector('#reader-progress-fill').style.width = `${extent > 0 ? Math.min(100, reader.scrollTop / extent * 100) : 0}%`;
   scheduleReadingEstimate();
@@ -1650,40 +1632,13 @@ reader.addEventListener('scroll', () => {
 }, { passive: true });
 window.addEventListener('resize', scheduleReadingEstimate);
 function closeAnnotationMenu() { annotationMenu.hidden = true; }
-function closeAnnotationPopover() { annotationPopover.hidden = true; }
-document.querySelector('#close-annotation-popover').addEventListener('click', closeAnnotationPopover);
-function showAnnotationPopover(notes, x, y) {
-  const itemId = currentItem.id;
-  closeAnnotationMenu();
-  annotationPopoverContent.replaceChildren();
-  for (const note of notes) {
-    const entry = document.createElement('div'); entry.className = 'annotation-popover-entry';
-    const body = document.createElement('p'); body.textContent = note.body || '仅收藏原文';
-    const date = document.createElement('small'); date.textContent = note.updated_at ? `${noteTime(note.created_at)} · 修改于 ${noteTime(note.updated_at)}` : noteTime(note.created_at);
-    const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'text-button'; edit.textContent = '编辑';
-    edit.addEventListener('click', () => { closeAnnotationPopover(); openAnnotationEditor(note); });
-    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = '删除';
-    remove.addEventListener('click', async () => {
-      if (!window.confirm('删除这条笔记？')) return;
-      try { await invoke('delete_reader_note', { id: note.id, itemId }); closeAnnotationPopover(); await refreshNotes(itemId); await refresh(); }
-      catch (error) { setReaderStatus(error); }
-    });
-    entry.append(body, date, edit, remove); annotationPopoverContent.append(entry);
-  }
-  annotationPopover.hidden = false;
-  const position = annotationPopoverPosition(x, y, annotationPopover.offsetWidth, annotationPopover.offsetHeight, window.innerWidth, window.innerHeight);
-  annotationPopover.style.left = `${position.left}px`;
-  annotationPopover.style.top = `${position.top}px`;
-  annotationPopover.style.setProperty('--annotation-arrow-x', `${position.arrowX}px`);
-  annotationPopover.dataset.placement = position.placement;
-}
 for (const root of [readerBody, readerSummaryText]) root.addEventListener('contextmenu', (event) => {
+  if (root !== annotationRoot()) return;
   const selection = window.getSelection();
   const image = event.target instanceof HTMLImageElement ? event.target : null;
   const anchor = image ? imageAnchor(root, image) : selectionAnchor(root, selection);
   if (!anchor) { closeAnnotationMenu(); return; }
   event.preventDefault();
-  closeAnnotationPopover();
   selectedAnchor = anchor;
   contextRange = !image && selection.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
   readerBody.querySelectorAll('.annotation-selected-image').forEach((node) => node.classList.remove('annotation-selected-image'));
@@ -1696,7 +1651,14 @@ for (const root of [readerBody, readerSummaryText]) root.addEventListener('conte
   annotationMenu.style.top = `${Math.max(0, Math.min(y, window.innerHeight - annotationMenu.offsetHeight - 8))}px`;
 });
 annotationMenu.addEventListener('mousedown', (event) => event.preventDefault());
-contextAnnotate.addEventListener('click', () => { closeAnnotationMenu(); if (selectedAnchor && currentItem) openAnnotationEditor(); });
+contextAnnotate.addEventListener('click', () => {
+  closeAnnotationMenu();
+  if (selectedAnchor && currentItem) editor.note(currentItem, null, selectedAnchor);
+});
+document.querySelector('#add-dialog').addEventListener('close', () => {
+  selectedAnchor = null;
+  readerBody.querySelectorAll('.annotation-selected-image').forEach(image => image.classList.remove('annotation-selected-image'));
+});
 contextCopy.addEventListener('click', async () => {
   closeAnnotationMenu();
   try {
@@ -1712,52 +1674,31 @@ contextCopy.addEventListener('click', async () => {
 });
 document.addEventListener('pointerdown', (event) => {
   if (!annotationMenu.contains(event.target)) closeAnnotationMenu();
-  if (!annotationPopover.contains(event.target)) closeAnnotationPopover();
+  if (!readerNotesSection.hidden && reader.clientWidth < 700 && reader.contains(event.target)
+    && !readerNotesSection.contains(event.target) && !toggleNotes.contains(event.target)) setNotesOpen(false);
 });
-reader.addEventListener('scroll', () => { closeAnnotationMenu(); closeAnnotationPopover(); }, { passive: true });
+reader.addEventListener('scroll', closeAnnotationMenu, { passive: true });
 document.addEventListener('keydown', (event) => {
-  if (!annotationMenu.hidden && event.key === 'Escape') { event.preventDefault(); closeAnnotationMenu(); }
-  else if (!annotationPopover.hidden && event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); closeAnnotationPopover(); }
-});
-function openAnnotationEditor(note = null) {
-  editingAnnotation = note;
-  document.querySelector('#annotation-heading').textContent = note ? '编辑笔记' : '添加批注';
-  document.querySelector('#annotation-quote').textContent = note ? (note.anchor_text || '普通阅读笔记') : selectedAnchor.text;
-  document.querySelector('#annotation-input').value = note?.body || '';
-  document.querySelector('#annotation-input').required = !!note && note.start_offset === null;
-  document.querySelector('#annotation-message').textContent = '';
-  annotationDialog.showModal();
-}
-document.querySelector('#close-annotation').addEventListener('click', () => annotationDialog.close());
-annotationForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!currentItem) return;
-  const itemId = currentItem.id;
-  const body = document.querySelector('#annotation-input').value;
-  const submit = annotationForm.querySelector('[type="submit"]');
-  submit.disabled = true;
-  try {
-    if (editingAnnotation) await invoke('edit_reader_note', { id: editingAnnotation.id, itemId, body });
-    else await invoke('add_annotation', { itemId, body, anchor: selectedAnchor });
-    annotationDialog.close();
-    selectedAnchor = null;
-    readerBody.querySelectorAll('.annotation-selected-image').forEach((image) => image.classList.remove('annotation-selected-image'));
-    await refreshNotes(itemId); await refresh();
-  } catch (error) { document.querySelector('#annotation-message').textContent = String(error); }
-  finally { submit.disabled = false; }
+  if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('dialog[open]')) return;
+  if (!annotationMenu.hidden) {
+    event.preventDefault();
+    closeAnnotationMenu();
+  } else if (!readerNotesSection.hidden) {
+    event.preventDefault();
+    setNotesOpen(false);
+    toggleNotes.focus();
+  }
 });
 function jumpToAnnotation(note) {
-  if (note.start_offset === null || note.start_offset === undefined) {
-    document.querySelector('#notes').scrollIntoView({ block: 'start' });
-    return;
-  }
+  revealNote(note);
+  if (note.start_offset == null) return;
   const target = findAnnotation(annotationRoot(), note);
   if (!target) { setReaderStatus('原文内容已变化，无法准确定位这条批注；批注内容仍然保留。'); return; }
+  if (reader.clientWidth < 700) setNotesOpen(false);
   readerBody.querySelectorAll('.annotation-selected-image').forEach((image) => image.classList.remove('annotation-selected-image'));
   if (target.element) {
     target.element.classList.add('annotation-selected-image'); target.element.scrollIntoView({ block: 'center' });
   } else {
-    const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(target.range);
     const rect = target.range.getBoundingClientRect();
     reader.scrollTop += rect.top - reader.getBoundingClientRect().top - reader.clientHeight / 3;
   }
@@ -1799,12 +1740,15 @@ function showReaderKind(item) {
   kind.textContent = ({video:'视频',website:'网站',repo:'代码仓库',profile:'主页'})[item.content_type] || '链接';
   document.querySelector('#reader-link-actions').hidden = !linkOnly;
   openReaderLink.textContent = item.content_type === 'video' ? '打开视频 ↗' : '打开原网页 ↗';
-  readerSummary.hidden = !linkOnly && !item.summary.trim();
+  page.classList.toggle('clip-page', !!item.inspiration);
+  readerSummary.hidden = !!item.inspiration || (!linkOnly && !item.summary.trim());
   readerSummary.classList.toggle('link-summary', linkOnly);
   document.querySelector('#reading-page').classList.toggle('link-page', linkOnly);
   readerSummaryText.textContent = item.summary.trim() || '暂无简介';
   readerBody.hidden = linkOnly;
 
+  editReaderButton.title = item.inspiration ? '编辑灵感' : '编辑原文';
+  editReaderButton.setAttribute('aria-label', editReaderButton.title);
   editReaderButton.hidden = linkOnly;
   readerExport.hidden = linkOnly;
   if (linkOnly) readerExport.open = false;
@@ -1816,7 +1760,7 @@ function showReaderFetchStatus(item) {
   retryReaderContent.disabled = refreshReaderContent.disabled = !!state?.loading;
   if (state?.loading) {
     editReaderButton.disabled = true;
-    setReaderStatus(isLinkOnly(item) ? '正在读取网页并更新简介……' : '正在后台读取网页；若需登录或验证，将显示收录窗口……', 'info');
+    setReaderStatus('正在后台读取网页；若需登录或验证，将显示收录窗口……', 'info');
   } else if (state?.error) {
     setReaderStatus(state.error);
   }
@@ -1837,7 +1781,6 @@ async function openReader(item, annotation = null) {
   const version = ++readerVersion;
   currentItem = item;
   showReaderItemActions(item);
-  closeAnnotationPopover();
   resolvedAnnotations = [];
   currentReaderData = null;
   editReaderButton.disabled = true;
@@ -1846,12 +1789,14 @@ async function openReader(item, annotation = null) {
   selectedAnchor = null;
   closeAnnotationMenu();
   if (window.CSS?.highlights) CSS.highlights.delete('reader-annotations');
+  window.CSS?.highlights?.delete('active-annotation');
   readerPlaceholder.hidden = true;
   readerContent.hidden = false;
   document.body.classList.add('reading-active');
-  document.querySelectorAll('.item').forEach((row) => row.classList.toggle('selected', row.dataset.itemId === String(item.id)));
+  currentNoteId = annotation?.id ?? null;
+  updateRowSelection();
   readerTitle.textContent = item.title;
-  readerTitle.hidden = false;
+  readerTitle.hidden = !!item.inspiration;
   document.querySelector('#reader-context').hidden = true;
   const host = document.querySelector('#reader-host');
   try { host.textContent = item.url ? new URL(item.url).hostname : ''; } catch { host.textContent = ''; }
@@ -1862,7 +1807,7 @@ async function openReader(item, annotation = null) {
   else readerUrl.removeAttribute('href');
   showReaderKind(item);
   document.querySelector('#video-cover').hidden = true;
-  document.querySelector('#reader-empty p').textContent = !item.url ? '暂无正文，可通过“编辑收藏”填写文章内容。' : '暂无保存的正文，请通过标题下的链接访问原网页。';
+  document.querySelector('#reader-empty p').textContent = !item.url ? '暂无正文，可通过“编辑文章”填写文章内容。' : '暂无保存的正文，请通过标题下的链接访问原网页。';
   retryReaderContent.hidden = !item.url;
   readerBody.textContent = '正在读取正文……';
   readerEmpty.hidden = true;
@@ -1870,6 +1815,7 @@ async function openReader(item, annotation = null) {
   showReaderFetchStatus(item);
   document.querySelector('#notes').replaceChildren();
   document.querySelector('#note-message').textContent = '';
+  document.querySelector('#sidebar-notes-count').textContent = '0';
   setNotesOpen(false);
   document.querySelector('#notes-count').textContent = '0';
   toggleNotes.setAttribute('aria-label', '笔记，0 条');
@@ -1883,7 +1829,6 @@ async function openReader(item, annotation = null) {
   }
 }
 async function showReaderContent(result, item, version, annotation = null) {
-  closeAnnotationPopover();
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -1893,6 +1838,8 @@ async function showReaderContent(result, item, version, annotation = null) {
   readingEstimate.hidden = true;
   readerBody.replaceChildren();
   item.content_type = result.content_type;
+  item.inspiration = result.inspiration;
+  readerTitle.hidden = !!item.inspiration;
   item.summary = result.summary;
   showReaderKind(item);
   setReaderStatus(isLinkOnly(item) ? '' : result.source_note || '', 'warning', true);
@@ -1911,21 +1858,28 @@ async function showReaderContent(result, item, version, annotation = null) {
       } catch { /* 使用兜底封面 */ }
     }
     await refreshNotes(item.id);
-    if (version === readerVersion && annotation) { setNotesOpen(true); jumpToAnnotation(annotation); }
+    if (version === readerVersion && annotation) jumpToAnnotation(annotation);
     return;
   }
   readerEmpty.hidden = !!result.body.trim();
-  if (!result.body.trim()) { editReaderButton.disabled = !!readerFetches.get(item.id)?.loading; await refreshNotes(item.id); if (version === readerVersion && annotation) { setNotesOpen(true); jumpToAnnotation(annotation); } return; }
+  if (!result.body.trim()) {
+    editReaderButton.disabled = !!readerFetches.get(item.id)?.loading;
+    await refreshNotes(item.id);
+    if (version === readerVersion && annotation) jumpToAnnotation(annotation);
+    return;
+  }
   readerBody.classList.toggle('wechat-article', /^https?:\/\/mp\.weixin\.qq\.com\//i.test(result.url));
   const html = await invoke('render_markdown', { body: result.body, images: result.images || [], url: result.url });
   if (version !== readerVersion) return;
-  // HTML 由 Rust 的 Markdown 渲染器和白名单清理器共同生成。
+  // 两种正文格式均由 Rust 白名单清理后再插入。
   renderReaderImages(html, item.id, version);
   const firstHeading = readerBody.firstElementChild;
-  readerTitle.hidden = repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);
+  if (item.inspiration?.url) readerBody.querySelector('p')?.replaceWith(inspirationSource(item));
+  readerTitle.hidden = !!item.inspiration || repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);
   readingBlocks = [...readerBody.children].map((element) => measureReadingText(element.textContent || ''));
   scheduleReadingEstimate();
-  refreshNotes(item.id).catch((error) => { document.querySelector('#note-message').textContent = String(error); });
+  await refreshNotes(item.id);
+  if (version !== readerVersion) return;
   const savedPosition = loadReaderPosition(item);
   requestAnimationFrame(() => {
     if (version !== readerVersion) return;
@@ -1936,7 +1890,7 @@ async function showReaderContent(result, item, version, annotation = null) {
       restoringPosition = false;
       readerReady = true;
       editReaderButton.disabled = !!readerFetches.get(item.id)?.loading;
-      if (annotation) { setNotesOpen(true); jumpToAnnotation(annotation); }
+      if (annotation) jumpToAnnotation(annotation);
     });
   });
 }
@@ -1980,8 +1934,7 @@ for (const root of [readerBody, readerSummaryText]) root.addEventListener('click
     const notes = annotationsAtPoint(resolvedAnnotations, event.clientX, event.clientY, event.target);
     if (notes.length) {
       event.preventDefault();
-      setNotesOpen(true);
-      document.querySelector(`[data-note-id="${notes[0].id}"]`)?.scrollIntoView({ block: 'nearest' });
+      revealNote(notes[0]);
       return;
     }
   }
@@ -2033,7 +1986,6 @@ async function closeReader() {
   restoringPosition = false;
   currentItem = null;
   document.querySelector('#reader-context').hidden = true;
-  closeAnnotationPopover();
   resolvedAnnotations = [];
   currentReaderData = null;
   readingBlocks = [];
@@ -2041,7 +1993,9 @@ async function closeReader() {
   readerContent.hidden = true;
   readerPlaceholder.hidden = false;
   document.body.classList.remove('reading-active');
-  document.querySelectorAll('.item.selected').forEach((row) => row.classList.remove('selected'));
+  currentNoteId = null;
+  setNotesOpen(false);
+  updateRowSelection();
 }
 document.querySelector('#back').addEventListener('click', closeReader);
 document.querySelector('#show-library').addEventListener('click', () => {
@@ -2055,7 +2009,13 @@ async function refreshNotes(itemId) {
   toggleNotes.setAttribute('aria-label', `笔记，${notes.length} 条`);
   document.querySelector('#sidebar-notes-count').textContent = String(notes.length);
   container.replaceChildren();
-  if (!notes.length) { const empty = document.createElement('p'); empty.className = 'notes-empty'; empty.textContent = '还没有笔记。选中正文添加批注，或在下方写下想法。'; container.append(empty); }
+  document.querySelector('#note-message').textContent = '';
+  if (!notes.length) {
+    const empty = document.createElement('p');
+    empty.className = 'notes-empty';
+    empty.textContent = '点击「新增笔记」记录想法，或选中文字后右键添加笔记。';
+    container.append(empty);
+  }
   page.querySelectorAll('.annotation-marker').forEach((marker) => marker.remove());
   readerBody.querySelectorAll('.annotated-image').forEach((image) => image.classList.remove('annotated-image'));
   const ranges = [];
@@ -2067,6 +2027,7 @@ async function refreshNotes(itemId) {
     if (target?.element) target.element.classList.add('annotated-image');
   }
   if (window.CSS?.highlights && window.Highlight) CSS.highlights.set('reader-annotations', new Highlight(...ranges));
+  highlightCurrentNote();
   let annotationNumber = 0;
   for (const note of notes) {
     const row = document.createElement('div'); row.className = 'note'; row.dataset.noteId = note.id;
@@ -2075,37 +2036,29 @@ async function refreshNotes(itemId) {
       const number = document.createElement('strong'); number.className = 'annotation-number'; number.textContent = String(++annotationNumber); row.append(number);
       if (resolvedAnnotations.some((entry) => entry.note.id === note.id)) {
         const marker = document.createElement('button'); marker.type = 'button'; marker.className = 'annotation-marker'; marker.dataset.noteId = note.id; marker.textContent = String(annotationNumber); marker.setAttribute('aria-label', `查看笔记 ${annotationNumber}`);
-        marker.addEventListener('click', () => { setNotesOpen(true); if (!readerNotesSection.hidden) row.scrollIntoView({ block: 'nearest' }); });
+        marker.addEventListener('click', () => revealNote(note));
         page.append(marker);
       }
       const quote = document.createElement('button'); quote.type = 'button'; quote.className = 'note-quote'; quote.textContent = note.anchor_text;
       quote.title = '定位原文'; quote.addEventListener('click', () => jumpToAnnotation(note)); row.append(quote);
     }
     if (note.body) { const text = document.createElement('p'); text.textContent = note.body; row.append(text); }
-    const date = document.createElement('small'); date.textContent = note.updated_at ? `${noteTime(note.created_at)} · 修改于 ${noteTime(note.updated_at)}` : noteTime(note.created_at);
-    const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'text-button'; edit.textContent = '编辑'; edit.addEventListener('click', () => openAnnotationEditor(note));
-    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = '删除笔记';
-    remove.addEventListener('click', async () => {
-      if (!window.confirm('删除这条笔记？')) return;
-      try { await invoke('delete_reader_note', { id: note.id, itemId }); await refreshNotes(itemId); await refresh(); }
-      catch (error) { document.querySelector('#note-message').textContent = String(error); }
-    });
-    row.append(date, edit, remove); container.append(row);
+    const date = document.createElement('small');
+    date.textContent = (note.updated_at ? '修改于 ' : '') + collectionDate(note.updated_at || note.created_at);
+    date.title = noteTime(note.updated_at || note.created_at);
+    const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'text-button'; edit.textContent = '编辑'; edit.addEventListener('click', () => editor.note(currentItem, note));
+    const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'text-button'; remove.textContent = '删除';
+    remove.addEventListener('click', () => deleteNote(note));
+    const metadata = document.createElement('div');
+    metadata.className = 'note-actions';
+    metadata.append(date, edit, remove);
+    row.classList.toggle('selected', currentNoteId === note.id);
+    row.append(tagLabels(note.tags), metadata);
+    container.append(row);
   }
   requestAnimationFrame(layoutAnnotationMarkers);
+  return notes;
 }
-document.querySelector('#note-form').addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const itemId = currentItem.id;
-  const input = document.querySelector('#note-input');
-  try {
-    await invoke('add_reader_note', { itemId, body: input.value });
-    input.value = '';
-    document.querySelector('#note-message').textContent = '笔记已保存。';
-    await refreshNotes(itemId);
-    await refresh();
-  } catch (error) { document.querySelector('#note-message').textContent = String(error); }
-});
 readerUrl.addEventListener('click', async (event) => {
   event.preventDefault();
   try { await invoke('open_original', { url: currentItem.url }); }
@@ -2115,7 +2068,4 @@ openReaderLink.addEventListener('click', async () => {
   try { await invoke('open_original', { url: currentItem.url }); }
   catch (error) { setReaderStatus(error); }
 });
-document.querySelector('#reader-add-note').addEventListener('click', () => {
-  setNotesOpen(true);
-  if (!readerNotesSection.hidden) document.querySelector('#note-input').focus();
-});
+document.querySelector('#reader-add-note').addEventListener('click', () => editor.note(currentItem));

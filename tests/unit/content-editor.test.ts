@@ -1,0 +1,63 @@
+import { describe, expect, it, vi } from 'vitest';
+import { saveEditorContent } from '../../src/content-editor.mjs';
+import { htmlPrefix } from '../../src/html-source.mjs';
+import { readInspiration } from '../../src/inspiration.mjs';
+
+describe('桌面内容编辑器', () => {
+  const item = { id: 42 };
+  const tags = '阅读， 设计, ';
+  const values = { tags, body: '下一次阅读', title: '文章标题', summary: '文章摘要' };
+
+  it('普通笔记、选区批注和编辑笔记分别使用正确的文章与笔记编号', async () => {
+    const invoke = vi.fn().mockResolvedValue(27);
+    const params = { itemId: 42, body: values.body, tags: ['阅读', '设计'] };
+    const anchor = { text: '引文', start: 0, end: 2, element_index: null };
+    expect(await saveEditorContent(invoke, 'note', values, { item }, null)).toBe(27);
+    expect(invoke).toHaveBeenLastCalledWith('add_reader_note', params);
+    await saveEditorContent(invoke, 'note', { tags, body: '' }, { item, anchor }, null);
+    expect(invoke).toHaveBeenLastCalledWith('add_annotation', { ...params, body: '', anchor });
+    await saveEditorContent(invoke, 'note', values, { item, note: { id: 9 } }, null);
+    expect(invoke).toHaveBeenLastCalledWith('edit_reader_note', { ...params, id: 9 });
+  });
+
+  it('手写文章保留标题和格式，文字灵感不带入文章字段或解析结果', async () => {
+    const invoke = vi.fn();
+    const web = { body: '网页正文' };
+    await saveEditorContent(invoke, 'article', { ...values, format: 'html' }, {}, web);
+    expect(invoke).toHaveBeenCalledWith('create_note_article', {
+      note: { ...values, body: htmlPrefix + values.body, tags: ['阅读', '设计'] },
+    });
+    await saveEditorContent(invoke, 'clip', values, {}, web);
+    const clip = invoke.mock.lastCall![1].note;
+    expect(clip.title).toBe(values.body);
+    expect(clip.summary).toBe('');
+    expect(readInspiration(clip.body)).toEqual({ text: values.body, source: '' });
+  });
+
+  it('编辑网页摘录保留来源，仅修改标签时不改写正文', async () => {
+    const invoke = vi.fn();
+    const data = { title: '网页标题', summary: '原摘要' };
+    const source = '<p>来源：<a href="https://example.org/">https://example.org/</a></p>';
+    const clip = { text: values.body, source };
+    await saveEditorContent(invoke, 'clip', values, { item, data, clip }, null);
+    expect(invoke).toHaveBeenCalledWith('edit_item', { item: { ...item, ...data, body: null, tags: ['阅读', '设计'] } });
+    await saveEditorContent(invoke, 'clip', { ...values, body: '修改' }, { item, data, clip }, null);
+    const edited = invoke.mock.lastCall![1].item;
+    expect(edited.title).toBe(data.title);
+    expect(readInspiration(edited.body)).toEqual({ text: '修改', source });
+  });
+
+  it('收录链接时可转换正文并附上笔记，编辑标题时保留原正文', async () => {
+    const invoke = vi.fn().mockResolvedValueOnce('转换结果');
+    const fields = { ...values, url: 'https://example.org/', collectionNote: '收录想法', webFormat: 'md' };
+    const web = { body: htmlPrefix + '<p>正文</p>' };
+    await saveEditorContent(invoke, 'link', fields, {}, web);
+    expect(invoke).toHaveBeenCalledWith('convert_to_markdown', { body: web.body, url: fields.url });
+    expect(invoke).toHaveBeenLastCalledWith('save_item', {
+      item: expect.objectContaining({ body: '转换结果', title: fields.title }),
+      note: fields.collectionNote,
+    });
+    await saveEditorContent(invoke, 'link', fields, { item }, null);
+    expect(invoke).toHaveBeenLastCalledWith('edit_item', { item: expect.objectContaining({ id: 42, body: null }) });
+  });
+});

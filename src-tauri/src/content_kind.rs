@@ -8,6 +8,7 @@ pub enum ContentKind {
     Website,
     Repo,
     GithubRepo,
+    ProjectReadme,
     Profile,
     Video,
     Note,
@@ -19,6 +20,7 @@ impl ContentKind {
             Self::Article => "article",
             Self::Website => "website",
             Self::Repo => "repo",
+            Self::ProjectReadme => "project_readme",
             Self::GithubRepo => "github_repo",
             Self::Profile => "profile",
             Self::Video => "video",
@@ -33,6 +35,7 @@ impl ContentKind {
                 Self::GithubRepo
             }
             "repo" => Self::Repo,
+            "project_readme" => Self::ProjectReadme,
             "github_repo" => Self::GithubRepo,
             "profile" => Self::Profile,
             "video" => Self::Video,
@@ -42,7 +45,7 @@ impl ContentKind {
     }
 
     pub fn is_link_only(self) -> bool {
-        !matches!(self, Self::Article | Self::Note | Self::GithubRepo)
+        !matches!(self, Self::Article | Self::Note | Self::GithubRepo | Self::ProjectReadme)
     }
 }
 

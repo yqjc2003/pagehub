@@ -8,6 +8,8 @@ fn main() {
         "_locales/en_US/messages.json",
         "background.js",
         "capture-page.js",
+        "capture-element.js",
+        "pick-element.js",
         "prepare-page.js",
         "icon16.png",
         "icon48.png",

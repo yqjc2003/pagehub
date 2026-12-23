@@ -34,12 +34,16 @@ async fn save_path(item: &ReaderItem, extension: &'static str) -> Result<Option<
         rfd::FileDialog::new()
             .set_title(if extension == "pdf" {
                 "导出 PDF"
+            } else if extension == "html" {
+                "导出 HTML"
             } else {
                 "导出 Markdown"
             })
             .add_filter(
                 if extension == "pdf" {
                     "PDF 文档"
+                } else if extension == "html" {
+                    "HTML 文档"
                 } else {
                     "Markdown 文档"
                 },
@@ -57,7 +61,7 @@ pub async fn markdown(item: ReaderItem, images: Vec<crate::assets::LocalImage>) 
         return Ok(None);
     };
     tauri::async_runtime::spawn_blocking(move || {
-        let mut body = crate::markdown::reading_markdown(&item.body, &item.url).into_owned();
+        let mut body = as_markdown(&item.body, &item.url)?;
         for image in images {
             body = body.replace(
                 &image.source,
@@ -89,7 +93,7 @@ pub async fn pdf(app: &tauri::AppHandle, item: ReaderItem, images: Vec<crate::as
         return Ok(None);
     };
     let html = crate::markdown::render(&crate::markdown::reading_markdown(&item.body, &item.url), &images)?;
-    let payload = serde_json::json!({"title": item.title, "url": item.url, "html": html});
+    let payload = serde_json::json!({"title": item.title, "url": item.url, "html": crate::html_body::for_webview(html)});
     let script = format!(
         r#"addEventListener('DOMContentLoaded', async () => {{
         try {{
@@ -98,6 +102,10 @@ pub async fn pdf(app: &tauri::AppHandle, item: ReaderItem, images: Vec<crate::as
             document.querySelector('#title').textContent = payload.title;
             document.querySelector('#source').textContent = payload.url ? '来源：' + payload.url : '';
             document.querySelector('#article').innerHTML = payload.html;
+            for (const el of document.querySelectorAll('#article [data-pagehub-style]')) {{
+                el.style.cssText = el.dataset.pagehubStyle;
+                el.removeAttribute('data-pagehub-style');
+            }}
             await document.fonts.ready;
             await Promise.all([...document.images].map(image => image.complete ? Promise.resolve() : new Promise(resolve => {{ image.onload = image.onerror = resolve; }})));
             window.__exportReady = true;
@@ -226,4 +234,27 @@ mod tests {
         assert_eq!(super::filename(" . ", "md"), "收藏.md");
         assert_eq!(super::filename("CON", "md"), "收藏-CON.md");
     }
+}
+
+pub fn as_markdown(body: &str, url: &str) -> Result<String, String> {
+    match crate::html_body::fragment(body) {
+        Some(fragment) => crate::markdown::from_html(&crate::html_body::for_markdown(fragment, url)),
+        None => Ok(crate::markdown::reading_markdown(body, url).into_owned()),
+    }
+}
+
+pub async fn html(item: ReaderItem, images: Vec<crate::assets::LocalImage>) -> Result<Option<String>, String> {
+    let Some(path) = save_path(&item, "html").await? else { return Ok(None) };
+    tauri::async_runtime::spawn_blocking(move || {
+        let body = crate::markdown::render(&crate::markdown::reading_markdown(&item.body, &item.url), &images)?;
+        let title = ammonia::clean_text(&item.title);
+        let source = ammonia::clean_text(&item.url);
+        let document = format!(r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<title>{title}</title><style>body{{max-width:48rem;margin:3rem auto;padding:0 5%;font:18px/1.8 system-ui;overflow-wrap:anywhere}}img{{max-width:100%;height:auto}}pre,table{{display:block;overflow:auto}}table{{border-collapse:collapse}}th,td{{padding:.4em;border:1px solid #aaa}}</style>
+</head><body><h1>{title}</h1><p>{source}</p><article>{body}</article></body></html>"#);
+        std::fs::write(&path, document).map_err(|e| format!("导出失败：{e}"))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }).await.map_err(|e| e.to_string())?
 }
