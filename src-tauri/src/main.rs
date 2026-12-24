@@ -1815,13 +1815,13 @@ fn add_backup_metadata(
 }
 
 fn write_backup(
-    app: &tauri::AppHandle,
+    current: &Connection,
     target: &std::path::Path,
     local_storage: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     let temporary = target.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<String, String> {
-        local_backup::snapshot(&database(app)?, &temporary)?;
+    let result = (|| -> Result<(), String> {
+        local_backup::snapshot(current, &temporary)?;
         add_backup_metadata(&temporary, local_storage)?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -1838,10 +1838,10 @@ fn write_backup(
             let _ = std::fs::remove_file(target);
             return Err(format!("无法保存备份：{error}"));
         }
-        Ok(String::new())
+        Ok(())
     })();
     let _ = std::fs::remove_file(temporary);
-    result.map(|_| ())
+    result
 }
 
 #[tauri::command]
@@ -1872,57 +1872,82 @@ struct RestoreResult {
     safety_backup: String,
 }
 
-type LegacyBackup = (Connection, Option<std::collections::HashMap<String, String>>);
-
-fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &std::path::Path) -> Result<LegacyBackup, String> {
-    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("无法打开备份：{e}"))?;
-    let integrity: String = source.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| "备份文件无法校验")?;
-    if integrity != "ok" { return Err("备份数据库损坏".into()); }
-    let version: String = source.query_row("SELECT value FROM backup_metadata WHERE key='format_version'", [], |r| r.get(0)).map_err(|_| "这不是受支持的 PageHub 备份")?;
-    if !matches!(version.as_str(), "1" | "2" | "3") { return Err("不支持此备份版本".into()); }
-    for table in ["items", "settings", "reader_notes", "custom_tags", if version == "1" { "item_images" } else { "image_refs" }] {
-        let exists: bool = source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).map_err(|_| "备份结构无效")?;
-        if !exists { return Err(format!("备份缺少数据表：{table}")); }
+fn apply_local_restore(
+    target: &mut Connection,
+    version: i64,
+    staged: &Connection,
+    safety: &std::path::Path,
+    local_storage: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    write_backup(target, safety, local_storage)?;
+    local_backup::preserve_ai(staged, target)?;
+    let mcp: Option<String> = target
+        .query_row("SELECT value FROM settings WHERE key='mcp_enabled'", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(value) = mcp {
+        staged.execute("INSERT OR IGNORE INTO settings(key,value) VALUES ('mcp_enabled', ?1)", [value])
+            .map_err(|e| e.to_string())?;
     }
-    let storage_json: String = source.query_row("SELECT value FROM backup_metadata WHERE key='local_storage'", [], |r| r.get(0)).map_err(|_| "备份缺少界面设置")?;
-    let restored_storage = serde_json::from_str(&storage_json).map_err(|_| "备份中的界面设置无效")?;
-    source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("无法准备备份：{e}"))?;
-    let staged = Connection::open(temp).map_err(|e| e.to_string())?;
-    staged.execute_batch("DROP TABLE backup_metadata").map_err(|e| e.to_string())?;
-    initialize_database(&staged).map_err(|e| format!("备份数据库结构无效：{e}"))?;
-    image_store::migrate(&staged, dir)?;
-    if version == "2" { image_store::unpack(&staged, dir)?; }
-    image_store::refs(&staged, None)?;
-    Ok((staged, Some(restored_storage)))
+
+    // A manual restore is a new local change. Commit its clock with the data,
+    // so a concurrent sync cannot see the old timestamp and undo the restore.
+    let previous: i64 = target.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let updated: i64 = staged.query_row(
+        "UPDATE sync_clock SET updated_ms=max(updated_ms+1, ?1+1, ?2) WHERE id=1 RETURNING updated_ms",
+        params![previous, chrono::Utc::now().timestamp_millis()], |r| r.get(0),
+    ).map_err(|_| "无法更新还原后的同步时间")?;
+    if updated <= previous || database_version(target).map_err(|e| e.to_string())? != version {
+        return Err("还原期间本地数据已变化，请重新选择备份".into());
+    }
+    let backup = rusqlite::backup::Backup::new(staged, target)
+        .map_err(|e| format!("无法开始还原：{e}"))?;
+    backup.run_to_completion(128, std::time::Duration::from_millis(50), None)
+        .map_err(|e| format!("数据库还原失败：{e}"))
 }
 
 #[tauri::command]
 async fn restore_backup(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>) -> Result<Option<RestoreResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = rfd::FileDialog::new().set_title("选择要还原的备份文件").add_filter("PageHub 备份", &["zip", "db", "sqlite3"]).pick_file() else { return Ok(None); };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("选择要还原的备份文件")
+            .add_filter("PageHub 备份", &["zip", "db", "sqlite3"])
+            .pick_file() else { return Ok(None); };
+        let _guard = CLOUD_SYNC_LOCK.try_lock().map_err(|_| "正在同步，请稍后再还原")?;
         let dir = data_dir(&app)?;
-        let temp = dir.join(format!(".restore-{}.db", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<RestoreResult, String> {
-            let (staged, restored_storage) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
-                (local_backup::restore(&path, &dir, &temp)?, None)
-            } else {
-                restore_legacy_backup(&path, &dir, &temp)?
-            };
-            let backup_dir = dir.join("backups");
-            std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-            let safety = backup_dir.join(backup_filename()?);
-            write_backup(&app, &safety, &local_storage)?;
-            let mut target = database(&app)?;
-            local_backup::preserve_ai(&staged, &target)?;
-            staged.execute("INSERT OR IGNORE INTO settings(key,value) SELECT 'mcp_enabled', ?1 WHERE ?1 IS NOT NULL",
-                [target.query_row("SELECT value FROM settings WHERE key='mcp_enabled'", [], |r| r.get::<_, String>(0)).optional().map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
-            let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法开始还原：{e}"))?;
-            backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("数据库还原失败：{e}"))?;
-            drop(backup);
-            Ok(RestoreResult { local_storage: restored_storage, safety_backup: safety.to_string_lossy().into_owned() })
-        })();
-        let _ = std::fs::remove_file(&temp);
-        result.map(Some)
+        let work = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+        let temp = work.path().join("restore.db");
+        let (staged, restored_storage) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+            (local_backup::restore(&path, &dir, &temp)?, None)
+        } else {
+            local_backup::restore_database(&path, &dir, &temp)?
+        };
+        let mut target = database(&app)?;
+        let version = database_version(&target).map_err(|e| e.to_string())?;
+        let count = |db: &Connection| db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string());
+        let description = format!(
+            "备份文件：{}\n备份中有 {} 条收藏，当前资料库有 {} 条。\n\n还原会先备份当前资料库，再用所选备份替换全部收藏和阅读设置。下次同步会按已设置的方向同步。确定还原吗？",
+            path.file_name().unwrap_or_default().to_string_lossy(), count(&staged)?, count(&target)?
+        );
+        if rfd::MessageDialog::new()
+            .set_title("确认还原 PageHub 备份")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(description)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show() != rfd::MessageDialogResult::Yes {
+            return Ok(None);
+        }
+        let backup_dir = dir.join("backups");
+        std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+        let safety = backup_dir.join(backup_filename()?);
+        apply_local_restore(&mut target, version, &staged, &safety, &local_storage)?;
+        let _ = write_local_sync_clock(&app, &target);
+        Ok(Some(RestoreResult {
+            local_storage: restored_storage,
+            safety_backup: safety.to_string_lossy().into_owned(),
+        }))
     }).await.map_err(|e| e.to_string())?
 }
 

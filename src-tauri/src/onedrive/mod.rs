@@ -16,6 +16,8 @@ const DB: &str = "pagehub.db";
 const CLOCK: &str = "pagehub.sync.json";
 const MAX_DB: usize = 512 * 1024 * 1024;
 const CHUNK: usize = 5 * 1024 * 1024; // 16 x 320 KiB
+                                      // Keep ordinary archive creation to one request. Larger transfers use resumable uploads.
+const SINGLE_PUT: usize = 32 * 1024 * 1024;
 const CHANGED: &str = "OneDrive 文件已变化，请重新同步";
 const LOCAL_CHANGED: &str = "同步期间本地数据发生变化，请重试";
 
@@ -115,10 +117,7 @@ impl Drive {
         }
         Ok(Some(item))
     }
-    async fn download(&self, file: &Item, max: usize) -> Result<Vec<u8>, String> {
-        if file.size > max {
-            return Err("OneDrive 文件超过大小限制".into());
-        }
+    async fn content(&self, file: &Item) -> Result<Response, String> {
         let mut r = self.get(format!("{}/content", self.item(&file.id))).await?;
         // Graph issues a preauthenticated download URL. Never forward the Graph bearer token.
         if r.status() == StatusCode::FOUND {
@@ -130,7 +129,13 @@ impl Drive {
                 .ok_or("OneDrive 下载地址无效")?;
             r = self.client.get(url).send().await.map_err(network)?;
         }
-        let mut r = checked(r)?;
+        Ok(r)
+    }
+    async fn download(&self, file: &Item, max: usize) -> Result<Vec<u8>, String> {
+        if file.size > max {
+            return Err("OneDrive 文件超过大小限制".into());
+        }
+        let mut r = checked(self.content(file).await?)?;
         let mut bytes = Vec::new();
         while let Some(chunk) = r.chunk().await.map_err(network)? {
             if bytes.len() + chunk.len() > file.size {
@@ -151,6 +156,24 @@ impl Drive {
     }
     async fn upload(&self, name: &str, bytes: Bytes, old: Option<&Item>) -> Result<Item, String> {
         self.check(name, old).await?;
+        let total = bytes.len();
+        let r = self.upload_session(name, bytes, old).await?;
+        let file: Item = checked(r)?
+            .json()
+            .await
+            .map_err(|_| "OneDrive 未确认上传完成")?;
+        if file.size != total || file.tag.is_empty() || file.id.is_empty() {
+            return Err("OneDrive 上传大小或版本异常".into());
+        }
+        Ok(file)
+    }
+
+    async fn upload_session(
+        &self,
+        name: &str,
+        bytes: Bytes,
+        old: Option<&Item>,
+    ) -> Result<Response, String> {
         let (url, behavior) = match old {
             Some(file) => (
                 format!("{}/createUploadSession", self.item(&file.id)),
@@ -170,10 +193,10 @@ impl Drive {
             .send()
             .await
             .map_err(network)?;
-        let session: Value = checked(r)?
-            .json()
-            .await
-            .map_err(|_| "无法创建 OneDrive 上传会话")?;
+        if !r.status().is_success() {
+            return Ok(r);
+        }
+        let session: Value = r.json().await.map_err(|_| "无法创建 OneDrive 上传会话")?;
         let url = session["uploadUrl"]
             .as_str()
             .filter(|s| {
@@ -183,7 +206,9 @@ impl Drive {
         let total = bytes.len();
         for offset in (0..total).step_by(CHUNK) {
             let end = (offset + CHUNK).min(total);
-            if end == total && offset > 0 {
+            // For creates the server enforces conflictBehavior=fail at commit.
+            // Only replacements have an existing version to re-check here.
+            if end == total && offset > 0 && old.is_some() {
                 self.check(name, old).await?;
             }
             let r = self
@@ -197,19 +222,124 @@ impl Drive {
                 .send()
                 .await
                 .map_err(network)?;
-            let r = checked(r)?;
-            if end == total {
-                let file: Item = r.json().await.map_err(|_| "OneDrive 未确认上传完成")?;
-                if file.size != total || file.tag.is_empty() {
-                    return Err("OneDrive 上传大小或版本异常".into());
-                }
-                return Ok(file);
+            if end == total || !r.status().is_success() {
+                return Ok(r);
             }
             if r.status() != StatusCode::ACCEPTED {
                 return Err("OneDrive 分片上传失败".into());
             }
         }
         Err("无法上传空文件".into())
+    }
+
+    async fn create_archive(&self, name: &str, bytes: Bytes) -> Result<Response, String> {
+        if bytes.len() > SINGLE_PUT {
+            return self.upload_session(name, bytes, None).await;
+        }
+        self.client
+            .put(format!(
+                "{}:/{name}:/content?@microsoft.graph.conflictBehavior=fail",
+                self.item(&self.root)
+            ))
+            .bearer_auth(&self.token)
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(network)
+    }
+
+    // Verify the named file itself, independently of the upload response's eTag.
+    // Compare as we stream, without allocating another database-sized buffer.
+    async fn matches_archive(
+        &self,
+        name: &str,
+        file: &Item,
+        mut expected: &[u8],
+    ) -> Result<bool, String> {
+        if file.size != expected.len() {
+            return Ok(false);
+        }
+        let response = self.content(file).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        let mut response = checked(response)?;
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            let Some(rest) = expected.strip_prefix(chunk.as_ref()) else {
+                return Ok(false);
+            };
+            expected = rest;
+        }
+        Ok(expected.is_empty() && self.metadata(name).await?.as_ref() == Some(file))
+    }
+
+    // A path lookup can briefly lag a successful upload. Retry only verification,
+    // never an unconditional write. The live DB still uses strict version checks.
+    async fn verify_archive(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        for delay in [0, 250, 750, 1500] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if let Some(file) = self.metadata(name).await? {
+                if self.matches_archive(name, &file, bytes).await? {
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!("未能确认历史文件 {name} 的内容与旧库一致"))
+    }
+
+    async fn archive_database(&self, time: i64, path: &Path) -> Result<(), String> {
+        let bytes = Bytes::from(fs::read(path).map_err(|_| "无法读取 OneDrive 旧快照")?);
+        let mut conflicts = 0;
+        for number in 1..=u32::MAX {
+            let suffix = if number == 1 {
+                String::new()
+            } else {
+                format!("_{number}")
+            };
+            let name = sync_decision::dated_archive_path(DB, time, &suffix)?;
+            if let Some(existing) = self
+                .metadata(&name)
+                .await
+                .map_err(|e| format!("查询 {name} 失败，{e}"))?
+            {
+                if self.matches_archive(&name, &existing, &bytes).await? {
+                    return Ok(());
+                }
+                continue;
+            }
+            let r = self
+                .create_archive(&name, bytes.clone())
+                .await
+                .map_err(|e| format!("上传 {name} 失败，{e}"))?;
+            if matches!(
+                r.status(),
+                StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
+            ) {
+                // A concurrent create (or a reserved name) isn't a live DB conflict.
+                if let Some(file) = self.metadata(&name).await? {
+                    if self.matches_archive(&name, &file, &bytes).await? {
+                        return Ok(());
+                    }
+                }
+                conflicts += 1;
+                if conflicts >= 3 {
+                    return Err(format!(
+                        "连续 3 次创建历史文件冲突，最后一次为 {name}（HTTP {}）",
+                        r.status()
+                    ));
+                }
+                continue;
+            }
+            checked(r).map_err(|e| format!("创建 {name} 失败，{e}"))?;
+            return self
+                .verify_archive(&name, &bytes)
+                .await
+                .map_err(|e| format!("回读历史备份失败，{e}"));
+        }
+        Err("OneDrive 历史备份数量过多".into())
     }
 
     async fn assets(&self) -> Result<(String, HashMap<String, usize>), String> {
@@ -382,7 +512,7 @@ async fn sync_location(
             progress("正在下载并校验 OneDrive 数据库");
             let bytes = drive.download(db, MAX_DB).await?;
             fs::write(&remote_path, &bytes).map_err(|_| "无法保存 OneDrive 临时快照")?;
-            let time = crate::baidu_auth::snapshot_time(&remote_path)?;
+            let time = crate::local_backup::snapshot_time(&remote_path)?;
             let value = clock(db, time, &bytes);
             if cached.is_some_and(|v| v != &value) {
                 return Err("OneDrive 同步记录与数据库校验不一致，已停止同步".into());
@@ -418,7 +548,7 @@ async fn sync_location(
         }
         Some(SyncDecision::Upload) => {
             crate::local_backup::snapshot(&observer, &local_path)?;
-            if crate::baidu_auth::snapshot_time(&local_path)? != local {
+            if crate::local_backup::snapshot_time(&local_path)? != local {
                 return Err(LOCAL_CHANGED.into());
             }
             if expected.is_none() {
@@ -428,10 +558,22 @@ async fn sync_location(
             drive
                 .upload_images(dir, image_store::snapshot_refs(&local_path)?)
                 .await?;
-            let bytes = Bytes::from(fs::read(&local_path).map_err(|_| "无法读取本地快照")?);
-            if bytes.len() > MAX_DB {
+            if fs::metadata(&local_path)
+                .map_err(|_| "无法读取本地快照")?
+                .len()
+                > MAX_DB as u64
+            {
                 return Err("OneDrive 数据库超过 512 MiB".into());
             }
+            if let (Some(old), Some(time)) = (&file, remote) {
+                drive.check(DB, Some(old)).await?;
+                progress("正在归档 OneDrive 旧版数据库");
+                drive
+                    .archive_database(time, &remote_path)
+                    .await
+                    .map_err(|e| format!("OneDrive 历史备份失败，已停止覆盖：{e}"))?;
+            }
+            let bytes = Bytes::from(fs::read(&local_path).map_err(|_| "无法读取本地快照")?);
             drive.check(CLOCK, record.as_ref()).await?;
             if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
                 return Err(LOCAL_CHANGED.into());

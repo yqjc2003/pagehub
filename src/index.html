@@ -282,6 +282,7 @@
       <footer class="settings-foot"><button type="button" id="add-location">添加位置</button><button type="button" class="primary" id="sync-all">同步全部</button></footer>
     </section>
     <form id="backup-form" class="backup-actions">
+      <p class="hint">可还原 ZIP 备份、从网盘下载的 .db 历史快照或本机 .sqlite3 备份。单独还原数据库时，图片从本机缓存或已连接的云盘读取。</p>
       <p class="hint">导出的 ZIP 包含数据库、同步记录和文章图片，不含 AI 配置和密钥。缺少的图片会先从已配置的云盘下载。</p>
       <div id="backup-result" class="backup-result" role="status" aria-live="polite" hidden><span class="backup-result-icon" aria-hidden="true">✓</span><div class="backup-result-content"><strong>备份导出成功</strong><span class="backup-result-label">保存位置</span><span id="backup-path" class="backup-result-path"></span></div></div>
       <p id="backup-message" class="backup-error" role="alert" hidden></p>
@@ -295,7 +296,7 @@
         <button type="button" data-provider="webdav">WebDAV</button>
       </div>
       <form id="onedrive-form" class="backup-actions" hidden>
-        <p class="hint">使用个人 Microsoft 账号登录。PageHub 只请求访问自己的 OneDrive 应用文件夹。</p>
+        <p class="hint">使用个人 Microsoft 账号登录。PageHub 只访问自己的应用文件夹，每次覆盖数据库前会按时间保留旧版 .db 文件。</p>
         <label>位置名称<input id="onedrive-name" maxlength="64" required></label>
         <label class="mcp-switch"><input role="switch" id="onedrive-enabled" type="checkbox">自动同步</label>
         <label>主库同步方式<select id="onedrive-mode"><option value="bidirectional">读写：双向同步</option><option value="pull">只读：从 OneDrive 获取</option><option value="push">只写：推送到 OneDrive</option></select></label>

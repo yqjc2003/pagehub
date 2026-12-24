@@ -101,6 +101,7 @@ const cloudEl = id => document.getElementById(id);
 let locations = [];
 let editing = null;
 let cloudSyncRunning = false;
+let restoreRunning = false;
 let cloudSyncTimer;
 const savedBackupProvider = localStorage.getItem('backup-provider');
 const providerOf = item => item.provider;
@@ -129,7 +130,8 @@ function updateBackupProvider() {
   cloudEl('onedrive-form').hidden = provider !== 'onedrive';
   cloudEl('webdav-form').hidden = provider !== 'webdav';
   cloudEl('sync-all').hidden = !locations.length || !cloudEl('cloud-recovery').hidden;
-  cloudEl('sync-all').disabled = cloudSyncRunning;
+  cloudEl('sync-all').disabled = cloudSyncRunning || restoreRunning;
+  cloudEl('restore-backup').disabled = cloudSyncRunning || restoreRunning;
   cloudEl('add-location').classList.toggle('primary', !locations.length);
   cloudEl('location-title').textContent = locations.length ? '备份位置' : '连接百度网盘、OneDrive 或 WebDAV';
 }
@@ -274,7 +276,7 @@ window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
   }
 });
 async function runCloudSync(automatic = false, choice = null) {
-  if (cloudSyncRunning || !locations.length) return;
+  if (cloudSyncRunning || restoreRunning || !locations.length) return;
   cloudSyncRunning = true;
   cloudEl('cloud-recovery').hidden = true;
   updateBackupProvider();
@@ -490,26 +492,30 @@ document.querySelector('#backup-now').addEventListener('click', () => {
   backupDialog.showModal();
 });
 document.querySelector('#close-backup').addEventListener('click', () => backupDialog.close());
-document.querySelector('#restore-backup').addEventListener('click', async (event) => {
-  if (!window.confirm('还原会替换当前收藏和阅读设置。应用会先保存一份当前数据，是否继续？')) return;
-  const button = event.currentTarget;
+document.querySelector('#restore-backup').addEventListener('click', async () => {
+  if (restoreRunning || cloudSyncRunning) return;
   const status = document.querySelector('#backup-message');
-  button.disabled = true;
+  restoreRunning = true;
+  updateBackupProvider();
+  clearTimeout(cloudSyncTimer);
   status.hidden = true;
   document.querySelector('#backup-result').hidden = true;
   try {
     const result = await invoke('restore_backup', { localStorage: snapshotLocalStorage() });
     if (!result) return;
-    await invoke('mark_collection_read');
-    if (result.local_storage) {
-      delete result.local_storage['ai-diagnostics-enabled'];
-      localStorage.clear();
-      for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
-    }
-    window.alert(`备份已还原。还原前的数据保存在：${result.safety_backup}\n界面将重新加载。`);
+    let message = '备份已还原。';
+    try {
+      sessionStorage.setItem('pagehub-restored', '1');
+      if (result.local_storage) {
+        delete result.local_storage['ai-diagnostics-enabled'];
+        localStorage.clear();
+        for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
+      }
+    } catch (error) { message += `界面设置未能完全恢复：${error}`; }
+    window.alert(`${message}\n还原前的数据保存在：${result.safety_backup}\n界面将重新加载。请先核对收藏，确认后可在「云端同步」中点击「同步全部」。`);
     window.location.reload();
   } catch (error) { status.textContent = `还原失败：${error}`; status.hidden = false; }
-  finally { button.disabled = false; }
+  finally { restoreRunning = false; updateBackupProvider(); scheduleSync(); }
 });
 document.querySelector('#backup-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -1350,7 +1356,9 @@ refreshSettings().catch((error) => { showSettingsFeedback('settings', String(err
 refresh().catch((error) => { libraryMessage.textContent = String(error); });
 reloadLocations().then(() => {
   if (!backupDialog.open && !savedBackupProvider && locations.length) showBackupOverview(providerOf(locations[0]));
-  if (locations[0]?.enabled) runCloudSync(true);
+  // Leave time to review the restored library before the next scheduled sync.
+  if (sessionStorage.getItem('pagehub-restored')) sessionStorage.removeItem('pagehub-restored');
+  else if (locations[0]?.enabled) runCloudSync(true);
 }).catch(error => { libraryMessage.textContent = '读取云备份位置失败：'+error; });
 window.__TAURI__.event.listen('collection-changed', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });
 window.addEventListener('focus', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });

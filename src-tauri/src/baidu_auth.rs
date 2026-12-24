@@ -1,3 +1,4 @@
+use crate::{local_backup::snapshot_time, sync_decision::dated_archive_path};
 use serde::Serialize;
 use std::{sync::Mutex, time::Duration};
 use tauri::{Emitter, Manager};
@@ -233,12 +234,6 @@ async fn source_snapshot(client: &reqwest::Client, token: &str, api: &str) -> Re
     Ok(SourceSnapshot { db: None, clock: None, old_name: false })
 }
 
-fn dated_archive_path(path: &str, updated_ms: i64, suffix: &str) -> Result<String, String> {
-    let (stem, extension) = path.rsplit_once('.').ok_or("备份文件名无效")?;
-    let modified = chrono::DateTime::from_timestamp_millis(updated_ms).ok_or("备份更新时间无效")?;
-    Ok(format!("{stem}_{}{suffix}.{extension}", modified.with_timezone(&chrono::Local).format("%Y%m%d_%H%M%S")))
-}
-
 async fn rename_cloud_file_at(client: &reqwest::Client, token: &str, source: &str, target: &str, expected: &CloudFile, endpoint: &str) -> Result<CloudFile, String> {
     const ROOT: &str = "/apps/PageHub/";
     let name = target.strip_prefix(ROOT).filter(|name| !name.is_empty() && !name.contains('/')).ok_or("网盘目标文件名无效")?;
@@ -426,18 +421,6 @@ async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile,
     }
     if bytes.len() as u64 != file.size { return Err("云端数据库下载不完整".into()); }
     Ok(bytes)
-}
-
-pub(crate) fn snapshot_time(path: &std::path::Path) -> Result<i64, String> {
-    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_| "同步数据库无法打开")?;
-    let ok: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0)).map_err(|_| "同步数据库校验失败")?;
-    if ok != "ok" { return Err("同步数据库已损坏".into()); }
-    let images = if crate::image_store::legacy(&db)? { "item_images" } else { "image_refs" };
-    for table in ["items", "settings", "reader_notes", "custom_tags", images, "sync_clock"] {
-        let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).map_err(|_| "同步数据库结构无效")?;
-        if !exists { return Err(format!("同步数据库缺少数据表：{table}")); }
-    }
-    db.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "同步数据库缺少更新时间".into())
 }
 
 const IMAGE_DIR: &str = "/apps/PageHub/assets";
