@@ -4,6 +4,10 @@
 
 确认 `src-tauri/target/release/bundle/nsis/` 下的安装程序由本次构建生成，并在回复中提供文件路径。构建失败时说明失败原因。
 
+# 分支与正式发布
+
+日常开发和提交使用 `develop` 分支。正式发布时，从 `develop` 向 `main` 发起 Pull Request，合并后再发布。不要直接向 `main` 提交或推送。
+
 # Git 自动提交
 
 每次完成修改后，自动执行 `git commit`，无需等待用户再次要求。提交前核对变更范围，只提交本次任务相关的修改。仅在用户明确要求时执行 `git push`。
