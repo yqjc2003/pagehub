@@ -22,7 +22,10 @@ function projectFor(url) {
   if (parts.length !== 2) return null;
   switch (host) {
     case 'github.com':
-      return project(['https://api.github.com/repos/' + path + '/readme'], '#readme article, #readme .markdown-body, .repository-content article.markdown-body, [data-testid="readme"] article');
+      return project([
+        'https://api.github.com/repos/' + path + '/readme',
+        'https://raw.githubusercontent.com/' + path + '/HEAD/README.md',
+      ], '#readme article, #readme .markdown-body, .repository-content article.markdown-body, [data-testid="readme"] article, main article.markdown-body.entry-content[itemprop="text"]');
     case 'gitee.com':
       return project([base + '/raw/master/README.md', base + '/raw/main/README.md'], '#git-readme .markdown-body, #readme .markdown-body, .git-readme .markdown-body');
     case 'codeberg.org':

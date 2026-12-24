@@ -167,6 +167,15 @@ describe('Project README capture', () => {
     expect(task.sendNativeMessage.mock.calls[0][1].page).toMatchObject({ url, readme: '# Intro', html: '' });
   });
 
+  it('reads the default branch raw README when GitHub rate limits the API', async () => {
+    const repo = 'ZhuLinsen/daily_stock_analysis';
+    const task = setup('https://github.com/' + repo, new Response('# Intro'));
+    task.fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await task.run();
+    expect(task.fetch).toHaveBeenNthCalledWith(2, 'https://raw.githubusercontent.com/' + repo + '/HEAD/README.md', expect.anything());
+    expect(task.sendNativeMessage.mock.calls[0][1].page.readme).toBe('# Intro');
+  });
+
   it.each(['github.com/a', 'github.com/a/b/issues/2', 'gitlab.com/a/b/-/issues', 'github.com.evil.test/a/b', 'huggingface.co/blog/news'])('keeps normal capture on %s', async path => {
     const task = setup('https://' + path, new Response());
     await task.run();
@@ -192,7 +201,7 @@ describe('Project README capture', () => {
 
   it('uses only the rendered README when the API is unavailable', async () => {
     const html = '<article>README</article>';
-    const task = setup('https://github.com/a/b', new Response(null, { status: 403 }), () => ({
+    const task = setup('https://github.com/a/b', new Response(null, { status: 403 }), selector => selector.includes('article.markdown-body.entry-content') && ({
       textContent: 'README',
       cloneNode: () => ({ outerHTML: html, querySelectorAll: () => [] }),
     }));
