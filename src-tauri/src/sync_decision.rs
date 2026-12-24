@@ -1,5 +1,12 @@
 //! Decision rules for synchronizing one local database with one cloud database.
 
+pub fn dated_archive_path(path: &str, updated_ms: i64, suffix: &str) -> Result<String, String> {
+    let (stem, extension) = path.rsplit_once('.').ok_or("备份文件名无效")?;
+    let modified = chrono::DateTime::from_timestamp_millis(updated_ms).ok_or("备份更新时间无效")?;
+    let date = modified.with_timezone(&chrono::Local).format("%Y%m%d_%H%M%S").to_string();
+    Ok(format!("{stem}_{date}{suffix}.{extension}"))
+}
+
 pub fn snapshot_clock(time: i64, size: u64, digest: ring::digest::Digest) -> serde_json::Value {
     let hash = digest
         .as_ref().iter().map(|v| format!("{v:02x}")).collect::<String>();

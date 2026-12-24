@@ -4,6 +4,8 @@ mod analysis;
 mod ai_diagnostics;
 mod ai_context;
 mod assets;
+mod badges;
+mod image_archive;
 mod image_store;
 mod local_backup;
 mod baidu_auth;
@@ -1078,8 +1080,14 @@ fn save_browser_inspiration_in_db(conn: &Connection, url: &str, title: &str, sel
 }
 
 #[tauri::command]
-fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Result<(), String> {
-    create_note_article_in_db(&database(&app)?, note)
+async fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Result<(), String> {
+    validate_item_metadata(&note.title, &note.summary)?;
+    let prepared = image_archive::prepare_edit(None, &note.body, &data_dir(&app)?).await?;
+    let mut conn = database(&app)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    create_note_article_in_db(&tx, note)?;
+    prepared.insert(&tx, tx.last_insert_rowid())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn save_item_in_db(conn: &Connection, item: SaveItem) -> Result<(), String> {
@@ -1234,8 +1242,19 @@ fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn edit_item(app: tauri::AppHandle, item: EditItem) -> Result<(), String> {
-    edit_item_in_db(&database(&app)?, item)
+async fn edit_item(app: tauri::AppHandle, item: EditItem) -> Result<(), String> {
+    let Some(body) = &item.body else { return edit_item_in_db(&database(&app)?, item); };
+    let old = get_reader_item_in_db(&database(&app)?, item.id)?;
+    if old.content_type != content_kind::ContentKind::Note || old.body == *body {
+        return edit_item_in_db(&database(&app)?, item);
+    }
+    validate_item_metadata(&item.title, &item.summary)?;
+    let prepared = image_archive::prepare_edit(Some(&old), body, &data_dir(&app)?).await?;
+    let mut conn = database(&app)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    prepared.apply(&tx, &old)?;
+    edit_item_in_db(&tx, item)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn create_custom_tag_in_db(conn: &Connection, name: &str) -> Result<(), String> {
@@ -1479,46 +1498,37 @@ fn get_reader_item(app: tauri::AppHandle, id: i64) -> Result<ReaderItem, String>
 }
 
 fn update_reader_body_in_db(
-    conn: &Connection,
-    id: i64,
-    expected_body: &str,
+    conn: &mut Connection,
+    old: &ReaderItem,
     body: &str,
+    prepared: &image_archive::Prepared,
 ) -> Result<ReaderItem, String> {
     if body.len() > 2 * 1024 * 1024 {
         return Err("正文过长，不能超过 2 MiB".into());
     }
-    let changed = conn
-        .execute(
-            "UPDATE items SET body = ?1 WHERE id = ?2 AND body = ?3",
-            params![body, id, expected_body],
-        )
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    prepared.apply(&tx, old)?;
+    tx.execute("UPDATE items SET body = ?1 WHERE id = ?2", params![body, old.id])
         .map_err(|e| e.to_string())?;
-    if changed == 0 {
-        let exists = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(|e| e.to_string())?;
-        return Err(if exists {
-            "正文已被其他操作修改，请复制当前编辑内容后重新打开文章。"
-        } else {
-            "找不到这条收藏"
-        }
-        .into());
-    }
-    get_reader_item_in_db(conn, id)
+    let result = get_reader_item_in_db(&tx, old.id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 #[tauri::command]
-fn update_reader_body(
+async fn update_reader_body(
     app: tauri::AppHandle,
     id: i64,
     expected_body: String,
     body: String,
 ) -> Result<ReaderItem, String> {
-    update_reader_body_in_db(&database(&app)?, id, &expected_body, &body)
+    let old = get_reader_item_in_db(&database(&app)?, id)?;
+    if old.body != expected_body {
+        return Err("正文已被其他操作修改，请复制当前编辑内容后重新打开文章。".into());
+    }
+    if old.content_type.is_link_only() { return Err("这条收藏没有可编辑的正文。".into()); }
+    let prepared = image_archive::prepare_edit(Some(&old), &body, &data_dir(&app)?).await?;
+    update_reader_body_in_db(&mut database(&app)?, &old, &body, &prepared)
 }
 
 #[tauri::command]
@@ -1806,13 +1816,13 @@ fn add_backup_metadata(
 }
 
 fn write_backup(
-    app: &tauri::AppHandle,
+    current: &Connection,
     target: &std::path::Path,
     local_storage: &std::collections::HashMap<String, String>,
 ) -> Result<(), String> {
     let temporary = target.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<String, String> {
-        local_backup::snapshot(&database(app)?, &temporary)?;
+    let result = (|| -> Result<(), String> {
+        local_backup::snapshot(current, &temporary)?;
         add_backup_metadata(&temporary, local_storage)?;
         let mut output = std::fs::OpenOptions::new()
             .write(true)
@@ -1829,10 +1839,10 @@ fn write_backup(
             let _ = std::fs::remove_file(target);
             return Err(format!("无法保存备份：{error}"));
         }
-        Ok(String::new())
+        Ok(())
     })();
     let _ = std::fs::remove_file(temporary);
-    result.map(|_| ())
+    result
 }
 
 #[tauri::command]
@@ -1863,57 +1873,82 @@ struct RestoreResult {
     safety_backup: String,
 }
 
-type LegacyBackup = (Connection, Option<std::collections::HashMap<String, String>>);
-
-fn restore_legacy_backup(path: &std::path::Path, dir: &std::path::Path, temp: &std::path::Path) -> Result<LegacyBackup, String> {
-    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| format!("无法打开备份：{e}"))?;
-    let integrity: String = source.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| "备份文件无法校验")?;
-    if integrity != "ok" { return Err("备份数据库损坏".into()); }
-    let version: String = source.query_row("SELECT value FROM backup_metadata WHERE key='format_version'", [], |r| r.get(0)).map_err(|_| "这不是受支持的 PageHub 备份")?;
-    if !matches!(version.as_str(), "1" | "2" | "3") { return Err("不支持此备份版本".into()); }
-    for table in ["items", "settings", "reader_notes", "custom_tags", if version == "1" { "item_images" } else { "image_refs" }] {
-        let exists: bool = source.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [table], |r| r.get(0)).map_err(|_| "备份结构无效")?;
-        if !exists { return Err(format!("备份缺少数据表：{table}")); }
+fn apply_local_restore(
+    target: &mut Connection,
+    version: i64,
+    staged: &Connection,
+    safety: &std::path::Path,
+    local_storage: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    write_backup(target, safety, local_storage)?;
+    local_backup::preserve_ai(staged, target)?;
+    let mcp: Option<String> = target
+        .query_row("SELECT value FROM settings WHERE key='mcp_enabled'", [], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(value) = mcp {
+        staged.execute("INSERT OR IGNORE INTO settings(key,value) VALUES ('mcp_enabled', ?1)", [value])
+            .map_err(|e| e.to_string())?;
     }
-    let storage_json: String = source.query_row("SELECT value FROM backup_metadata WHERE key='local_storage'", [], |r| r.get(0)).map_err(|_| "备份缺少界面设置")?;
-    let restored_storage = serde_json::from_str(&storage_json).map_err(|_| "备份中的界面设置无效")?;
-    source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()]).map_err(|e| format!("无法准备备份：{e}"))?;
-    let staged = Connection::open(temp).map_err(|e| e.to_string())?;
-    staged.execute_batch("DROP TABLE backup_metadata").map_err(|e| e.to_string())?;
-    initialize_database(&staged).map_err(|e| format!("备份数据库结构无效：{e}"))?;
-    image_store::migrate(&staged, dir)?;
-    if version == "2" { image_store::unpack(&staged, dir)?; }
-    image_store::refs(&staged, None)?;
-    Ok((staged, Some(restored_storage)))
+
+    // A manual restore is a new local change. Commit its clock with the data,
+    // so a concurrent sync cannot see the old timestamp and undo the restore.
+    let previous: i64 = target.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let updated: i64 = staged.query_row(
+        "UPDATE sync_clock SET updated_ms=max(updated_ms+1, ?1+1, ?2) WHERE id=1 RETURNING updated_ms",
+        params![previous, chrono::Utc::now().timestamp_millis()], |r| r.get(0),
+    ).map_err(|_| "无法更新还原后的同步时间")?;
+    if updated <= previous || database_version(target).map_err(|e| e.to_string())? != version {
+        return Err("还原期间本地数据已变化，请重新选择备份".into());
+    }
+    let backup = rusqlite::backup::Backup::new(staged, target)
+        .map_err(|e| format!("无法开始还原：{e}"))?;
+    backup.run_to_completion(128, std::time::Duration::from_millis(50), None)
+        .map_err(|e| format!("数据库还原失败：{e}"))
 }
 
 #[tauri::command]
 async fn restore_backup(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>) -> Result<Option<RestoreResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(path) = rfd::FileDialog::new().set_title("选择要还原的备份文件").add_filter("PageHub 备份", &["zip", "db", "sqlite3"]).pick_file() else { return Ok(None); };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("选择要还原的备份文件")
+            .add_filter("PageHub 备份", &["zip", "db", "sqlite3"])
+            .pick_file() else { return Ok(None); };
+        let _guard = CLOUD_SYNC_LOCK.try_lock().map_err(|_| "正在同步，请稍后再还原")?;
         let dir = data_dir(&app)?;
-        let temp = dir.join(format!(".restore-{}.db", uuid::Uuid::new_v4()));
-        let result = (|| -> Result<RestoreResult, String> {
-            let (staged, restored_storage) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
-                (local_backup::restore(&path, &dir, &temp)?, None)
-            } else {
-                restore_legacy_backup(&path, &dir, &temp)?
-            };
-            let backup_dir = dir.join("backups");
-            std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-            let safety = backup_dir.join(backup_filename()?);
-            write_backup(&app, &safety, &local_storage)?;
-            let mut target = database(&app)?;
-            local_backup::preserve_ai(&staged, &target)?;
-            staged.execute("INSERT OR IGNORE INTO settings(key,value) SELECT 'mcp_enabled', ?1 WHERE ?1 IS NOT NULL",
-                [target.query_row("SELECT value FROM settings WHERE key='mcp_enabled'", [], |r| r.get::<_, String>(0)).optional().map_err(|e| e.to_string())?]).map_err(|e| e.to_string())?;
-            let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法开始还原：{e}"))?;
-            backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("数据库还原失败：{e}"))?;
-            drop(backup);
-            Ok(RestoreResult { local_storage: restored_storage, safety_backup: safety.to_string_lossy().into_owned() })
-        })();
-        let _ = std::fs::remove_file(&temp);
-        result.map(Some)
+        let work = tempfile::tempdir_in(&dir).map_err(|e| e.to_string())?;
+        let temp = work.path().join("restore.db");
+        let (staged, restored_storage) = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+            (local_backup::restore(&path, &dir, &temp)?, None)
+        } else {
+            local_backup::restore_database(&path, &dir, &temp)?
+        };
+        let mut target = database(&app)?;
+        let version = database_version(&target).map_err(|e| e.to_string())?;
+        let count = |db: &Connection| db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string());
+        let description = format!(
+            "备份文件：{}\n备份中有 {} 条收藏，当前资料库有 {} 条。\n\n还原会先备份当前资料库，再用所选备份替换全部收藏和阅读设置。下次同步会按已设置的方向同步。确定还原吗？",
+            path.file_name().unwrap_or_default().to_string_lossy(), count(&staged)?, count(&target)?
+        );
+        if rfd::MessageDialog::new()
+            .set_title("确认还原 PageHub 备份")
+            .set_level(rfd::MessageLevel::Warning)
+            .set_description(description)
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show() != rfd::MessageDialogResult::Yes {
+            return Ok(None);
+        }
+        let backup_dir = dir.join("backups");
+        std::fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
+        let safety = backup_dir.join(backup_filename()?);
+        apply_local_restore(&mut target, version, &staged, &safety, &local_storage)?;
+        let _ = write_local_sync_clock(&app, &target);
+        Ok(Some(RestoreResult {
+            local_storage: restored_storage,
+            safety_backup: safety.to_string_lossy().into_owned(),
+        }))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -2034,6 +2069,9 @@ fn main() {
             classify_url,
             get_reader_item,
             update_reader_body,
+            image_archive::scan_image_archive,
+            image_archive::repair_reader_image,
+            image_archive::repair_article_images,
             fetch_reader_content,
             open_original,
             render_markdown,
@@ -2527,29 +2565,31 @@ mod tests {
 
     #[test]
     fn edits_reader_body_without_losing_images_notes_or_concurrent_changes() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '标题', '旧正文')", []).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '标题', '旧正文 ![图](pic.png)')", []).unwrap();
         conn.execute(
             "INSERT INTO reader_notes (item_id, body) VALUES (1, '笔记')",
             [],
         )
         .unwrap();
         conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES (1, 'pic.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
-        let updated = update_reader_body_in_db(&conn, 1, "旧正文", "# 新正文").unwrap();
-        assert_eq!(updated.body, "# 新正文");
+        let dir = tempfile::tempdir().unwrap();
+        let old = get_reader_item_in_db(&conn, 1).unwrap();
+        let body = "# 新正文\n![图](pic.png)";
+        let prepared = tauri::async_runtime::block_on(image_archive::prepare_edit(Some(&old), body, dir.path())).unwrap();
+        let updated = update_reader_body_in_db(&mut conn, &old, body, &prepared).unwrap();
+        assert_eq!(updated.body, body);
         assert_eq!(updated.images.len(), 1);
         assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap().len(), 1);
-        assert!(update_reader_body_in_db(&conn, 1, "旧正文", "过期修改").is_err());
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, "# 新正文");
-        assert_eq!(
-            update_reader_body_in_db(&conn, 1, "# 新正文", "")
-                .unwrap()
-                .body,
-            ""
-        );
-        assert!(update_reader_body_in_db(&conn, 99, "", "文本").is_err());
-        assert!(update_reader_body_in_db(&conn, 1, "", &"x".repeat(2 * 1024 * 1024 + 1)).is_err());
+        let empty = image_archive::Prepared::default();
+        assert!(update_reader_body_in_db(&mut conn, &old, "过期修改", &empty).is_err());
+        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, body);
+        let cleared = update_reader_body_in_db(&mut conn, &updated, "", &empty).unwrap();
+        assert!(cleared.body.is_empty() && cleared.images.is_empty());
+        assert!(update_reader_body_in_db(&mut conn, &cleared, &"x".repeat(2 * 1024 * 1024 + 1), &empty).is_err());
+        conn.execute("DELETE FROM items WHERE id=1", []).unwrap();
+        assert!(update_reader_body_in_db(&mut conn, &cleared, "文本", &empty).is_err());
     }
 
     #[test]

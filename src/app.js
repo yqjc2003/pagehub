@@ -8,6 +8,7 @@ import { initialBackupProvider } from './backup-provider.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
+import { initImageArchive, repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -100,6 +101,7 @@ const cloudEl = id => document.getElementById(id);
 let locations = [];
 let editing = null;
 let cloudSyncRunning = false;
+let restoreRunning = false;
 let cloudSyncTimer;
 const savedBackupProvider = localStorage.getItem('backup-provider');
 const providerOf = item => item.provider;
@@ -128,7 +130,8 @@ function updateBackupProvider() {
   cloudEl('onedrive-form').hidden = provider !== 'onedrive';
   cloudEl('webdav-form').hidden = provider !== 'webdav';
   cloudEl('sync-all').hidden = !locations.length || !cloudEl('cloud-recovery').hidden;
-  cloudEl('sync-all').disabled = cloudSyncRunning;
+  cloudEl('sync-all').disabled = cloudSyncRunning || restoreRunning;
+  cloudEl('restore-backup').disabled = cloudSyncRunning || restoreRunning;
   cloudEl('add-location').classList.toggle('primary', !locations.length);
   cloudEl('location-title').textContent = locations.length ? '备份位置' : '连接百度网盘、OneDrive 或 WebDAV';
 }
@@ -273,7 +276,7 @@ window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
   }
 });
 async function runCloudSync(automatic = false, choice = null) {
-  if (cloudSyncRunning || !locations.length) return;
+  if (cloudSyncRunning || restoreRunning || !locations.length) return;
   cloudSyncRunning = true;
   cloudEl('cloud-recovery').hidden = true;
   updateBackupProvider();
@@ -489,26 +492,30 @@ document.querySelector('#backup-now').addEventListener('click', () => {
   backupDialog.showModal();
 });
 document.querySelector('#close-backup').addEventListener('click', () => backupDialog.close());
-document.querySelector('#restore-backup').addEventListener('click', async (event) => {
-  if (!window.confirm('还原会替换当前收藏和阅读设置。应用会先保存一份当前数据，是否继续？')) return;
-  const button = event.currentTarget;
+document.querySelector('#restore-backup').addEventListener('click', async () => {
+  if (restoreRunning || cloudSyncRunning) return;
   const status = document.querySelector('#backup-message');
-  button.disabled = true;
+  restoreRunning = true;
+  updateBackupProvider();
+  clearTimeout(cloudSyncTimer);
   status.hidden = true;
   document.querySelector('#backup-result').hidden = true;
   try {
     const result = await invoke('restore_backup', { localStorage: snapshotLocalStorage() });
     if (!result) return;
-    await invoke('mark_collection_read');
-    if (result.local_storage) {
-      delete result.local_storage['ai-diagnostics-enabled'];
-      localStorage.clear();
-      for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
-    }
-    window.alert(`备份已还原。还原前的数据保存在：${result.safety_backup}\n界面将重新加载。`);
+    let message = '备份已还原。';
+    try {
+      sessionStorage.setItem('pagehub-restored', '1');
+      if (result.local_storage) {
+        delete result.local_storage['ai-diagnostics-enabled'];
+        localStorage.clear();
+        for (const [key, value] of Object.entries(result.local_storage)) localStorage.setItem(key, value);
+      }
+    } catch (error) { message += `界面设置未能完全恢复：${error}`; }
+    window.alert(`${message}\n还原前的数据保存在：${result.safety_backup}\n界面将重新加载。请先核对收藏，确认后可在「云端同步」中点击「同步全部」。`);
     window.location.reload();
   } catch (error) { status.textContent = `还原失败：${error}`; status.hidden = false; }
-  finally { button.disabled = false; }
+  finally { restoreRunning = false; updateBackupProvider(); scheduleSync(); }
 });
 document.querySelector('#backup-form').addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -1349,7 +1356,9 @@ refreshSettings().catch((error) => { showSettingsFeedback('settings', String(err
 refresh().catch((error) => { libraryMessage.textContent = String(error); });
 reloadLocations().then(() => {
   if (!backupDialog.open && !savedBackupProvider && locations.length) showBackupOverview(providerOf(locations[0]));
-  if (locations[0]?.enabled) runCloudSync(true);
+  // Leave time to review the restored library before the next scheduled sync.
+  if (sessionStorage.getItem('pagehub-restored')) sessionStorage.removeItem('pagehub-restored');
+  else if (locations[0]?.enabled) runCloudSync(true);
 }).catch(error => { libraryMessage.textContent = '读取云备份位置失败：'+error; });
 window.__TAURI__.event.listen('collection-changed', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });
 window.addEventListener('focus', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });
@@ -1378,9 +1387,24 @@ document.querySelector('#reader-notice-ai').addEventListener('click', () => docu
 document.querySelector('#reader-notice-edit').addEventListener('click', () => { if (currentItem) openTagEditor(currentItem); });
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
+const watchReaderImages = initImageArchive(invoke, async id => {
+  const version = readerVersion;
+  try {
+    const updated = await invoke('get_reader_item', { id });
+    if (version !== readerVersion || currentItem?.id !== id || currentReaderData?.body !== updated.body) return;
+    if (readerEditing) { currentReaderData.images = updated.images; return; }
+    saveReaderPosition();
+    await showReaderContent(updated, currentItem, ++readerVersion);
+  } catch (error) {
+    if (currentItem?.id === id) setReaderStatus(error);
+  }
+});
 let readerImageObserver;
-function renderReaderImages(html, itemId, version) {
+function renderReaderImages(html, itemId, version, retryMissing) {
   readerImageObserver?.disconnect();
+  const { ready, markLoaded } = watchReaderImages(itemId);
+  const data = currentReaderData;
+  const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
   template.innerHTML = html;
   for (const element of template.content.querySelectorAll('[data-pagehub-style]')) {
@@ -1388,44 +1412,118 @@ function renderReaderImages(html, itemId, version) {
     element.removeAttribute('data-pagehub-style');
   }
   const images = template.content.querySelectorAll('img[src^="pagehub-image:"]');
+  const groups = new Map();
   const pending = new Map();
+  const placeholders = new WeakMap();
+  function placeholder(image, busy, error = '') {
+    let button = placeholders.get(image);
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'reader-image-retry';
+      // Keep placeholder labels out of text offsets used by saved annotations.
+      button.append(document.querySelector('#image-retry-icon').content.firstElementChild.cloneNode(true));
+      if (image.parentElement.matches('p, figure, div') && image.parentElement.childElementCount === 1 && !image.parentElement.textContent.trim()) {
+        button.classList.add('standalone');
+      }
+      button.addEventListener('click', event => {
+        // An image inside a link must retry here instead of opening the link.
+        event.preventDefault();
+        event.stopPropagation();
+        repair(image.dataset.imageKey);
+      });
+      image.before(button);
+      placeholders.set(image, button);
+    }
+    image.hidden = true;
+    button.disabled = busy;
+    const alt = image.alt === '文章图片' ? '' : image.alt;
+    const action = busy ? '正在加载' : '点击加载';
+    button.dataset.label = alt ? `${alt} · ${action}` : `${action}图片`;
+    button.setAttribute('aria-label', alt ? `${action}图片，${alt}` : `${action}图片`);
+    button.title = [alt, error].filter(Boolean).join(' · ');
+  }
+  function observe(image, hash) {
+    placeholders.get(image)?.remove();
+    placeholders.delete(image);
+    image.dataset.assetHash = hash;
+    image.hidden = false;
+    image.classList.add('reader-image-placeholder');
+    observer.observe(image);
+  }
+  async function repair(key) {
+    const group = groups.get(key);
+    if (!isCurrent() || group.busy || group.saved) return;
+    group.busy = true;
+    for (const image of group.images) placeholder(image, true);
+    try {
+      const ref = await repairReaderImage(invoke, itemId, key);
+      if (!isCurrent()) return;
+      if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
+      group.saved = true;
+      markLoaded(key);
+      for (const image of group.images) observe(image, ref.hash);
+    } catch (error) {
+      if (isCurrent()) for (const image of group.images) placeholder(image, false, String(error));
+    } finally {
+      group.busy = false;
+    }
+  }
   async function load(image) {
-    if (!image.isConnected || version !== readerVersion) return;
+    if (!image.isConnected || !isCurrent()) return;
     const hash = image.dataset.assetHash;
     try {
       if (!pending.has(hash)) pending.set(hash, invoke('load_reader_image', { id: itemId, hash }));
       const src = await pending.get(hash);
-      if (image.isConnected && version === readerVersion) {
+      if (image.isConnected && isCurrent()) {
         image.src = src;
+        markLoaded(image.dataset.imageKey);
         image.classList.remove('reader-image-placeholder');
       }
     } catch (error) {
-      if (!image.isConnected || version !== readerVersion) return;
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.textContent = '图片未加载，重试';
-      retry.title = String(error);
-      retry.addEventListener('click', () => { retry.remove(); load(image); }, { once: true });
-      image.after(retry);
+      if (!image.isConnected || !isCurrent()) return;
+      groups.get(image.dataset.imageKey).saved = false;
+      placeholder(image, false, String(error));
     } finally {
       pending.delete(hash);
     }
   }
-  readerImageObserver = new IntersectionObserver((entries, observer) => {
+  const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       observer.unobserve(entry.target);
       load(entry.target);
     }
   });
+  readerImageObserver = observer;
   for (const image of images) {
-    image.dataset.assetHash = image.getAttribute('src').slice('pagehub-image:'.length);
+    const key = image.getAttribute('src').slice('pagehub-image:'.length);
+    image.dataset.imageKey = key;
     image.removeAttribute('src');
-    image.classList.add('reader-image-placeholder');
     if (!image.alt) image.alt = '文章图片';
-    readerImageObserver.observe(image);
+    if (!groups.has(key)) groups.set(key, { images: [] });
+    groups.get(key).images.push(image);
+    image.hidden = true;
+    image.addEventListener('error', () => {
+      if (!image.isConnected || !isCurrent()) return;
+      groups.get(key).saved = false;
+      placeholder(image, false, '无法显示图片');
+    });
   }
   readerBody.replaceChildren(template.content);
+  ready.then(missing => {
+    if (!isCurrent()) return;
+    const keys = [];
+    for (const [key, group] of groups) {
+      if (key.startsWith('missing-') || missing?.[key]) {
+        keys.push(key);
+        for (const image of group.images) placeholder(image, false);
+      } else {
+        for (const image of group.images) observe(image, key);
+      }
+    }
+    if (retryMissing) return retryOnOpen(keys.slice(0, 128), () => isCurrent() && !readerEditing, repair);
+  });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
 const readerEditor = document.querySelector('#reader-editor');
@@ -1566,7 +1664,9 @@ readerEditor.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!currentItem || !currentReaderData || readerSaving) return;
   const item = currentItem; const version = readerVersion; const body = editedBody();
-  document.querySelector('#reader-edit-message').textContent = '';
+  document.querySelector('#reader-edit-message').textContent = '正在保存正文和新增图片…';
+  saveReaderEdit.textContent = '正在保存…';
+  readerEditorInput.readOnly = document.querySelector('#reader-format').disabled = true;
   readerSaving = true; saveReaderEdit.disabled = true; cancelReaderEdit.disabled = true;
   try {
     const result = await invoke('update_reader_body', { id: item.id, expectedBody: currentReaderData.body, body });
@@ -1577,7 +1677,11 @@ readerEditor.addEventListener('submit', async (event) => {
     await refresh().catch((error) => { libraryMessage.textContent = String(error); });
     if (version === readerVersion) setReaderStatus('正文已保存。', 'success');
   } catch (error) { if (version === readerVersion) { if (readerEditing) document.querySelector('#reader-edit-message').textContent = String(error); else setReaderStatus(error); } }
-  finally { readerSaving = false; saveReaderEdit.disabled = false; cancelReaderEdit.disabled = false; }
+  finally {
+    saveReaderEdit.textContent = '保存修改';
+    readerSaving = saveReaderEdit.disabled = cancelReaderEdit.disabled = false;
+    readerEditorInput.readOnly = document.querySelector('#reader-format').disabled = false;
+  }
 });
 window.addEventListener('beforeunload', (event) => {
   if (editor.hasChanges() || (readerEditing && editedBody() !== currentReaderData?.body)) { event.preventDefault(); event.returnValue = ''; }
@@ -1780,6 +1884,7 @@ async function openReader(item, annotation = null) {
   restoringPosition = false;
   const version = ++readerVersion;
   currentItem = item;
+  watchReaderImages(null);
   showReaderItemActions(item);
   resolvedAnnotations = [];
   currentReaderData = null;
@@ -1823,12 +1928,13 @@ async function openReader(item, annotation = null) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
     if (version !== readerVersion) return;
-    await showReaderContent(result, item, version, annotation);
+    await showReaderContent(result, item, version, annotation, true);
   } catch (error) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
-async function showReaderContent(result, item, version, annotation = null) {
+async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
+  watchReaderImages(null);
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -1872,7 +1978,7 @@ async function showReaderContent(result, item, version, annotation = null) {
   const html = await invoke('render_markdown', { body: result.body, images: result.images || [], url: result.url });
   if (version !== readerVersion) return;
   // 两种正文格式均由 Rust 白名单清理后再插入。
-  renderReaderImages(html, item.id, version);
+  renderReaderImages(html, item.id, version, retryMissing);
   const firstHeading = readerBody.firstElementChild;
   if (item.inspiration?.url) readerBody.querySelector('p')?.replaceWith(inspirationSource(item));
   readerTitle.hidden = !!item.inspiration || repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);
@@ -1981,6 +2087,7 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
+  watchReaderImages(null);
   readerVersion++;
   readerReady = false;
   restoringPosition = false;

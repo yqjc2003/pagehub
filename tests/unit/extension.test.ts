@@ -6,7 +6,17 @@ const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta
 const manifest = JSON.parse(read('extension/manifest.json'));
 const script = read('extension/background.js');
 
-describe('Edge 扩展', () => {
+describe('浏览器扩展', () => {
+  it('Firefox 安装和卸载使用独立的本地通信配置，且只允许上架 ID', () => {
+    const hooks = read('src-tauri/installer-hooks.nsh');
+    const id = read('scripts/pack-extension.ps1').match(/id = '([^']+@[^']+)'/)![1];
+    const host = JSON.parse(hooks.match(/FileWrite \$0 '(.+"allowed_extensions".+)'/)![1]);
+    expect(host.allowed_extensions).toEqual([id]);
+    expect(host.path).toBe('pagehub-native.exe');
+    const key = 'HKCU "Software\\Mozilla\\NativeMessagingHosts\\' + host.name + '"';
+    expect(hooks).toContain('WriteRegStr ' + key + ' "" "$INSTDIR\\pagehub-firefox.json"');
+    expect(hooks).toContain('DeleteRegKey ' + key);
+  });
   it('允许商店版扩展连接桌面收录程序', () => {
     const id = 'phnicdbfpkjcbfgfbgijaaclmfncibdk';
     expect(read('src-tauri/src/main.rs')).toContain(`https://microsoftedge.microsoft.com/addons/detail/${id}`);
@@ -14,7 +24,10 @@ describe('Edge 扩展', () => {
     expect(JSON.parse(host).allowed_origins).toContain(`chrome-extension://${id}/`);
   });
 
-  it.each(['zh_CN', 'en_US'])('在 %s 下解析清单、菜单及收录提示', async (locale) => {
+  it.each([
+    ['zh_CN', 'chrome'], ['en_US', 'chrome'],
+    ['zh_CN', 'browser'], ['en_US', 'browser'],
+  ])('在 %s 下通过 %s 解析清单、菜单及收录提示', async (locale, namespace) => {
     const path = `_locales/${locale}/messages.json`;
     const messages = JSON.parse(read(`extension/${path}`));
     expect(read('src-tauri/build.rs')).toContain(path);
@@ -37,7 +50,7 @@ describe('Edge 扩展', () => {
       contextMenus: { create, onClicked: menuClicked },
       scripting: { executeScript },
     };
-    runInNewContext(script, { chrome, URL, TextEncoder });
+    runInNewContext(script, { [namespace]: chrome, URL, TextEncoder });
     expect(create.mock.calls[0][0].title).toBe(locale === 'zh_CN' ? '收录' : 'Save to PageHub');
     expect(create.mock.calls[1][0]).toMatchObject({
       id: 'capture-element',
@@ -167,6 +180,15 @@ describe('Project README capture', () => {
     expect(task.sendNativeMessage.mock.calls[0][1].page).toMatchObject({ url, readme: '# Intro', html: '' });
   });
 
+  it('reads the default branch raw README when GitHub rate limits the API', async () => {
+    const repo = 'ZhuLinsen/daily_stock_analysis';
+    const task = setup('https://github.com/' + repo, new Response('# Intro'));
+    task.fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await task.run();
+    expect(task.fetch).toHaveBeenNthCalledWith(2, 'https://raw.githubusercontent.com/' + repo + '/HEAD/README.md', expect.anything());
+    expect(task.sendNativeMessage.mock.calls[0][1].page.readme).toBe('# Intro');
+  });
+
   it.each(['github.com/a', 'github.com/a/b/issues/2', 'gitlab.com/a/b/-/issues', 'github.com.evil.test/a/b', 'huggingface.co/blog/news'])('keeps normal capture on %s', async path => {
     const task = setup('https://' + path, new Response());
     await task.run();
@@ -192,7 +214,7 @@ describe('Project README capture', () => {
 
   it('uses only the rendered README when the API is unavailable', async () => {
     const html = '<article>README</article>';
-    const task = setup('https://github.com/a/b', new Response(null, { status: 403 }), () => ({
+    const task = setup('https://github.com/a/b', new Response(null, { status: 403 }), selector => selector.includes('article.markdown-body.entry-content') && ({
       textContent: 'README',
       cloneNode: () => ({ outerHTML: html, querySelectorAll: () => [] }),
     }));

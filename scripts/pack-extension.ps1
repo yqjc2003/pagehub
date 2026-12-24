@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds a Chrome Web Store / Edge Add-ons ready ZIP of the PageHub browser extension.
+  Builds a Chrome, Edge or Firefox store ZIP of the PageHub browser extension.
 
 .DESCRIPTION
   Copies only runtime files into a staging directory, strips the manifest "key"
@@ -16,11 +16,13 @@
 
 .EXAMPLE
   pwsh -File scripts/pack-extension.ps1
+  pwsh -File scripts/pack-extension.ps1 -Firefox
   pwsh -File scripts/pack-extension.ps1 -OutFile dist/pagehub-cws.zip
 #>
 [CmdletBinding()]
 param(
   [string]$OutFile,
+  [switch]$Firefox,
   [switch]$KeepKey
 )
 
@@ -30,8 +32,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $root = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $root 'extension'
-if (-not $OutFile) { $OutFile = Join-Path $source 'pagehub-extension-store.zip' }
-elseif (-not [System.IO.Path]::IsPathRooted($OutFile)) { $OutFile = Join-Path $root $OutFile }
+if ($Firefox -and $KeepKey) { throw 'Firefox does not use Chromium keys.' }
 
 # Runtime files only. Never ship the signing key or previously generated archives.
 $runtime = @(
@@ -55,6 +56,20 @@ foreach ($name in $runtime) {
 $manifestPath = Join-Path $source 'manifest.json'
 $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $manifest.version
+if (-not $OutFile) {
+  $filename = if ($Firefox) { "pagehub-firefox-$version.zip" } else { 'pagehub-extension-store.zip' }
+  $OutFile = Join-Path $source $filename
+} elseif (-not [System.IO.Path]::IsPathRooted($OutFile)) { $OutFile = Join-Path $root $OutFile }
+if ($Firefox) {
+  $manifest.background = @{ scripts = @($manifest.background.service_worker) }
+  $manifest | Add-Member -NotePropertyName browser_specific_settings -NotePropertyValue @{
+    gecko = @{
+      id = 'pagehub@sxyicheng.tech'
+      strict_min_version = '140.0'
+      data_collection_permissions = @{ required = @('browsingActivity', 'websiteContent') }
+    }
+  }
+}
 if ($version -notmatch '^\d+(\.\d+){0,3}$') { throw "Manifest version is not a valid Chrome version: $version" }
 if ($manifest.manifest_version -ne 3) { throw 'Only Manifest V3 is accepted by the Chrome Web Store.' }
 
@@ -149,4 +164,5 @@ Write-Host ''
 Write-Host "Wrote $OutFile ($size bytes, version $version)"
 $entries | ForEach-Object { Write-Host "  $_" }
 Write-Host ''
-if (-not $KeepKey) { Write-Host 'Upload this ZIP to the existing extension in Edge Partner Center or Chrome Web Store.' }
+if ($Firefox) { Write-Host 'Firefox desktop ZIP for addons.mozilla.org.' }
+elseif (-not $KeepKey) { Write-Host 'Upload this ZIP to the existing extension in Edge Partner Center or Chrome Web Store.' }

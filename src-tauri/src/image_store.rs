@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageRef {
     pub source: String,
     pub mime: String,
@@ -17,7 +17,7 @@ pub struct ImageRef {
     pub size: usize,
 }
 
-fn content_hash(bytes: &[u8]) -> String {
+pub(crate) fn content_hash(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
         .as_ref()
         .iter()
@@ -62,7 +62,7 @@ impl ImageRef {
         Ok(dir.join("assets").join(&self.hash[..2]).join(&self.hash))
     }
 
-    fn cached(&self, dir: &Path) -> Result<Vec<u8>, String> {
+    pub(crate) fn cached(&self, dir: &Path) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let file = fs::File::open(self.path(dir)?).map_err(|e| e.to_string())?;
         let mut bytes = Vec::with_capacity(self.size);

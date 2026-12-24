@@ -230,7 +230,7 @@ pub(super) async fn sync_location(
             let bytes = response.bytes().await.map_err(|_| "下载 WebDAV 备份失败")?;
             if bytes.len() > 512 * 1024 * 1024 { return Err("云端数据库超过 512 MB".into()); }
             std::fs::write(&remote_path, bytes).map_err(|_| "保存临时数据库失败")?;
-            Some(crate::baidu_auth::snapshot_time(&remote_path)?)
+            Some(crate::local_backup::snapshot_time(&remote_path)?)
         } else { None };
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
         let legacy = if remote_time == Some(local_time) && config.mode != "pull" {
@@ -248,7 +248,7 @@ pub(super) async fn sync_location(
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
                 crate::local_backup::snapshot(&observer, &local_path)?;
-                if crate::baidu_auth::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
                 if expected.is_none() { backup_local(Some(&local_path))?; }
                 ensure_directories(&client,&config).await?;
                 upload_images(&dir,&client,&config,&local_path).await?;

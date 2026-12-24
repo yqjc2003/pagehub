@@ -1,4 +1,6 @@
-const message = (key) => chrome.i18n.getMessage(key);
+// Firefox exposes Promise-based APIs through browser.
+const api = globalThis.browser ?? chrome;
+const message = (key) => api.i18n.getMessage(key);
 
 function projectFor(url) {
   const host = url.hostname.replace(/^www\./, '');
@@ -22,7 +24,10 @@ function projectFor(url) {
   if (parts.length !== 2) return null;
   switch (host) {
     case 'github.com':
-      return project(['https://api.github.com/repos/' + path + '/readme'], '#readme article, #readme .markdown-body, .repository-content article.markdown-body, [data-testid="readme"] article');
+      return project([
+        'https://api.github.com/repos/' + path + '/readme',
+        'https://raw.githubusercontent.com/' + path + '/HEAD/README.md',
+      ], '#readme article, #readme .markdown-body, .repository-content article.markdown-body, [data-testid="readme"] article, main article.markdown-body.entry-content[itemprop="text"]');
     case 'gitee.com':
       return project([base + '/raw/master/README.md', base + '/raw/main/README.md'], '#git-readme .markdown-body, #readme .markdown-body, .git-readme .markdown-body');
     case 'codeberg.org':
@@ -74,7 +79,7 @@ async function capture(tab) {
   const project = projectFor(url);
   let page;
   if (project) {
-    const [capture] = await chrome.scripting.executeScript({
+    const [capture] = await api.scripting.executeScript({
       target: { tabId: tab.id }, func: readProject, args: [project, url.href],
     });
     page = capture?.result;
@@ -83,14 +88,14 @@ async function capture(tab) {
     if (new TextEncoder().encode(page.readme || page.html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
   }
   if (!project || page.ordinary) {
-    const readPage = async () => (await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['capture-page.js'] }))[0].result;
+    const readPage = async () => (await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['capture-page.js'] }))[0].result;
     page = await readPage();
     if (!page || page.state === 'loading' || page.state === 'waiting') throw Error(message('loading'));
     if (page.state === 'verification') throw Error(message('verification'));
     if (page.state === 'deleted') throw Error(message('deleted'));
     if (page.error) throw Error(page.error);
     if (page.url !== url.href) throw Error(message('urlChanged'));
-    const [{ result: preparation }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
+    const [{ result: preparation }] = await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
     if (!preparation || preparation.changed) throw Error(message('urlChanged'));
     page = await readPage();
     if (!page || page.state || page.error || page.url !== url.href) throw Error(page?.error || message('pageChanged'));
@@ -103,7 +108,7 @@ async function savePage(url, page) {
   const payload = { url, page };
   if (new TextEncoder().encode(JSON.stringify(payload)).length > 32 * 1024 * 1024) throw Error(message('tooLarge'));
   let result;
-  try { result = await chrome.runtime.sendNativeMessage('tech.sxyicheng.pagehub', payload); }
+  try { result = await api.runtime.sendNativeMessage('tech.sxyicheng.pagehub', payload); }
   catch { throw Error(message('unavailable')); }
   if (!result?.ok) throw Error(result?.error || message('failed'));
   const data = result.data;
@@ -116,7 +121,7 @@ async function captureInspiration(info, tab) {
   if (!selection || Array.from(selection).length > 10000) throw Error(message('inspirationEmpty'));
   let result;
   try {
-    result = await chrome.runtime.sendNativeMessage('tech.sxyicheng.pagehub', {
+    result = await api.runtime.sendNativeMessage('tech.sxyicheng.pagehub', {
       kind: 'inspiration', url, title: tab?.title || '', selection,
     });
   } catch { throw Error(message('unavailable')); }
@@ -127,9 +132,9 @@ async function captureInspiration(info, tab) {
 function badge(tab, text, title, color) {
   const tabId = tab?.id;
   if (tabId === undefined) return;
-  chrome.action.setBadgeText({ tabId, text });
-  chrome.action.setBadgeBackgroundColor({ tabId, color });
-  chrome.action.setTitle({ tabId, title });
+  api.action.setBadgeText({ tabId, text });
+  api.action.setBadgeBackgroundColor({ tabId, color });
+  api.action.setTitle({ tabId, title });
 }
 
 async function captureAndReport(tab, operation = capture) {
@@ -148,7 +153,7 @@ async function captureAndReport(tab, operation = capture) {
 async function startPicker(tab, frameId) {
   try {
     if (frameId || !/^https?:\/\//i.test(tab?.url || '')) throw Error(message('pickerUnsupported'));
-    await chrome.scripting.executeScript({
+    await api.scripting.executeScript({
       target: { tabId: tab.id }, files: ['capture-element.js', 'pick-element.js'],
     });
   } catch (error) {
@@ -158,8 +163,8 @@ async function startPicker(tab, frameId) {
 
 // A user can spend longer selecting an element than the MV3 worker stays alive.
 // Wake it only on confirmation, never fall back to capturing the whole page.
-chrome.runtime.onMessage.addListener((request, sender, respond) => {
-  if (request?.type !== 'capture-element' || sender.id !== chrome.runtime.id || sender.frameId !== 0 || !sender.tab) return;
+api.runtime.onMessage.addListener((request, sender, respond) => {
+  if (request?.type !== 'capture-element' || sender.id !== api.runtime.id || sender.frameId !== 0 || !sender.tab) return;
   captureAndReport(sender.tab, async (tab) => {
     const { url, title, html } = request;
     if (!/^https?:\/\//i.test(url) || url !== tab.url || url !== sender.url) throw Error(message('urlChanged'));
@@ -170,19 +175,19 @@ chrome.runtime.onMessage.addListener((request, sender, respond) => {
   return true;
 });
 
-chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({ id: 'capture', title: message('captureMenu'), contexts: ['page'] });
-  chrome.contextMenus.create({
+api.runtime.onInstalled.addListener(() => {
+  api.contextMenus.create({ id: 'capture', title: message('captureMenu'), contexts: ['page'] });
+  api.contextMenus.create({
     id: 'capture-element', title: message('captureElementMenu'), contexts: ['page', 'link', 'image', 'selection'],
     documentUrlPatterns: ['http://*/*', 'https://*/*'],
   });
-  chrome.contextMenus.create({
+  api.contextMenus.create({
     id: 'capture-inspiration', title: message('captureInspirationMenu'), contexts: ['selection'],
     documentUrlPatterns: ['http://*/*', 'https://*/*'],
   });
 });
-chrome.action.onClicked.addListener(tab => captureAndReport(tab));
-chrome.contextMenus.onClicked.addListener((info, tab) => {
+api.action.onClicked.addListener(tab => captureAndReport(tab));
+api.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === 'capture') return captureAndReport(tab);
   if (info.menuItemId === 'capture-element') return startPicker(tab, info.frameId);
   if (info.menuItemId === 'capture-inspiration') return captureAndReport(tab, () => captureInspiration(info, tab));

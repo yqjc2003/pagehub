@@ -278,18 +278,32 @@ pub fn render_refs(input: &str, images: &[crate::image_store::ImageRef]) -> Resu
         }
         urls.insert(image.source.as_str(), format!("pagehub-image:{}", image.hash));
     }
-    render_with_urls(input, urls)
+    // Keep the exact position and alt text in the reader. Never put a remote
+    // src into the WebView, and leave the separate export renderer unchanged.
+    let sources = crate::assets::all_image_sources(input);
+    for source in &sources {
+        if crate::badges::is_badge(source) {
+            urls.insert(source.as_str(), crate::badges::MARKER.to_owned());
+        } else {
+            urls.entry(source.as_str()).or_insert_with(|| {
+                format!("pagehub-image:{}", crate::image_archive::missing_key(source))
+            });
+        }
+    }
+    render_with_urls(input, urls).map(crate::badges::remove_from_reader)
+}
+
+pub(crate) fn reader_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
 
 fn render_with_urls(input: &str, assets: std::collections::HashMap<&str,String>) -> Result<String,String> {
     if let Some(html) = crate::html_body::fragment(input) {
         return Ok(crate::html_body::clean(html, None, Some(assets.into_iter().map(|(k,v)| (k.to_owned(),v)).collect())));
     }
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut missing_image = false;
     let mut unsafe_link = false;
-    let events = Parser::new_ext(input, options).filter_map(|event| match event {
+    let events = Parser::new_ext(input, reader_options()).filter_map(|event| match event {
         Event::Html(_) | Event::InlineHtml(_) => None,
         Event::Start(Tag::Image {
             link_type,
