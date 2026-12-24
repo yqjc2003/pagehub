@@ -457,6 +457,38 @@ mod tests {
     }
 
     #[test]
+    fn old_badges_are_neither_displayed_nor_retried_or_counted() {
+        let stars = "https://img.shields.io/github/stars/a/b";
+        let body = format!(
+            "![Stars]({stars}) ![CI](https://badgen.net/github/checks/a/b) ![示意图](chart.png)"
+        );
+        let (dir, conn) = fixture(&body);
+        let cached =
+            image_store::save(dir.path(), stars.into(), "image/gif".into(), b"GIF89a").unwrap();
+        image_store::insert(&conn, 1, &cached).unwrap();
+        let item = get_reader_item_in_db(&conn, 1).unwrap();
+        let html = markdown::render_refs(&body, &item.images).unwrap();
+        assert!(!html.contains(&cached.hash));
+        assert_eq!(html.matches("pagehub-image:").count(), 1);
+        let rows = scan(&conn, dir.path(), Some(1)).unwrap();
+        assert_eq!((rows[0].saved, rows[0].total), (0, 1));
+        assert_eq!(rows[0].pending_hashes.len(), 1);
+        let download = |src: String| {
+            assert_eq!(src, "chart.png");
+            std::future::ready(Ok(("image/gif".into(), b"GIF87a".to_vec())))
+        };
+        assert!(block_on(fetch_one(&item, &cached.hash, dir.path(), download)).is_err());
+        for (old, mode) in [(None, Mode::Edit), (Some(&item), Mode::Repair)] {
+            let plan = block_on(prepare_with(old, &body, dir.path(), mode, download));
+            assert!(plan.failures.is_empty());
+            assert_eq!(plan.images.len(), 1);
+            assert_eq!(plan.images[0].source, "chart.png");
+        }
+        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, body);
+        assert!(cached.cached(dir.path()).is_ok());
+    }
+
+    #[test]
     fn verifies_html_files_and_ignores_video_covers_and_stale_mappings() {
         let (dir, conn) = fixture("<!--pagehub:html-->\n<img src=\"https://example.org/img?a=1&amp;b=2\"><img src=\"missing.gif\">");
         let image = image_store::save(

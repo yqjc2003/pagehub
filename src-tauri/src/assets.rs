@@ -252,6 +252,13 @@ pub(crate) async fn download_source(source: &str, page_url: &str) -> Result<(Str
 }
 
 pub(crate) fn image_sources(markdown: &str) -> Vec<String> {
+    let mut sources = all_image_sources(markdown);
+    sources.retain(|source| !crate::badges::is_badge(source));
+    sources
+}
+
+// The reader also needs the excluded URLs to remove old, already cached badges.
+pub(crate) fn all_image_sources(markdown: &str) -> Vec<String> {
     if let Some(html) = crate::html_body::fragment(markdown) {
         return crate::html_body::images(html);
     }

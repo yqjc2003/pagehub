@@ -4,6 +4,7 @@ mod analysis;
 mod ai_diagnostics;
 mod ai_context;
 mod assets;
+mod badges;
 mod image_archive;
 mod image_store;
 mod local_backup;
