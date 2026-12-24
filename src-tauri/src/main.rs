@@ -4,6 +4,7 @@ mod analysis;
 mod ai_diagnostics;
 mod ai_context;
 mod assets;
+mod image_archive;
 mod image_store;
 mod local_backup;
 mod baidu_auth;
@@ -1078,8 +1079,14 @@ fn save_browser_inspiration_in_db(conn: &Connection, url: &str, title: &str, sel
 }
 
 #[tauri::command]
-fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Result<(), String> {
-    create_note_article_in_db(&database(&app)?, note)
+async fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Result<(), String> {
+    validate_item_metadata(&note.title, &note.summary)?;
+    let prepared = image_archive::prepare_edit(None, &note.body, &data_dir(&app)?).await?;
+    let mut conn = database(&app)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    create_note_article_in_db(&tx, note)?;
+    prepared.insert(&tx, tx.last_insert_rowid())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn save_item_in_db(conn: &Connection, item: SaveItem) -> Result<(), String> {
@@ -1234,8 +1241,19 @@ fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn edit_item(app: tauri::AppHandle, item: EditItem) -> Result<(), String> {
-    edit_item_in_db(&database(&app)?, item)
+async fn edit_item(app: tauri::AppHandle, item: EditItem) -> Result<(), String> {
+    let Some(body) = &item.body else { return edit_item_in_db(&database(&app)?, item); };
+    let old = get_reader_item_in_db(&database(&app)?, item.id)?;
+    if old.content_type != content_kind::ContentKind::Note || old.body == *body {
+        return edit_item_in_db(&database(&app)?, item);
+    }
+    validate_item_metadata(&item.title, &item.summary)?;
+    let prepared = image_archive::prepare_edit(Some(&old), body, &data_dir(&app)?).await?;
+    let mut conn = database(&app)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    prepared.apply(&tx, &old)?;
+    edit_item_in_db(&tx, item)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 fn create_custom_tag_in_db(conn: &Connection, name: &str) -> Result<(), String> {
@@ -1479,46 +1497,37 @@ fn get_reader_item(app: tauri::AppHandle, id: i64) -> Result<ReaderItem, String>
 }
 
 fn update_reader_body_in_db(
-    conn: &Connection,
-    id: i64,
-    expected_body: &str,
+    conn: &mut Connection,
+    old: &ReaderItem,
     body: &str,
+    prepared: &image_archive::Prepared,
 ) -> Result<ReaderItem, String> {
     if body.len() > 2 * 1024 * 1024 {
         return Err("正文过长，不能超过 2 MiB".into());
     }
-    let changed = conn
-        .execute(
-            "UPDATE items SET body = ?1 WHERE id = ?2 AND body = ?3",
-            params![body, id, expected_body],
-        )
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    prepared.apply(&tx, old)?;
+    tx.execute("UPDATE items SET body = ?1 WHERE id = ?2", params![body, old.id])
         .map_err(|e| e.to_string())?;
-    if changed == 0 {
-        let exists = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )
-            .map_err(|e| e.to_string())?;
-        return Err(if exists {
-            "正文已被其他操作修改，请复制当前编辑内容后重新打开文章。"
-        } else {
-            "找不到这条收藏"
-        }
-        .into());
-    }
-    get_reader_item_in_db(conn, id)
+    let result = get_reader_item_in_db(&tx, old.id)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
 }
 
 #[tauri::command]
-fn update_reader_body(
+async fn update_reader_body(
     app: tauri::AppHandle,
     id: i64,
     expected_body: String,
     body: String,
 ) -> Result<ReaderItem, String> {
-    update_reader_body_in_db(&database(&app)?, id, &expected_body, &body)
+    let old = get_reader_item_in_db(&database(&app)?, id)?;
+    if old.body != expected_body {
+        return Err("正文已被其他操作修改，请复制当前编辑内容后重新打开文章。".into());
+    }
+    if old.content_type.is_link_only() { return Err("这条收藏没有可编辑的正文。".into()); }
+    let prepared = image_archive::prepare_edit(Some(&old), &body, &data_dir(&app)?).await?;
+    update_reader_body_in_db(&mut database(&app)?, &old, &body, &prepared)
 }
 
 #[tauri::command]
@@ -2034,6 +2043,8 @@ fn main() {
             classify_url,
             get_reader_item,
             update_reader_body,
+            image_archive::scan_image_archive,
+            image_archive::repair_article_images,
             fetch_reader_content,
             open_original,
             render_markdown,
@@ -2527,29 +2538,31 @@ mod tests {
 
     #[test]
     fn edits_reader_body_without_losing_images_notes_or_concurrent_changes() {
-        let conn = Connection::open_in_memory().unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '标题', '旧正文')", []).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '标题', '旧正文 ![图](pic.png)')", []).unwrap();
         conn.execute(
             "INSERT INTO reader_notes (item_id, body) VALUES (1, '笔记')",
             [],
         )
         .unwrap();
         conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES (1, 'pic.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
-        let updated = update_reader_body_in_db(&conn, 1, "旧正文", "# 新正文").unwrap();
-        assert_eq!(updated.body, "# 新正文");
+        let dir = tempfile::tempdir().unwrap();
+        let old = get_reader_item_in_db(&conn, 1).unwrap();
+        let body = "# 新正文\n![图](pic.png)";
+        let prepared = tauri::async_runtime::block_on(image_archive::prepare_edit(Some(&old), body, dir.path())).unwrap();
+        let updated = update_reader_body_in_db(&mut conn, &old, body, &prepared).unwrap();
+        assert_eq!(updated.body, body);
         assert_eq!(updated.images.len(), 1);
         assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap().len(), 1);
-        assert!(update_reader_body_in_db(&conn, 1, "旧正文", "过期修改").is_err());
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, "# 新正文");
-        assert_eq!(
-            update_reader_body_in_db(&conn, 1, "# 新正文", "")
-                .unwrap()
-                .body,
-            ""
-        );
-        assert!(update_reader_body_in_db(&conn, 99, "", "文本").is_err());
-        assert!(update_reader_body_in_db(&conn, 1, "", &"x".repeat(2 * 1024 * 1024 + 1)).is_err());
+        let empty = image_archive::Prepared::default();
+        assert!(update_reader_body_in_db(&mut conn, &old, "过期修改", &empty).is_err());
+        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, body);
+        let cleared = update_reader_body_in_db(&mut conn, &updated, "", &empty).unwrap();
+        assert!(cleared.body.is_empty() && cleared.images.is_empty());
+        assert!(update_reader_body_in_db(&mut conn, &cleared, &"x".repeat(2 * 1024 * 1024 + 1), &empty).is_err());
+        conn.execute("DELETE FROM items WHERE id=1", []).unwrap();
+        assert!(update_reader_body_in_db(&mut conn, &cleared, "文本", &empty).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{stream, StreamExt};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -232,25 +232,35 @@ async fn download(mut url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>)
 pub async fn download_one(source: &str, page_url: &str) -> Result<LocalImage, String> {
     let base = Url::parse(page_url).map_err(|_| "网页地址无效")?;
     let url = base.join(source).map_err(|_| "图片地址无效")?;
-    let bilibili = base.host_str().is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"));
-    let original = bilibili_original(&url);
-    let (mime, bytes) = match download(url.clone(), bilibili).await {
-        Ok(image) => image,
-        Err(error) => match original { Some(original) if bilibili => download(original, true).await?, _ => return Err(error) },
-    };
+    let (mime, bytes) = download_source(source, page_url).await?;
     Ok(LocalImage { source: url.to_string(), mime, data: STANDARD.encode(bytes) })
 }
 
-fn image_sources(markdown: &str) -> Vec<String> {
+// Resolve relative links only for the request. The reader looks up the exact
+// destination parsed from the stored body, including relative Markdown URLs.
+pub(crate) async fn download_source(source: &str, page_url: &str) -> Result<(String, Vec<u8>), String> {
+    if source.trim().is_empty() || source.len() > 4096 {
+        return Err("图片地址无效".into());
+    }
+    let base = Url::parse(page_url).ok();
+    let url = Url::options().base_url(base.as_ref()).parse(source).map_err(|_| "图片地址无效")?;
+    let bilibili = base.as_ref().and_then(Url::host_str).is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"));
+    match (bilibili_original(&url), download(url, bilibili).await) {
+        (Some(original), Err(_)) if bilibili => download(original, true).await,
+        (_, result) => result,
+    }
+}
+
+pub(crate) fn image_sources(markdown: &str) -> Vec<String> {
     if let Some(html) = crate::html_body::fragment(markdown) {
         return crate::html_body::images(html);
     }
     let mut sources = Vec::new();
-    for event in Parser::new_ext(markdown, Options::ENABLE_TABLES) {
+    let mut seen = std::collections::HashSet::new();
+    for event in Parser::new_ext(markdown, crate::markdown::reader_options()) {
         if let Event::Start(Tag::Image { dest_url, .. }) = event {
-            let source = dest_url.to_string();
-            if !sources.contains(&source) {
-                sources.push(source);
+            if seen.insert(dest_url.clone()) {
+                sources.push(dest_url.into_string());
             }
         }
     }
@@ -258,11 +268,7 @@ fn image_sources(markdown: &str) -> Vec<String> {
 }
 
 pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, Option<String>) {
-    let sources = image_sources(markdown);
-    let Ok(base) = Url::parse(page_url) else {
-        return (vec![], (!sources.is_empty()).then(|| "网页地址无效，无法保存图片。".into()));
-    };
-    let bilibili_page = base.host_str().is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"));
+    let sources = image_sources(&crate::markdown::reading_markdown(markdown, page_url));
     let mut images = Vec::new();
     let mut failures = std::collections::BTreeMap::new();
     if sources.len() > MAX_IMAGES {
@@ -270,24 +276,9 @@ pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, Option
     }
     let mut total = 0;
     let mut downloads = stream::iter(sources.into_iter().take(MAX_IMAGES))
-        .map(|source| {
-            let base = base.clone();
-            async move {
-                let result = match base.join(&source) {
-                    Ok(url) => {
-                        let original = bilibili_original(&url);
-                        match download(url, bilibili_page).await {
-                            Ok(image) => Ok(image),
-                            Err(error) => match original {
-                                Some(original) if bilibili_page => download(original, true).await,
-                                _ => Err(error),
-                            },
-                        }
-                    },
-                    Err(_) => Err("图片地址无效".into()),
-                };
-                (source, result)
-            }
+        .map(|source| async move {
+            let result = download_source(&source, page_url).await;
+            (source, result)
         })
         .buffer_unordered(4);
     while let Some((source, result)) = downloads.next().await {

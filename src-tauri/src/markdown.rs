@@ -281,15 +281,17 @@ pub fn render_refs(input: &str, images: &[crate::image_store::ImageRef]) -> Resu
     render_with_urls(input, urls)
 }
 
+pub(crate) fn reader_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
 fn render_with_urls(input: &str, assets: std::collections::HashMap<&str,String>) -> Result<String,String> {
     if let Some(html) = crate::html_body::fragment(input) {
         return Ok(crate::html_body::clean(html, None, Some(assets.into_iter().map(|(k,v)| (k.to_owned(),v)).collect())));
     }
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut missing_image = false;
     let mut unsafe_link = false;
-    let events = Parser::new_ext(input, options).filter_map(|event| match event {
+    let events = Parser::new_ext(input, reader_options()).filter_map(|event| match event {
         Event::Html(_) | Event::InlineHtml(_) => None,
         Event::Start(Tag::Image {
             link_type,

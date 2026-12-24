@@ -49,6 +49,7 @@
           <button id="open-mcp" type="button">MCP 设置</button>
           <button id="open-ai" type="button">AI 设置</button>
           <div class="settings-group-label">数据</div>
+          <button id="open-image-archive" type="button">离线图片</button>
           <button id="backup-now" type="button">备份与同步</button>
           <div class="settings-group-label">应用</div>
           <button id="open-about" type="button">关于</button>
@@ -128,10 +129,15 @@
       </section>
       <div class="reader-columns"><article class="reading-page" id="reading-page" aria-labelledby="reader-title">
         <div id="reader-kind" class="reader-kind" hidden></div><h1 id="reader-title"></h1><p id="reader-url-container" class="reader-url"><span id="reader-host"></span><span id="reader-date"></span><a id="reader-url" href="#"></a></p>
+        <div id="reader-image-archive" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="2"/><circle cx="7" cy="8" r="1.5"/><path d="m3 15 4-4 3 3 4-5 4 5"/></svg>
+          <span id="reader-image-count" role="status"></span>
+          <button id="repair-reader-images" type="button" hidden>补齐图片</button>
+        </div>
         <div id="video-cover" class="video-cover" hidden><img id="video-cover-image" alt="视频封面" hidden><span id="video-cover-fallback" aria-label="视频">▶ 视频</span></div>
         <section id="reader-summary" class="reader-summary" aria-labelledby="reader-summary-heading" hidden><h2 id="reader-summary-heading">简介</h2><p id="reader-summary-text"></p></section>
         <div id="reader-link-actions" class="reader-link-actions" hidden><button id="open-reader-link" class="reader-link" type="button">打开原网页 ↗</button><button id="reader-add-note" class="text-button" type="button">新增笔记</button></div>
-        <form id="reader-editor" class="reader-editor" hidden><div class="reader-editor-heading"><label for="reader-editor-input">编辑原文</label><select id="reader-format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select><span id="reader-edit-dirty" role="status">没有未保存的修改</span></div><textarea id="reader-editor-input" rows="20" spellcheck="false"></textarea><p class="hint">格式决定如何解析当前源码，切换时不会转换内容。已有图片和批注会保留。</p><div class="reader-editor-actions"><button id="cancel-reader-edit" type="button">取消</button><button id="save-reader-edit" type="submit">保存修改</button></div><p id="reader-edit-message" role="status"></p></form><div id="reader-body" class="reader-body"></div>
+        <form id="reader-editor" class="reader-editor" hidden><div class="reader-editor-heading"><label for="reader-editor-input">编辑原文</label><select id="reader-format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select><span id="reader-edit-dirty" role="status">没有未保存的修改</span></div><textarea id="reader-editor-input" rows="20" spellcheck="false"></textarea><p class="hint">切换格式只改变解析方式。保存时会下载新增图片，保留源码中的原始地址和已有批注。</p><div class="reader-editor-actions"><button id="cancel-reader-edit" type="button">取消</button><button id="save-reader-edit" type="submit">保存修改</button></div><p id="reader-edit-message" role="status"></p></form><div id="reader-body" class="reader-body"></div>
         <div id="reader-empty" class="reader-empty" hidden><p>暂无保存的正文，请通过标题下的链接访问原网页。</p><button id="retry-reader-content" class="text-button" type="button">尝试重新获取正文</button></div>
         </article>
         <aside id="reader-notes" class="notes-section" aria-label="笔记" hidden>
@@ -223,6 +229,7 @@
           <select name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
         </div>
         <textarea id="article-body" name="body" rows="7" placeholder="在这里写作或粘贴正文"></textarea>
+        <p class="hint">保存时会下载新增图片，请使用完整的 HTTP 或 HTTPS 图片地址。</p>
       </div>
       <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
     </form>
@@ -380,6 +387,21 @@
     <p id="extension-status" role="status"></p>
   </div>
   <footer class="settings-foot"><button id="open-edge-extension" class="primary" type="button">用 Microsoft Edge 打开商店 ↗</button></footer>
+</dialog>
+<dialog class="preferences" id="image-archive-dialog" aria-labelledby="image-archive-heading">
+  <div class="dialog-head">
+    <div><h2 id="image-archive-heading">离线图片</h2><p id="image-archive-summary" role="status"></p></div>
+    <button id="close-image-archive" class="text-button" type="button" aria-label="关闭">✕</button>
+  </div>
+  <div class="stack">
+    <p class="hint">仅补齐缺失或损坏的正文图片。优先从已连接的云盘恢复，必要时访问原始图片地址。正文和批注保持不变。</p>
+    <progress id="image-archive-progress" aria-label="补图进度" hidden></progress>
+    <ul id="image-archive-list" aria-label="图片离线情况" hidden></ul>
+  </div>
+  <div class="settings-foot">
+    <button id="rescan-images" type="button">重新检查</button>
+    <button id="start-image-repair" class="primary" type="button">批量补齐</button>
+  </div>
 </dialog>
 <dialog class="preferences" id="reader-settings-dialog" aria-labelledby="reader-settings-heading">
   <div class="dialog-head"><h2 id="reader-settings-heading">阅读设置</h2><button id="close-reader-settings" class="text-button" type="button" aria-label="关闭">✕</button></div>

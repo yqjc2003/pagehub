@@ -573,6 +573,12 @@ dialog .hint { color: var(--ink-4); font-size: 11.5px; line-height: 1.6; font-we
 .reader-kind:not([hidden]) + h1 { margin-top: 18px; }
 .reader-url { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; }
 .reader-url span:empty { display: none; }
+#reader-image-archive { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; margin-top: 8px; color: var(--ink-2); font: 12.5px/1.7 "Segoe UI", "Microsoft YaHei UI", sans-serif; font-variant-numeric: tabular-nums; }
+#reader-image-archive svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+#repair-reader-images { margin-left: 6px; border: none; background: none; color: var(--ink); padding: 2px 0; text-decoration: underline; text-underline-offset: 3px; }
+#repair-reader-images:hover { text-decoration-thickness: 2px; }
+body.reader-editing #reader-image-archive { display: none; }
+@media print { #reader-image-archive { display: none; } }
 .link-page .reader-url { padding-bottom: 0; border: 0; }
 .link-page .reader-url span { display: none; }
 .reading-settings label { display: grid; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
@@ -725,6 +731,15 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 .preferences[id] .settings-foot button.primary:hover:enabled { background: #314e4e; }
 .preferences .segmented { max-width: 100%; }
 .preferences .segmented button { flex: 1; white-space: nowrap; }
+#image-archive-progress { display: block; width: 100%; height: 6px; accent-color: var(--ink); }
+#image-archive-list { margin: 0; padding: 0; list-style: none; }
+#image-archive-list li { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 18px; align-items: baseline; padding: 11px 0; border-top: 1px solid var(--rule); }
+#image-archive-list strong { font-weight: 500; overflow-wrap: anywhere; }
+#image-archive-list span { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+#image-archive-list small { grid-column: 1 / -1; font-size: 12px; color: #885226; overflow-wrap: anywhere; }
+#image-archive-list li[data-active] strong { text-decoration: underline var(--lime) 3px; text-underline-offset: 3px; }
+#image-archive-dialog .stack { display: block; }
+#image-archive-dialog .hint, #image-archive-progress { margin-bottom: 12px; }
 #backup-tabs { margin-bottom: 21px; }
 #location-types { margin: 16px 0; }
 .location-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }

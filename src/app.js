@@ -8,6 +8,7 @@ import { initialBackupProvider } from './backup-provider.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
+import { initImageArchive } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -1378,9 +1379,22 @@ document.querySelector('#reader-notice-ai').addEventListener('click', () => docu
 document.querySelector('#reader-notice-edit').addEventListener('click', () => { if (currentItem) openTagEditor(currentItem); });
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
+const watchReaderImages = initImageArchive(invoke, async id => {
+  const version = readerVersion;
+  try {
+    const updated = await invoke('get_reader_item', { id });
+    if (version !== readerVersion || currentItem?.id !== id || currentReaderData?.body !== updated.body) return;
+    if (readerEditing) { currentReaderData.images = updated.images; return; }
+    saveReaderPosition();
+    await showReaderContent(updated, currentItem, ++readerVersion);
+  } catch (error) {
+    if (currentItem?.id === id) setReaderStatus(error);
+  }
+});
 let readerImageObserver;
 function renderReaderImages(html, itemId, version) {
   readerImageObserver?.disconnect();
+  const markLoaded = watchReaderImages(itemId);
   const template = document.createElement('template');
   template.innerHTML = html;
   for (const element of template.content.querySelectorAll('[data-pagehub-style]')) {
@@ -1397,6 +1411,7 @@ function renderReaderImages(html, itemId, version) {
       const src = await pending.get(hash);
       if (image.isConnected && version === readerVersion) {
         image.src = src;
+        markLoaded(hash);
         image.classList.remove('reader-image-placeholder');
       }
     } catch (error) {
@@ -1566,7 +1581,9 @@ readerEditor.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!currentItem || !currentReaderData || readerSaving) return;
   const item = currentItem; const version = readerVersion; const body = editedBody();
-  document.querySelector('#reader-edit-message').textContent = '';
+  document.querySelector('#reader-edit-message').textContent = '正在保存正文和新增图片…';
+  saveReaderEdit.textContent = '正在保存…';
+  readerEditorInput.readOnly = document.querySelector('#reader-format').disabled = true;
   readerSaving = true; saveReaderEdit.disabled = true; cancelReaderEdit.disabled = true;
   try {
     const result = await invoke('update_reader_body', { id: item.id, expectedBody: currentReaderData.body, body });
@@ -1577,7 +1594,11 @@ readerEditor.addEventListener('submit', async (event) => {
     await refresh().catch((error) => { libraryMessage.textContent = String(error); });
     if (version === readerVersion) setReaderStatus('正文已保存。', 'success');
   } catch (error) { if (version === readerVersion) { if (readerEditing) document.querySelector('#reader-edit-message').textContent = String(error); else setReaderStatus(error); } }
-  finally { readerSaving = false; saveReaderEdit.disabled = false; cancelReaderEdit.disabled = false; }
+  finally {
+    saveReaderEdit.textContent = '保存修改';
+    readerSaving = saveReaderEdit.disabled = cancelReaderEdit.disabled = false;
+    readerEditorInput.readOnly = document.querySelector('#reader-format').disabled = false;
+  }
 });
 window.addEventListener('beforeunload', (event) => {
   if (editor.hasChanges() || (readerEditing && editedBody() !== currentReaderData?.body)) { event.preventDefault(); event.returnValue = ''; }
@@ -1780,6 +1801,7 @@ async function openReader(item, annotation = null) {
   restoringPosition = false;
   const version = ++readerVersion;
   currentItem = item;
+  watchReaderImages(null);
   showReaderItemActions(item);
   resolvedAnnotations = [];
   currentReaderData = null;
@@ -1829,6 +1851,7 @@ async function openReader(item, annotation = null) {
   }
 }
 async function showReaderContent(result, item, version, annotation = null) {
+  watchReaderImages(null);
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -1981,6 +2004,7 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
+  watchReaderImages(null);
   readerVersion++;
   readerReady = false;
   restoringPosition = false;
