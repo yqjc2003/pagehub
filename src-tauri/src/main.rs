@@ -2069,6 +2069,7 @@ fn main() {
             get_reader_item,
             update_reader_body,
             image_archive::scan_image_archive,
+            image_archive::repair_reader_image,
             image_archive::repair_article_images,
             fetch_reader_content,
             open_original,

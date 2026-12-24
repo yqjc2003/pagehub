@@ -278,6 +278,14 @@ pub fn render_refs(input: &str, images: &[crate::image_store::ImageRef]) -> Resu
         }
         urls.insert(image.source.as_str(), format!("pagehub-image:{}", image.hash));
     }
+    // Keep the exact position and alt text in the reader. Never put a remote
+    // src into the WebView, and leave the separate export renderer unchanged.
+    let sources = crate::assets::image_sources(input);
+    for source in &sources {
+        urls.entry(source.as_str()).or_insert_with(|| {
+            format!("pagehub-image:{}", crate::image_archive::missing_key(source))
+        });
+    }
     render_with_urls(input, urls)
 }
 

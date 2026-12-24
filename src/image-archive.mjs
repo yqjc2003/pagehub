@@ -8,17 +8,54 @@ export function missingImages(rows) {
   return rows.reduce((sum, row) => sum + row.total - row.saved, 0);
 }
 
+const activeImages = new Map();
+const activeBatches = new Set();
+
+// Reopening an article or clicking a repeated image shares the same download.
+export function repairReaderImage(invoke, id, key) {
+  if (activeBatches.has(id)) return Promise.reject(new Error('正在批量补齐本文图片'));
+  if (!activeImages.has(id)) activeImages.set(id, new Map());
+  const jobs = activeImages.get(id);
+  if (!jobs.has(key)) {
+    const job = invoke('repair_reader_image', { id, key }).finally(() => {
+      jobs.delete(key);
+      if (!jobs.size) activeImages.delete(id);
+    });
+    jobs.set(key, job);
+  }
+  return jobs.get(key);
+}
+
+export async function retryOnOpen(keys, isCurrent, repair) {
+  const queue = new Set(keys).values();
+  async function worker() {
+    while (isCurrent()) {
+      const next = queue.next();
+      if (next.done) return;
+      await repair(next.value);
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, worker));
+}
+
 // Each article is its own commit. The next run only queues remaining gaps.
 export async function repairImages(rows, invoke, onProgress, shouldStop) {
   const queue = rows.filter(row => row.saved < row.total);
   for (const [index, row] of queue.entries()) {
     if (shouldStop()) break;
     onProgress(row, index, queue.length, true);
+    activeBatches.add(row.id);
     try {
+      // Don't start a competing article-wide transaction while a single
+      // download is still writing the corresponding image reference.
+      const jobs = activeImages.get(row.id);
+      if (jobs) await Promise.allSettled(jobs.values());
       const result = await invoke('repair_article_images', { id: row.id });
       Object.assign(row, result, { error: '' });
     } catch (error) {
       row.error = String(error);
+    } finally {
+      activeBatches.delete(row.id);
     }
     onProgress(row, index + 1, queue.length, false);
   }
@@ -61,19 +98,21 @@ export function initImageArchive(invoke, onUpdated) {
       count.textContent = `已离线保存 ${saved}/${row.total} 张图片`;
       repair.hidden = saved === row.total;
     }
-    invoke('scan_image_archive', { id }).then(([result]) => {
+    const ready = invoke('scan_image_archive', { id }).then(([result]) => {
       row = result;
       show();
+      return row?.pending_hashes;
     }).catch(error => {
       if (generation !== version) return;
       readerInfo.hidden = repair.hidden = false;
       count.textContent = '无法检查离线图片';
       count.title = String(error);
     });
-    return hash => {
+    function markLoaded(hash) {
       loaded.add(hash);
       if (row?.pending_hashes[hash]) show();
-    };
+    }
+    return { ready, markLoaded };
   }
 
   function renderRow(row, active = false) {

@@ -8,7 +8,7 @@ import { initialBackupProvider } from './backup-provider.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { initImageArchive } from './image-archive.mjs';
+import { initImageArchive, repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -1400,9 +1400,11 @@ const watchReaderImages = initImageArchive(invoke, async id => {
   }
 });
 let readerImageObserver;
-function renderReaderImages(html, itemId, version) {
+function renderReaderImages(html, itemId, version, retryMissing) {
   readerImageObserver?.disconnect();
-  const markLoaded = watchReaderImages(itemId);
+  const { ready, markLoaded } = watchReaderImages(itemId);
+  const data = currentReaderData;
+  const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
   template.innerHTML = html;
   for (const element of template.content.querySelectorAll('[data-pagehub-style]')) {
@@ -1410,45 +1412,118 @@ function renderReaderImages(html, itemId, version) {
     element.removeAttribute('data-pagehub-style');
   }
   const images = template.content.querySelectorAll('img[src^="pagehub-image:"]');
+  const groups = new Map();
   const pending = new Map();
+  const placeholders = new WeakMap();
+  function placeholder(image, busy, error = '') {
+    let button = placeholders.get(image);
+    if (!button) {
+      button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'reader-image-retry';
+      // Keep placeholder labels out of text offsets used by saved annotations.
+      button.append(document.querySelector('#image-retry-icon').content.firstElementChild.cloneNode(true));
+      if (image.parentElement.matches('p, figure, div') && image.parentElement.childElementCount === 1 && !image.parentElement.textContent.trim()) {
+        button.classList.add('standalone');
+      }
+      button.addEventListener('click', event => {
+        // An image inside a link must retry here instead of opening the link.
+        event.preventDefault();
+        event.stopPropagation();
+        repair(image.dataset.imageKey);
+      });
+      image.before(button);
+      placeholders.set(image, button);
+    }
+    image.hidden = true;
+    button.disabled = busy;
+    const alt = image.alt === '文章图片' ? '' : image.alt;
+    const action = busy ? '正在加载' : '点击加载';
+    button.dataset.label = alt ? `${alt} · ${action}` : `${action}图片`;
+    button.setAttribute('aria-label', alt ? `${action}图片，${alt}` : `${action}图片`);
+    button.title = [alt, error].filter(Boolean).join(' · ');
+  }
+  function observe(image, hash) {
+    placeholders.get(image)?.remove();
+    placeholders.delete(image);
+    image.dataset.assetHash = hash;
+    image.hidden = false;
+    image.classList.add('reader-image-placeholder');
+    observer.observe(image);
+  }
+  async function repair(key) {
+    const group = groups.get(key);
+    if (!isCurrent() || group.busy || group.saved) return;
+    group.busy = true;
+    for (const image of group.images) placeholder(image, true);
+    try {
+      const ref = await repairReaderImage(invoke, itemId, key);
+      if (!isCurrent()) return;
+      if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
+      group.saved = true;
+      markLoaded(key);
+      for (const image of group.images) observe(image, ref.hash);
+    } catch (error) {
+      if (isCurrent()) for (const image of group.images) placeholder(image, false, String(error));
+    } finally {
+      group.busy = false;
+    }
+  }
   async function load(image) {
-    if (!image.isConnected || version !== readerVersion) return;
+    if (!image.isConnected || !isCurrent()) return;
     const hash = image.dataset.assetHash;
     try {
       if (!pending.has(hash)) pending.set(hash, invoke('load_reader_image', { id: itemId, hash }));
       const src = await pending.get(hash);
-      if (image.isConnected && version === readerVersion) {
+      if (image.isConnected && isCurrent()) {
         image.src = src;
-        markLoaded(hash);
+        markLoaded(image.dataset.imageKey);
         image.classList.remove('reader-image-placeholder');
       }
     } catch (error) {
-      if (!image.isConnected || version !== readerVersion) return;
-      const retry = document.createElement('button');
-      retry.type = 'button';
-      retry.textContent = '图片未加载，重试';
-      retry.title = String(error);
-      retry.addEventListener('click', () => { retry.remove(); load(image); }, { once: true });
-      image.after(retry);
+      if (!image.isConnected || !isCurrent()) return;
+      groups.get(image.dataset.imageKey).saved = false;
+      placeholder(image, false, String(error));
     } finally {
       pending.delete(hash);
     }
   }
-  readerImageObserver = new IntersectionObserver((entries, observer) => {
+  const observer = new IntersectionObserver(entries => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       observer.unobserve(entry.target);
       load(entry.target);
     }
   });
+  readerImageObserver = observer;
   for (const image of images) {
-    image.dataset.assetHash = image.getAttribute('src').slice('pagehub-image:'.length);
+    const key = image.getAttribute('src').slice('pagehub-image:'.length);
+    image.dataset.imageKey = key;
     image.removeAttribute('src');
-    image.classList.add('reader-image-placeholder');
     if (!image.alt) image.alt = '文章图片';
-    readerImageObserver.observe(image);
+    if (!groups.has(key)) groups.set(key, { images: [] });
+    groups.get(key).images.push(image);
+    image.hidden = true;
+    image.addEventListener('error', () => {
+      if (!image.isConnected || !isCurrent()) return;
+      groups.get(key).saved = false;
+      placeholder(image, false, '无法显示图片');
+    });
   }
   readerBody.replaceChildren(template.content);
+  ready.then(missing => {
+    if (!isCurrent()) return;
+    const keys = [];
+    for (const [key, group] of groups) {
+      if (key.startsWith('missing-') || missing?.[key]) {
+        keys.push(key);
+        for (const image of group.images) placeholder(image, false);
+      } else {
+        for (const image of group.images) observe(image, key);
+      }
+    }
+    if (retryMissing) return retryOnOpen(keys.slice(0, 128), () => isCurrent() && !readerEditing, repair);
+  });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
 const readerEditor = document.querySelector('#reader-editor');
@@ -1853,12 +1928,12 @@ async function openReader(item, annotation = null) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
     if (version !== readerVersion) return;
-    await showReaderContent(result, item, version, annotation);
+    await showReaderContent(result, item, version, annotation, true);
   } catch (error) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
-async function showReaderContent(result, item, version, annotation = null) {
+async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
   watchReaderImages(null);
   resolvedAnnotations = [];
   currentReaderData = result;
@@ -1903,7 +1978,7 @@ async function showReaderContent(result, item, version, annotation = null) {
   const html = await invoke('render_markdown', { body: result.body, images: result.images || [], url: result.url });
   if (version !== readerVersion) return;
   // 两种正文格式均由 Rust 白名单清理后再插入。
-  renderReaderImages(html, item.id, version);
+  renderReaderImages(html, item.id, version, retryMissing);
   const firstHeading = readerBody.firstElementChild;
   if (item.inspiration?.url) readerBody.querySelector('p')?.replaceWith(inspirationSource(item));
   readerTitle.hidden = !!item.inspiration || repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);

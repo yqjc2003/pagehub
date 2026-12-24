@@ -1,7 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
-import { missingImages, offlineCount, repairImages } from '../../src/image-archive.mjs';
+import { missingImages, offlineCount, repairImages, repairReaderImage, retryOnOpen } from '../../src/image-archive.mjs';
 
 describe('正文图片离线归档', () => {
+  it('自动补图合并相同地址，限制并发，切走时不再启动下一次下载', async () => {
+    const requests: string[] = [];
+    let current = true;
+    const run = retryOnOpen(['a', 'a', 'b', 'c', 'd', 'e'], () => current, async (key: string) => {
+      requests.push(key);
+    });
+    current = false;
+    await run;
+    expect(requests).toEqual(['a', 'b', 'c', 'd']);
+  });
+
+  it('打开文章与点击占位图共用下载，失败后可手动重试', async () => {
+    const invoke = vi.fn().mockRejectedValueOnce('下载失败').mockResolvedValueOnce({ hash: 'ok' });
+    const first = repairReaderImage(invoke, 8, 'missing-key');
+    expect(repairReaderImage(invoke, 8, 'missing-key')).toBe(first);
+    await expect(first).rejects.toBe('下载失败');
+    await expect(repairReaderImage(invoke, 8, 'missing-key')).resolves.toEqual({ hash: 'ok' });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenLastCalledWith('repair_reader_image', { id: 8, key: 'missing-key' });
+  });
+
+  it('批量补图等本文正在下载的单图写入完成后再检查', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const invoke = vi.fn().mockReturnValueOnce(pending).mockResolvedValueOnce({ saved: 2 });
+    const single = repairReaderImage(invoke, 42, 'missing-key');
+    const batch = repairImages([{ id: 42, total: 2, saved: 0 }], invoke, vi.fn(), () => false);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    finish();
+    await Promise.all([single, batch]);
+    expect(invoke).toHaveBeenLastCalledWith('repair_article_images', { id: 42 });
+  });
+
   it('同一文件被多个图片地址引用时，云端补齐一次即可更新全部计数', () => {
     const row = { total: 5, saved: 1, pending_hashes: { one: 2, two: 1 } };
     expect(offlineCount(row, new Set(['one', 'one', 'other']))).toBe(3);

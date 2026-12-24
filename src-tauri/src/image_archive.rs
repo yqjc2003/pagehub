@@ -15,6 +15,10 @@ fn sources(body: &str, url: &str) -> Vec<String> {
     assets::image_sources(&markdown::reading_markdown(body, url))
 }
 
+pub(crate) fn missing_key(source: &str) -> String {
+    format!("missing-{}", image_store::content_hash(source.as_bytes()))
+}
+
 #[derive(Serialize)]
 pub(crate) struct Status {
     id: i64,
@@ -40,8 +44,8 @@ fn status(
         pending_hashes: HashMap::new(),
         failures: BTreeMap::new(),
     };
-    let used: HashSet<_> = urls.into_iter().collect();
-    for image in item.images.iter().filter(|i| used.contains(&i.source)) {
+    let mut unindexed: HashSet<_> = urls.into_iter().collect();
+    for image in item.images.iter().filter(|i| unindexed.remove(&i.source)) {
         let key = (image.hash.clone(), image.size, image.mime.clone());
         if *verified
             .entry(key)
@@ -51,6 +55,9 @@ fn status(
         } else {
             *result.pending_hashes.entry(image.hash.clone()).or_default() += 1;
         }
+    }
+    for source in unindexed {
+        result.pending_hashes.insert(missing_key(&source), 1);
     }
     result
 }
@@ -170,6 +177,90 @@ where
             e
         }
     })
+}
+
+// A reader request names an image in the stored article, never a caller-supplied URL.
+async fn fetch_one<F, Fut>(
+    item: &ReaderItem,
+    key: &str,
+    dir: &Path,
+    fetch: F,
+) -> Result<ImageRef, String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(String, Vec<u8>), String>>,
+{
+    if item.content_type.is_link_only() {
+        return Err("这条收藏没有可修复的正文。".into());
+    }
+    let urls = sources(&item.body, &item.url);
+    let source = if key.starts_with("missing-") {
+        urls.iter().find(|url| missing_key(url) == key)
+    } else {
+        item.images
+            .iter()
+            .find(|i| i.hash == key && urls.contains(&i.source))
+            .map(|i| &i.source)
+    }
+    .ok_or("正文已不再引用这张图片")?;
+    if let Some(image) = item.images.iter().find(|i| i.source == *source) {
+        restore(image, dir, &fetch).await?;
+        return Ok(image.clone());
+    }
+    check_capacity(&item.images, 0)?;
+    let (mime, bytes) = fetch(source.clone()).await?;
+    check_capacity(&item.images, bytes.len())?;
+    image_store::save(dir, source.clone(), mime, &bytes)
+}
+
+fn check_capacity(images: &[ImageRef], added: usize) -> Result<(), String> {
+    if images.len() >= assets::MAX_IMAGES {
+        return Err(format!("超出每篇 {} 张上限", assets::MAX_IMAGES));
+    }
+    if images.iter().map(|i| i.size).sum::<usize>() + added > assets::MAX_TOTAL {
+        return Err(format!("超出每篇 {} MiB 上限", assets::MAX_TOTAL >> 20));
+    }
+    Ok(())
+}
+
+// Other images may have finished concurrently. Merge just this reference
+// and recheck the budget under the write lock, without touching the body.
+fn commit_one(conn: &mut Connection, old: &ReaderItem, image: &ImageRef) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let current = get_reader_item_in_db(&tx, old.id)?;
+    if current.body != old.body
+        || current.url != old.url
+        || current.content_type != old.content_type
+    {
+        return Err("正文已变更，请重新打开文章。".into());
+    }
+    if let Some(existing) = current.images.iter().find(|i| i.source == image.source) {
+        if existing != image {
+            return Err("图片已变更，请重新打开文章。".into());
+        }
+    } else {
+        check_capacity(&current.images, image.size)?;
+        image_store::insert(&tx, old.id, image)?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn repair_reader_image(
+    app: tauri::AppHandle,
+    id: i64,
+    key: String,
+) -> Result<ImageRef, String> {
+    let item = get_reader_item_in_db(&database(&app)?, id)?;
+    let url = item.url.as_str();
+    let image = fetch_one(&item, &key, &data_dir(&app)?, |source| async move {
+        assets::download_source(&source, url).await
+    })
+    .await?;
+    commit_one(&mut database(&app)?, &item, &image)?;
+    Ok(image)
 }
 
 pub(crate) async fn prepare_edit(
@@ -468,6 +559,77 @@ mod tests {
         let current = get_reader_item_in_db(&conn, 1).unwrap();
         assert_eq!(current.images.len(), 2);
         assert_eq!(current.body, old.body);
+    }
+
+    #[test]
+    fn reader_keeps_clickable_positions_without_exposing_remote_sources_to_the_webview() {
+        let key = missing_key("https://example.org/img?a=1&b=2");
+        for input in [
+            "[![示意图](https://example.org/img?a=1&b=2)](https://example.org/docs)\n\n![](https://example.org/img?a=1&b=2)",
+            "<!--pagehub:html-->\n<p><img alt=\"示意图\" src=\"https://example.org/img?a=1&amp;b=2\"><img src=\"https://example.org/img?a=1&amp;b=2\"></p>",
+        ] {
+            let html = markdown::render_refs(input, &[]).unwrap();
+            assert_eq!(html.matches(&format!("pagehub-image:{key}")).count(), 2, "{html}");
+            assert!(html.contains("示意图"));
+            assert!(!html.contains("example.org/img"));
+            assert!(!markdown::render(input, &[]).unwrap().contains("pagehub-image:"));
+        }
+    }
+
+    #[test]
+    fn single_retries_merge_in_parallel_reject_unrelated_sources_and_preserve_edits() {
+        let (dir, mut conn) = fixture("![](first.png) ![](second.png) ![](first.png)");
+        let item = get_reader_item_in_db(&conn, 1).unwrap();
+        let pending = scan(&conn, dir.path(), Some(1)).unwrap();
+        assert_eq!(pending[0].pending_hashes.len(), 2);
+        let download = |source: String| {
+            let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
+            data.extend_from_slice(source.as_bytes());
+            std::future::ready(Ok(("image/png".to_owned(), data)))
+        };
+        assert!(block_on(fetch_one(
+            &item,
+            &missing_key("other.png"),
+            dir.path(),
+            download
+        ))
+        .is_err());
+        let first = block_on(fetch_one(
+            &item,
+            &missing_key("first.png"),
+            dir.path(),
+            download,
+        ))
+        .unwrap();
+        let second = block_on(fetch_one(
+            &item,
+            &missing_key("second.png"),
+            dir.path(),
+            download,
+        ))
+        .unwrap();
+        commit_one(&mut conn, &item, &first).unwrap();
+        commit_one(&mut conn, &item, &second).unwrap();
+        commit_one(&mut conn, &item, &first).unwrap();
+        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        assert_eq!(saved.body, item.body);
+        assert_eq!(saved.images.len(), 2);
+        assert!(scan(&conn, dir.path(), None).unwrap().is_empty());
+        let path = dir
+            .path()
+            .join("assets")
+            .join(&first.hash[..2])
+            .join(&first.hash);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            block_on(fetch_one(&saved, &first.hash, dir.path(), download)).unwrap(),
+            first
+        );
+        assert!(first.cached(dir.path()).is_ok());
+        conn.execute("UPDATE items SET body='新正文' WHERE id=1", [])
+            .unwrap();
+        assert!(commit_one(&mut conn, &item, &first).is_err());
+        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, "新正文");
     }
 
     #[test]
