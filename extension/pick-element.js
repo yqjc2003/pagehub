@@ -128,7 +128,7 @@
     label.className = '';
     label.textContent = message('capturing');
     try {
-      const result = await chrome.runtime.sendMessage({ type: 'capture-element', url, ...data });
+      const result = await (globalThis.browser ?? chrome).runtime.sendMessage({ type: 'capture-element', url, ...data });
       if (result?.ok) label.textContent = result.title;
       else error(result?.title || message('failed'));
     } catch { error(message('unavailable')); }

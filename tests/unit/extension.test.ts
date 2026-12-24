@@ -6,7 +6,17 @@ const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta
 const manifest = JSON.parse(read('extension/manifest.json'));
 const script = read('extension/background.js');
 
-describe('Edge 扩展', () => {
+describe('浏览器扩展', () => {
+  it('Firefox 安装和卸载使用独立的本地通信配置，且只允许上架 ID', () => {
+    const hooks = read('src-tauri/installer-hooks.nsh');
+    const id = read('scripts/pack-extension.ps1').match(/id = '([^']+@[^']+)'/)![1];
+    const host = JSON.parse(hooks.match(/FileWrite \$0 '(.+"allowed_extensions".+)'/)![1]);
+    expect(host.allowed_extensions).toEqual([id]);
+    expect(host.path).toBe('pagehub-native.exe');
+    const key = 'HKCU "Software\\Mozilla\\NativeMessagingHosts\\' + host.name + '"';
+    expect(hooks).toContain('WriteRegStr ' + key + ' "" "$INSTDIR\\pagehub-firefox.json"');
+    expect(hooks).toContain('DeleteRegKey ' + key);
+  });
   it('允许商店版扩展连接桌面收录程序', () => {
     const id = 'phnicdbfpkjcbfgfbgijaaclmfncibdk';
     expect(read('src-tauri/src/main.rs')).toContain(`https://microsoftedge.microsoft.com/addons/detail/${id}`);
@@ -14,7 +24,10 @@ describe('Edge 扩展', () => {
     expect(JSON.parse(host).allowed_origins).toContain(`chrome-extension://${id}/`);
   });
 
-  it.each(['zh_CN', 'en_US'])('在 %s 下解析清单、菜单及收录提示', async (locale) => {
+  it.each([
+    ['zh_CN', 'chrome'], ['en_US', 'chrome'],
+    ['zh_CN', 'browser'], ['en_US', 'browser'],
+  ])('在 %s 下通过 %s 解析清单、菜单及收录提示', async (locale, namespace) => {
     const path = `_locales/${locale}/messages.json`;
     const messages = JSON.parse(read(`extension/${path}`));
     expect(read('src-tauri/build.rs')).toContain(path);
@@ -37,7 +50,7 @@ describe('Edge 扩展', () => {
       contextMenus: { create, onClicked: menuClicked },
       scripting: { executeScript },
     };
-    runInNewContext(script, { chrome, URL, TextEncoder });
+    runInNewContext(script, { [namespace]: chrome, URL, TextEncoder });
     expect(create.mock.calls[0][0].title).toBe(locale === 'zh_CN' ? '收录' : 'Save to PageHub');
     expect(create.mock.calls[1][0]).toMatchObject({
       id: 'capture-element',

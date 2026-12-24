@@ -76,12 +76,18 @@
   FileClose $0
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\tech.sxyicheng.pagehub" "" "$INSTDIR\pagehub-native.json"
   WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\tech.sxyicheng.pagehub" "" "$INSTDIR\pagehub-native.json"
+  FileOpen $0 "$INSTDIR\pagehub-firefox.json" w
+  FileWrite $0 '{"name":"tech.sxyicheng.pagehub","description":"PageHub native capture","path":"pagehub-native.exe","type":"stdio","allowed_extensions":["pagehub@sxyicheng.tech"]}'
+  FileClose $0
+  WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\tech.sxyicheng.pagehub" "" "$INSTDIR\pagehub-firefox.json"
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\tech.sxyicheng.pagehub"
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\tech.sxyicheng.pagehub"
   Delete "$INSTDIR\pagehub-native.json"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\tech.sxyicheng.pagehub"
+  Delete "$INSTDIR\pagehub-firefox.json"
   Delete "$INSTDIR\pagehub-native.exe"
   Delete "$INSTDIR\pagehub-mcp.exe"
   Delete "$INSTDIR\pagehub-native.exe.old.*"
