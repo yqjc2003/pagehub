@@ -125,7 +125,8 @@ fn extension_origin(origin: &str) -> bool {
     // Keep in sync with the extensions registered by installer-hooks.nsh.
     matches!(
         origin,
-        "chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk"
+        "chrome-extension://kdifiohjoggipnfbbhkhlkdkomaekajj"
+            | "chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk"
             | "chrome-extension://mfhkgglnbedlpdbiffbbcoohhfmnmplm"
             | "chrome-extension://iekaipglnbnepjhmjlaloagidmhnlgoe"
     )
@@ -1017,6 +1018,13 @@ mod tests {
         headers.insert(
             "origin",
             "chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk"
+                .parse()
+                .unwrap(),
+        );
+        assert!(local_request_valid(&headers));
+        headers.insert(
+            "origin",
+            "chrome-extension://kdifiohjoggipnfbbhkhlkdkomaekajj"
                 .parse()
                 .unwrap(),
         );

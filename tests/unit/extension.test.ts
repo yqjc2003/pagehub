@@ -22,6 +22,7 @@ describe('浏览器扩展', () => {
     expect(read('src-tauri/src/main.rs')).toContain(`https://microsoftedge.microsoft.com/addons/detail/${id}`);
     const host = read('src-tauri/installer-hooks.nsh').match(/FileWrite \$0 '(.+)'/)![1];
     expect(JSON.parse(host).allowed_origins).toContain(`chrome-extension://${id}/`);
+    expect(JSON.parse(host).allowed_origins).toContain('chrome-extension://kdifiohjoggipnfbbhkhlkdkomaekajj/');
   });
 
   it.each([

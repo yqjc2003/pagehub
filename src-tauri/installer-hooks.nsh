@@ -72,7 +72,7 @@
   !insertmacro InstallPageHubHelper "pagehub-native.exe"
   !insertmacro InstallPageHubHelper "pagehub-mcp.exe"
   FileOpen $0 "$INSTDIR\pagehub-native.json" w
-  FileWrite $0 '{"name":"tech.sxyicheng.pagehub","description":"PageHub native capture","path":"pagehub-native.exe","type":"stdio","allowed_origins":["chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk/","chrome-extension://mfhkgglnbedlpdbiffbbcoohhfmnmplm/","chrome-extension://iekaipglnbnepjhmjlaloagidmhnlgoe/"]}'
+  FileWrite $0 '{"name":"tech.sxyicheng.pagehub","description":"PageHub native capture","path":"pagehub-native.exe","type":"stdio","allowed_origins":["chrome-extension://kdifiohjoggipnfbbhkhlkdkomaekajj/","chrome-extension://phnicdbfpkjcbfgfbgijaaclmfncibdk/","chrome-extension://mfhkgglnbedlpdbiffbbcoohhfmnmplm/","chrome-extension://iekaipglnbnepjhmjlaloagidmhnlgoe/"]}'
   FileClose $0
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\tech.sxyicheng.pagehub" "" "$INSTDIR\pagehub-native.json"
   WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\tech.sxyicheng.pagehub" "" "$INSTDIR\pagehub-native.json"
