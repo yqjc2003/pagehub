@@ -31,12 +31,12 @@ pub async fn publish(work: impl std::future::Future<Output = bool>) -> &'static 
 }
 
 pub struct Cut {
-    location: String,
-    device: String,
+    pub(super) location: String,
+    pub(super) device: String,
     clock: i64,
     baseline: i64,
     sequence: i64,
-    previous: Option<(i64, i64)>,
+    pub(super) previous: Option<(i64, i64)>,
 }
 
 impl Cut {
@@ -94,7 +94,7 @@ struct Packet {
 
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-enum Operation {
+pub(super) enum Operation {
     Delete,
     Put,
     Patch,
@@ -102,11 +102,11 @@ enum Operation {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
-    kind: String,
-    key: String,
-    op: Operation,
-    data: Map<String, Value>,
+pub(super) struct Change {
+    pub kind: String,
+    pub key: String,
+    pub op: Operation,
+    pub data: Map<String, Value>,
 }
 
 // The path is derived solely from a validated snapshot fingerprint, never from a remote path.
@@ -118,7 +118,7 @@ pub(crate) use crate::image_store::content_hash as hash;
 
 // Compare logical data, ignoring SQLite page layout and disposable search revisions.
 // Both inputs are sanitized snapshots, so device-local AI settings never participate.
-fn fingerprint(db: &Connection) -> Result<String> {
+pub(super) fn fingerprint(db: &Connection) -> Result<String> {
     let mut digest = Context::new(&SHA256);
     for (table, order) in [
         ("items", "id"),
@@ -158,7 +158,7 @@ fn fingerprint(db: &Connection) -> Result<String> {
         .collect())
 }
 
-fn schema(kind: &str) -> Result<(&'static str, String, Vec<&'static str>)> {
+pub(super) fn schema(kind: &str) -> Result<(&'static str, String, Vec<&'static str>)> {
     let &(table, _, _, fields) = TRACKED
         .iter()
         .find(|e| e.1 == kind)
@@ -308,15 +308,12 @@ pub fn outgoing(
 }
 
 pub fn eligible(plan: &SyncPlan, mode: &str, local: i64, remote: i64) -> bool {
-    mode != "push"
-        && plan.replica.is_none()
-        && plan.resolution.is_none()
-        && plan.base == Some(local)
-        && remote > local
+    plan.delta_base(mode, local)
+        .is_some_and(|base| remote > base)
 }
 
 // Only local allowlisted identifiers enter SQL. Keys and values always use bound parameters.
-fn apply(db: &Connection, change: &Change) -> Result<()> {
+pub(super) fn apply(db: &Connection, change: &Change) -> Result<()> {
     let (table, _, fields) = schema(&change.kind)?;
     if change.op == Operation::Delete {
         return Ok(());
@@ -361,6 +358,33 @@ fn apply(db: &Connection, change: &Change) -> Result<()> {
     if db.execute(&sql, rusqlite::params_from_iter(values))? != 1 {
         return Err("missing base".into());
     }
+    Ok(())
+}
+
+// Reconstruct the cloud side from the common snapshot, never by applying
+// remote changes over uncommitted local edits. Only Merge may consume it.
+pub fn stage_incoming(
+    plan: &mut SyncPlan,
+    live: &Connection,
+    path: &Path,
+    bytes: &[u8],
+    local: i64,
+    remote: i64,
+    hash: &str,
+) -> Result<()> {
+    if plan.base == Some(local) {
+        return stage(live, path, bytes, local, remote, hash);
+    }
+    let base = plan.base.ok_or("missing ancestor")?;
+    let connection = Connection::open_with_flags(
+        plan.ancestor.as_ref().ok_or("missing cache")?,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    if crate::collection_clock(&connection)? != base || local <= base || remote <= base {
+        return Err("invalid base".into());
+    }
+    stage(&connection, path, bytes, base, remote, hash)?;
+    plan.staged_hash = Some(hash.into());
     Ok(())
 }
 

@@ -11,9 +11,14 @@ pub fn cloud_editing(editing: bool) {
     EDITING.store(editing, Ordering::SeqCst);
 }
 
+pub fn check_idle() -> Result<(), String> {
+    if EDITING.load(Ordering::SeqCst) {return Err(LOCAL_CHANGED.into())}
+    Ok(())
+}
+
 pub fn check_restore(observer: &rusqlite::Connection, version: i64) -> Result<(), String> {
-    if EDITING.load(Ordering::SeqCst)
-        || crate::database_version(observer).map_err(|e| e.to_string())? != version
+    check_idle()?;
+    if crate::database_version(observer).map_err(|e| e.to_string())? != version
     {
         return Err(LOCAL_CHANGED.into());
     }
@@ -37,6 +42,11 @@ pub struct Resolution {
 #[derive(Default)]
 pub struct SyncPlan {
     pub cut: Option<crate::sync_delta::Cut>,
+    pub ancestor: Option<std::path::PathBuf>,
+    pub merged: Option<(i64,String)>,
+    pub publishing: Option<String>,
+    pub staged_hash: Option<String>,
+    pub conflict_reason: Option<String>,
     pub replica: Option<i64>,
     pub started: Option<i64>,
     pub base: Option<i64>,
@@ -54,6 +64,26 @@ impl SyncPlan {
         }
     }
 
+    // Two different machines can make edits in the same millisecond.
+    pub fn both_changed(&self, local: i64, remote: i64, mode: &str) -> bool {
+        self.replica.is_none() && mode == "bidirectional"
+            && self.base.is_some_and(|base| local > base && remote > base)
+    }
+
+    pub fn delta_base(&self, mode:&str, local:i64) -> Option<i64> {
+        if mode=="push" || self.replica.is_some() || self.resolution.is_some() || self.publishing.is_some() {
+            return None;
+        }
+        self.base.filter(|base| *base==local || (mode=="bidirectional" && self.ancestor.is_some() && !self.startup && *base<local))
+    }
+
+    pub fn verify_publish(&self, path:&std::path::Path) -> Result<(),String> {
+        if let Some(expected)=&self.publishing {
+            if crate::sync_merge::file_hash(path)?!=*expected {return Err(LOCAL_CHANGED.into())}
+        }
+        Ok(())
+    }
+
     pub fn decision(
         &mut self,
         local: i64,
@@ -68,10 +98,13 @@ impl SyncPlan {
         {
             return Err(LOCAL_CHANGED.into());
         }
+        if self.publishing.is_some() && (self.base!=remote || remote.is_none_or(|t| t>=local)) {
+            return Err(LOCAL_CHANGED.into());
+        }
         let mut action = decide(local, remote, remote.is_some())?;
         // A first sync between two populated libraries has no common ancestor.
         // A replica, by contrast, is a one-way backup and never restores locally.
-        if let Some(remote) = remote.filter(|&t| self.replica.is_none() && t != local) {
+        if let Some(remote) = remote.filter(|&t| self.replica.is_none() && (t != local || self.both_changed(local,t,mode))) {
             let versions = Conflict {
                 local,
                 remote,
@@ -89,6 +122,14 @@ impl SyncPlan {
                         } else {
                             SyncDecision::Download
                         };
+                    }
+                    None if self.both_changed(local,remote,mode) && self.ancestor.is_some() && !legacy => {
+                        if self.startup {
+                            self.pending = true;
+                            return Ok(None);
+                        }
+                        self.conflict = Some(versions);
+                        return Ok(Some(SyncDecision::Merge));
                     }
                     _ => {
                         self.conflict = Some(versions);
@@ -127,7 +168,7 @@ pub fn snapshot_clock(time: i64, size: u64, digest: ring::digest::Digest) -> ser
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SyncDecision { Upload, Download, Unchanged }
+pub(crate) enum SyncDecision { Upload, Download, Merge, Unchanged }
 
 /// Timestamps are UTC milliseconds. A missing cloud file is distinct from a
 /// missing timestamp on an existing file: the latter must stop synchronization.

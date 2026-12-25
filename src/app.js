@@ -322,9 +322,9 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
       scheduler.cancel();
       cloudConflict = { id: primary.id, versions: report.conflict };
       const { local, remote, base } = report.conflict;
-      const reason = base == null ? '没有共同的同步记录' : '两端版本出现分歧';
+      const reason = report.conflict_reason || (base == null ? '没有共同的同步记录' : '缺少可验证的共同快照，或版本出现回退');
       const date = ms => new Date(ms).toLocaleString();
-      cloudEl('conflict-detail').textContent = `${primary.name} 与本地版本不同，${reason}。本地更新时间为 ${date(local)}，云端为 ${date(remote)}。请选择要保留的整份资料库，文章不会自动合并。`;
+      cloudEl('conflict-detail').textContent = `${primary.name} 与本地版本不同，${reason}。本地更新时间为 ${date(local)}，云端为 ${date(remote)}。本次未合并。选择后将用所选版本替换另一端的整份资料库。`;
       cloudEl('conflict-local').hidden = primary.mode === 'pull';
       cloudEl('conflict-cloud').hidden = primary.mode === 'push';
       cloudEl('cloud-conflict').hidden = false;

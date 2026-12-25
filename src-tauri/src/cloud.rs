@@ -294,6 +294,13 @@ async fn sync(
     plan.cut = crate::database(app)
         .ok()
         .and_then(|db| crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok());
+    if mode == "bidirectional" && plan.resolution.is_none() && plan.publishing.is_none() {
+        let dir = crate::data_dir(app)?;
+        plan.ancestor = plan
+            .cut
+            .as_ref()
+            .and_then(|cut| crate::sync_merge::ancestor(&dir, cut));
+    }
     let result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
@@ -309,11 +316,23 @@ async fn sync(
         )
         .await
     };
+    if plan.merged.is_some() {
+        // The remote version was integrated, but a newer local version still needs publishing.
+        return result;
+    }
     if let Ok((_, Some(time))) = &result {
         // Reopen after a restore to let the journal establish the new baseline.
         if let Ok(db) = crate::database(app) {
             if let Some(cut) = plan.cut.as_ref() {
-                let _ = cut.acknowledge(&db, *time);
+                if cut.acknowledge(&db, *time).is_ok()
+                    && plan.replica.is_none()
+                    && mode == "bidirectional"
+                {
+                    if let Ok(dir) = crate::data_dir(app) {
+                        // The cache is optional. Its absence must never break snapshot sync.
+                        let _ = crate::sync_merge::remember(&dir, &db, cut, *time);
+                    }
+                }
             }
         }
     }
@@ -341,6 +360,7 @@ pub struct Report {
     pending: bool,
     restored: bool,
     conflict: Option<Conflict>,
+    conflict_reason: Option<String>,
 }
 
 #[tauri::command]
@@ -373,7 +393,7 @@ pub async fn cloud_sync(
         resolution,
         ..Default::default()
     };
-    let (msg, time) = match sync(&app, primary, &local_storage, &mut plan).await {
+    let (msg, mut time) = match sync(&app, primary, &local_storage, &mut plan).await {
         Err(e) if e == LOCAL_CHANGED => {
             return Ok(Report {
                 pending: true,
@@ -384,11 +404,43 @@ pub async fn cloud_sync(
         Ok(result) => result,
     };
     report.conflict = plan.conflict;
+    report.conflict_reason = plan.conflict_reason;
     report.pending = plan.pending;
     if report.conflict.is_some() || report.pending {
         return Ok(report);
     }
     report.messages.push(format!("{}：{msg}", primary.name));
+    if let Some((clock, hash)) = plan.merged {
+        let remote = time.ok_or("合并缺少云端版本")?;
+        report.restored = true;
+        // Keep the previous common base until publication is confirmed.
+        // A failed upload must retry reconciliation against the actual remote.
+        let mut publish = SyncPlan {
+            started: Some(clock),
+            base: Some(remote),
+            publishing: Some(hash),
+            ..Default::default()
+        };
+        let mut current = primary.clone();
+        current.synced_ms = Some(remote);
+        match sync(&app, &current, &local_storage, &mut publish).await {
+            Ok((msg, Some(sent))) if sent == clock => {
+                report.messages.push(format!("{}：{msg}", primary.name));
+                time = Some(sent);
+            }
+            other => {
+                report.pending = true;
+                let reason = match other {
+                    Err(e) if e != LOCAL_CHANGED => e,
+                    _ => "同步期间版本发生变化".into(),
+                };
+                report
+                    .messages
+                    .push(format!("合并结果已保存在本机，尚未上传。{reason}"));
+                return Ok(report);
+            }
+        }
+    }
     if let Some(time) = time {
         record_sync(&dir, primary, time).await?;
         report.synced = Some(time);
@@ -613,6 +665,124 @@ mod tests {
             server.abort();
         });
     }
+    #[test]
+    fn webdav_merge_checks_remote_again_before_publishing_and_preserves_both_devices() {
+        use crate::sync_delta::{tests::open, Cut};
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let writer = open(a.path());
+            writer
+                .execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let base = crate::collection_clock(&writer).unwrap();
+            let sync = async |dir: &Path, plan: &mut SyncPlan| {
+                crate::webdav::sync_location(
+                    dir,
+                    config.clone(),
+                    plan,
+                    || Ok(open(dir)),
+                    |_| Ok(()),
+                )
+                .await
+            };
+            sync(a.path(), &mut SyncPlan::default()).await.unwrap();
+            let cut = Cut::capture(&writer, "main", None).unwrap();
+            cut.acknowledge(&writer, base).unwrap();
+            sync(b.path(), &mut SyncPlan::default()).await.unwrap();
+            let receiver = open(b.path());
+            let first = Cut::capture(&receiver, "main", None).unwrap();
+            first.acknowledge(&receiver, base).unwrap();
+            crate::sync_merge::remember(b.path(), &receiver, &first, base).unwrap();
+            writer.execute_batch("UPDATE items SET liked=1").unwrap();
+            let mut push = SyncPlan {
+                base: Some(base),
+                cut: Some(Cut::capture(&writer, "main", Some(base)).unwrap()),
+                ..Default::default()
+            };
+            let remote = sync(a.path(), &mut push).await.unwrap().1.unwrap();
+            receiver
+                .execute_batch("UPDATE items SET title='on b'")
+                .unwrap();
+            let local = crate::collection_clock(&receiver).unwrap();
+            let plan = || {
+                let cut = Cut::capture(&receiver, "main", Some(base)).unwrap();
+                SyncPlan {
+                    base: Some(base),
+                    started: Some(local),
+                    ancestor: crate::sync_merge::ancestor(b.path(), &cut),
+                    cut: Some(cut),
+                    ..Default::default()
+                }
+            };
+            let mut startup = plan();
+            startup.startup = true;
+            assert_eq!(sync(b.path(), &mut startup).await.unwrap().1, None);
+            assert!(startup.pending && startup.conflict.is_none());
+            let mut merge = plan();
+            assert_eq!(sync(b.path(), &mut merge).await.unwrap().1, Some(remote));
+            assert!(
+                merge.staged_hash.is_some(),
+                "expected the delta to be replayed on the common snapshot"
+            );
+            let (clock, hash) = merge.merged.unwrap();
+            assert!(clock > local && clock > remote);
+            let mut send = SyncPlan {
+                started: Some(clock),
+                base: Some(remote),
+                publishing: Some(hash),
+                ..Default::default()
+            };
+            let path = "/app/pagehub/pagehub.db";
+            let original = files.lock().unwrap()[path].clone();
+            // A third writer replaces the remote with a different DB at the same millisecond.
+            let changed = b.path().join("third.db");
+            fs::write(&changed, &original).unwrap();
+            rusqlite::Connection::open(&changed)
+                .unwrap()
+                .execute_batch("INSERT INTO settings VALUES('test','changed')")
+                .unwrap();
+            let third = Bytes::from(fs::read(&changed).unwrap());
+            files.lock().unwrap().insert(path.into(), third.clone());
+            assert_eq!(sync(b.path(), &mut send).await.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(files.lock().unwrap()[path], third);
+            files.lock().unwrap().insert(path.into(), original);
+            assert_eq!(sync(b.path(), &mut send).await.unwrap().1, Some(clock));
+            sync(
+                a.path(),
+                &mut SyncPlan {
+                    base: Some(remote),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            for dir in [a.path(), b.path()] {
+                let db = open(dir);
+                assert_eq!(crate::collection_clock(&db).unwrap(), clock);
+                assert_eq!(
+                    db.query_row("SELECT title FROM items WHERE liked=1", [], |r| r
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    "on b"
+                );
+                assert!(db.prepare("SELECT * FROM merge_origin").is_err());
+            }
+            server.abort();
+        });
+    }
+
     #[test]
     fn replicas_can_restore_and_continue_without_original() {
         tauri::async_runtime::block_on(async {

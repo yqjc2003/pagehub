@@ -521,13 +521,24 @@ async fn sync_location(
         })
         .await;
         let staged = packet.and_then(|(time, hash, bytes)| {
-            crate::sync_delta::stage(&observer, &remote_path, &bytes, local, time, hash).ok()?;
+            crate::sync_delta::stage_incoming(
+                plan,
+                &observer,
+                &remote_path,
+                &bytes,
+                local,
+                time,
+                hash,
+            )
+            .ok()?;
             Some(time)
         });
         if staged.is_some() {
             incremental = true;
             staged
-        } else if cached.is_some_and(|v| v["updated_ms"] == local) {
+        } else if cached.is_some_and(|v| v["updated_ms"] == local)
+            && !plan.both_changed(local, local, mode)
+        {
             Some(local)
         } else {
             progress("正在下载并校验 OneDrive 数据库");
@@ -549,7 +560,8 @@ async fn sync_location(
     if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
         return Err(LOCAL_CHANGED.into());
     }
-    match plan.decision(local, remote, mode, false)? {
+    let decision = plan.decision(local, remote, mode, false)?;
+    match decision {
         None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(), None)),
         Some(SyncDecision::Unchanged) if plan.startup => {
             Ok(("本地与 OneDrive 已是最新".into(), Some(local)))
@@ -570,6 +582,7 @@ async fn sync_location(
             Ok(("本地与 OneDrive 已是最新".into(), Some(local)))
         }
         Some(SyncDecision::Upload) => {
+            plan.verify_publish(&remote_path)?;
             crate::local_backup::snapshot(&observer, &local_path)?;
             if crate::local_backup::snapshot_time(&local_path)? != local {
                 return Err(LOCAL_CHANGED.into());
@@ -621,6 +634,11 @@ async fn sync_location(
                 );
             }
             Ok((message, Some(local)))
+        }
+        Some(SyncDecision::Merge) => {
+            drive.check(DB, file.as_ref()).await?;
+            drive.check(CLOCK, record.as_ref()).await?;
+            crate::sync_merge::merge(dir, plan, &observer, version, database()?, &remote_path)
         }
         Some(SyncDecision::Download) => {
             progress("正在备份并还原本地数据库");

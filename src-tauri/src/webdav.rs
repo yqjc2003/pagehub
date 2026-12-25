@@ -208,9 +208,7 @@ enum QuickCheck {
 async fn try_delta(client: &reqwest::Client, config: &Config, url: &url::Url,
     plan: &crate::sync_decision::SyncPlan, local: i64,
 ) -> Option<QuickCheck> {
-    if plan.base != Some(local) || plan.replica.is_some() || config.mode=="push" || plan.resolution.is_some() {
-        return None;
-    }
+    let base=plan.delta_base(&config.mode,local)?;
     let data=read_small(client,config,url.join("pagehub.sync.json").ok()?,65536).await?;
     let clock:serde_json::Value=serde_json::from_slice(&data).ok()?;
     let tag=clock["etag"].as_str()?;
@@ -218,7 +216,7 @@ async fn try_delta(client: &reqwest::Client, config: &Config, url: &url::Url,
     let hash=clock["database_sha256"].as_str()?;
     let size=clock["database_size"].as_u64()?;
     let unchanged = plan.startup && time==local;
-    if clock["version"]!=2 || (!unchanged && time<=local) || !tag.starts_with('"') || !tag.ends_with('"') ||
+    if clock["version"]!=2 || (!unchanged && time<=base) || !tag.starts_with('"') || !tag.ends_with('"') ||
         size==0 || size>512*1024*1024 {return None;}
     let remote=client.head(url.clone()).basic_auth(&config.username,Some(&config.password))
         .header(reqwest::header::IF_MATCH,tag).send().await.ok()?;
@@ -260,7 +258,7 @@ pub(super) async fn sync_location(
                 return Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)));
             }
             Some(QuickCheck::Delta{time,tag,hash,packet}) => {
-                crate::sync_delta::stage(&observer,&remote_path,&packet,local_time,time,&hash).ok().map(|_|(time,tag))
+                crate::sync_delta::stage_incoming(plan,&observer,&remote_path,&packet,local_time,time,&hash).ok().map(|_|(time,tag))
             }
             None => None,
         };
@@ -294,7 +292,8 @@ pub(super) async fn sync_location(
             let db = rusqlite::Connection::open_with_flags(&remote_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
             crate::image_store::legacy(&db)?
         } else { false };
-        match plan.decision(local_time, remote_time, &config.mode, legacy || old_name)? {
+        let decision=plan.decision(local_time, remote_time, &config.mode, legacy || old_name)?;
+        match decision {
             Some(crate::sync_decision::SyncDecision::Unchanged) if plan.startup => Ok(("本地与 WebDAV 已是最新".into(),Some(local_time))),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if config.mode != "pull" {
@@ -305,6 +304,7 @@ pub(super) async fn sync_location(
                 Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
+                plan.verify_publish(&remote_path)?;
                 crate::local_backup::snapshot(&observer, &local_path)?;
                 if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if plan.replica.is_none() { backup_local(Some(&local_path))?; }
@@ -339,11 +339,14 @@ pub(super) async fn sync_location(
                 Ok((message,Some(local_time)))
             },
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
-            Some(crate::sync_decision::SyncDecision::Download) => {
+            Some(crate::sync_decision::SyncDecision::Download | crate::sync_decision::SyncDecision::Merge) => {
                 if old_name && client.head(url).basic_auth(&config.username, Some(&config.password)).send().await.map_err(network_error)?.status() != reqwest::StatusCode::NOT_FOUND { return Err("云端已出现 PageHub 备份，请重试".into()); }
                 let check = if incremental { client.head(source) } else { client.get(source) }.basic_auth(&config.username, Some(&config.password)).header(reqwest::header::IF_MATCH, etag.as_ref().unwrap()).send().await.map_err(|_| "无法确认云端数据")?;
 
                 if !check.status().is_success() || check.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != etag.as_deref() { return Err("云端数据已变化，请重试".into()); }
+                if decision==Some(crate::sync_decision::SyncDecision::Merge) {
+                    return crate::sync_merge::merge(dir,plan,&observer,version,database()?,&remote_path);
+                }
                 backup_local(None)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let staged = crate::image_store::prepare_restore(&remote_path,&dir)?;

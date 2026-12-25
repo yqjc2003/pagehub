@@ -607,7 +607,8 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
-        match plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name)? {
+        let decision=plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name)?;
+        match decision {
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if plan.replica.is_some() {
@@ -618,6 +619,15 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 Ok(("本地与云端已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
+                if let Some(hash)=&plan.publishing {
+                    let matches=if let Some(expected)=remote_hash.as_ref() {
+                        hash==expected
+                    } else {
+                        let file=remote.as_ref().ok_or("云端数据库不存在")?;
+                        crate::sync_delta::hash(&download_cloud(&download_client,&token,file,None).await?)==*hash
+                    };
+                    if !matches {return Err(crate::sync_decision::LOCAL_CHANGED.into())}
+                }
                 report_progress(&app, "正在准备数据库快照", None);
                 crate::local_backup::snapshot(&observer, &local)?;
                 if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
@@ -637,7 +647,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 }
                 Ok((message,Some(local_time)))
             }
-            Some(crate::sync_decision::SyncDecision::Download) => {
+            Some(crate::sync_decision::SyncDecision::Download | crate::sync_decision::SyncDecision::Merge) => {
                 let file = remote.as_ref().ok_or("云端数据库不存在")?;
                 let packet = crate::sync_delta::optional(async {
                     let time = remote_time?;
@@ -651,7 +661,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     Some((time,hash,data))
                 }).await;
                 let incremental = packet.is_some_and(|(time,hash,data)| {
-                    crate::sync_delta::stage(&observer,&temp,&data,local_time,time,hash).is_ok()
+                    crate::sync_delta::stage_incoming(plan,&observer,&temp,&data,local_time,time,hash).is_ok()
                 });
                 if !incremental {
                     let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
@@ -663,6 +673,9 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 }
                 if Some(snapshot_time(&temp)?) != remote_time { return Err("云端数据库与更新时间不匹配，已停止同步".into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
+                if decision==Some(crate::sync_decision::SyncDecision::Merge) {
+                    return crate::sync_merge::merge(&dir,plan,&observer,version,crate::database(&app)?,&temp);
+                }
                 report_progress(&app, "正在备份并还原本地数据库", None);
                 crate::save_sync_backup(&app, &local_storage, None)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
