@@ -165,22 +165,19 @@ pub async fn validate(config:&mut Config, old:Option<&Config>)->Result<(),String
     probe(&client(config)?,config).await
 }
 
-// The database clock remains authoritative for older servers and interrupted writes.
+// Only the writer whose checkpoint matches the seal may clear a live batch.
 async fn publish_clock(client:&reqwest::Client,config:&Config,db:&url::Url,time:i64,bytes:&[u8],etag:Option<&str>)->Result<(),String>{
     let url=db.join("pagehub.sync.json").map_err(|e|e.to_string())?;
     let mut value=crate::sync_decision::snapshot_clock(time, bytes.len() as u64, ring::digest::digest(&ring::digest::SHA256, bytes));
     if let Some(tag)=etag.filter(|tag|!tag.starts_with("W/")) {value["etag"]=tag.into();}
-    let auth=|r:reqwest::RequestBuilder|r.basic_auth(&config.username,Some(&config.password));
-    let old=auth(client.get(url.clone())).send().await.map_err(network_error)?;
-    let mut put=auth(client.put(url));
-    if old.status().is_success(){
-        let tag=old.headers().get(reqwest::header::ETAG).cloned();
-        if old.content_length().is_some_and(|n|n<=65536) && old.json::<serde_json::Value>().await.ok().as_ref()==Some(&value){return Ok(());}
-        let tag=tag.filter(|v|!v.as_bytes().starts_with(b"W/")).ok_or("同步记录缺少强 ETag")?;
-        put=put.header(reqwest::header::IF_MATCH,tag);
-    }else if old.status()==reqwest::StatusCode::NOT_FOUND{
-        put=put.header(reqwest::header::IF_NONE_MATCH,"*");
-    }else{return Err(status_error(old.status()));}
+    let mut put=client.put(url).basic_auth(&config.username,Some(&config.password));
+    if let Some((old,tag))=read_record(client,config,db).await? {
+        if old==value {return Ok(())}
+        if crate::sync_batch::Batch::parse(&old)?.is_some() && old["checkpoint_pending"]!=value["database_sha256"] {
+            return Err("同步记录已变化，请重新同步".into())
+        }
+        put=put.header(reqwest::header::IF_MATCH,tag.ok_or("同步记录缺少强 ETag")?);
+    } else {put=put.header(reqwest::header::IF_NONE_MATCH,"*");}
     let response=put.json(&value).send().await.map_err(network_error)?;
     if !response.status().is_success(){return Err(status_error(response.status()));}
     Ok(())
@@ -198,6 +195,38 @@ async fn read_small(client: &reqwest::Client, config: &Config, url: url::Url, ma
     Some(bytes)
 }
 
+type Record=(serde_json::Value,Option<String>);
+async fn read_record(client:&reqwest::Client,config:&Config,url:&url::Url)->Result<Option<Record>,String>{
+    let mut response=client.get(url.join("pagehub.sync.json").map_err(|e|e.to_string())?)
+        .basic_auth(&config.username,Some(&config.password)).send().await.map_err(network_error)?;
+    if response.status()==reqwest::StatusCode::NOT_FOUND {return Ok(None)}
+    if !response.status().is_success(){return Err(status_error(response.status()))}
+    let etag=response.headers().get(reqwest::header::ETAG).and_then(|v|v.to_str().ok()).filter(|s|s.starts_with('"')).map(str::to_owned);
+    let mut bytes=Vec::new();
+    while let Some(part)=response.chunk().await.map_err(network_error)? {
+        if bytes.len()+part.len()>65536{return Err(crate::sync_batch::INVALID.into())}
+        bytes.extend_from_slice(&part);
+    }
+    let value=serde_json::from_slice(&bytes).map_err(|_|crate::sync_batch::INVALID)?;
+    Ok(Some((value,etag)))
+}
+
+async fn replace_record(client:&reqwest::Client,config:&Config,url:&url::Url,tag:&str,next:&serde_json::Value)->Result<(),String>{
+    let put=client.put(url.join("pagehub.sync.json").map_err(|e|e.to_string())?)
+        .basic_auth(&config.username,Some(&config.password))
+        .header(reqwest::header::IF_MATCH,tag).json(next).send().await.map_err(network_error)?;
+    if !put.status().is_success(){return Err(status_error(put.status()))}
+    Ok(())
+}
+
+async fn bound(client:&reqwest::Client,config:&Config,url:&url::Url,clock:&serde_json::Value)->bool {
+    let Some(tag)=clock["etag"].as_str().filter(|t|t.starts_with('"')) else{return false};
+    let Ok(head)=client.head(url.clone()).basic_auth(&config.username,Some(&config.password))
+        .header(reqwest::header::IF_MATCH,tag).send().await else{return false};
+    head.status().is_success() && head.headers().get(reqwest::header::ETAG).and_then(|v|v.to_str().ok())==Some(tag)
+        && head.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|v|v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n|n>0 && n<=512*1024*1024 && clock["database_size"]==n)
+}
+
 enum QuickCheck {
     Unchanged,
     Delta { time:i64, tag:String, hash:String, packet:Vec<u8> },
@@ -206,11 +235,10 @@ enum QuickCheck {
 // Legacy clocks have no ETag. For them, and for any incomplete publication,
 // continue to use the existing GET-and-validate path.
 async fn try_delta(client: &reqwest::Client, config: &Config, url: &url::Url,
-    plan: &crate::sync_decision::SyncPlan, local: i64,
+    plan: &crate::sync_decision::SyncPlan, local: i64, record:Option<&Record>,
 ) -> Option<QuickCheck> {
     let base=plan.delta_base(&config.mode,local)?;
-    let data=read_small(client,config,url.join("pagehub.sync.json").ok()?,65536).await?;
-    let clock:serde_json::Value=serde_json::from_slice(&data).ok()?;
+    let clock=&record?.0;
     let tag=clock["etag"].as_str()?;
     let time=clock["updated_ms"].as_i64()?;
     let hash=clock["database_sha256"].as_str()?;
@@ -250,7 +278,42 @@ pub(super) async fn sync_location(
         let observer = database()?;
         let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
-        let delta = match crate::sync_delta::optional(try_delta(&client,&config,&url,plan,local_time)).await {
+        let record=read_record(&client,&config,&url).await?;
+        let mut batch=record.as_ref().map(|(v,_)|crate::sync_batch::Batch::parse(v)).transpose()?.flatten();
+        let mut repaired=None;
+        let mut staged=None;
+        if let Some((value,tag))=&record {
+            let candidate=crate::sync_batch::candidate(plan,&config.mode,local_time,value,batch.as_ref());
+            if batch.is_some() || (candidate && tag.is_some()) {
+                if bound(&client,&config,&url,value).await {
+                    if candidate && tag.is_some() {
+                        let work=tempfile::tempdir_in(dir).map_err(|e|e.to_string())?;
+                        let fast=work.path().join("fast.db");
+                        crate::local_backup::snapshot(&observer,&fast)?;
+                        if let Some(next)=crate::sync_batch::prepare(&observer,plan,&fast,value) {
+                            backup_local(Some(&fast))?;
+                            upload_images(dir,&client,&config,&fast).await?;
+                            if !bound(&client,&config,&url,value).await {return Err("云端数据库已变化，请重试".into())}
+                            replace_record(&client,&config,&url,tag.as_deref().unwrap(),&next).await?;
+                            return Ok(("已增量上传到 WebDAV".into(),Some(local_time)));
+                        }
+                    }
+                    if let Some(active)=batch.as_ref() {
+                        if active.time==local_time && !plan.both_changed(local_time,local_time,&config.mode) &&
+                            (!plan.compact(batch.as_ref()) || config.mode=="pull") {
+                            if plan.started.is_some_and(|t|t!=local_time) || crate::collection_clock(&observer)?!=local_time {return Err(crate::sync_decision::LOCAL_CHANGED.into())}
+                            return Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)));
+                        }
+                        if active.from_local(plan,&config.mode,&observer,&remote_path,local_time).is_ok() {
+                            staged=Some((active.time,value["etag"].as_str().unwrap().to_owned()));
+                        }
+                    }
+                }
+                // HEAD is an optimization. On failure verify the actual GET
+                // against the old checkpoint or the sealed replacement below.
+            }
+        }
+        let delta = if staged.is_some(){staged} else {match crate::sync_delta::optional(try_delta(&client,&config,&url,plan,local_time,record.as_ref())).await {
             Some(QuickCheck::Unchanged) => {
                 if crate::database_version(&observer).map_err(|e|e.to_string())? != version || plan.started.is_some_and(|start|start!=local_time) {
                     return Err(crate::sync_decision::LOCAL_CHANGED.into());
@@ -261,7 +324,7 @@ pub(super) async fn sync_location(
                 crate::sync_delta::stage_incoming(plan,&observer,&remote_path,&packet,local_time,time,&hash).ok().map(|_|(time,tag))
             }
             None => None,
-        };
+        }};
         let incremental = delta.is_some();
         let (source,etag,remote_time) = if let Some((time,tag))=delta {
             (url.clone(),Some(tag),Some(time))
@@ -282,29 +345,48 @@ pub(super) async fn sync_location(
                 let bytes = response.bytes().await.map_err(|_| "下载 WebDAV 备份失败")?;
                 if bytes.len() > 512 * 1024 * 1024 { return Err("云端数据库超过 512 MB".into()); }
                 std::fs::write(&remote_path, bytes).map_err(|_| "保存临时数据库失败")?;
+                if let Some(active)=&batch {
+                    if record.as_ref().unwrap().0["etag"].as_str()!=etag.as_deref() &&
+                        active.sealed.as_ref().is_some_and(|hash|crate::sync_merge::file_hash(&remote_path).as_ref()==Ok(hash)) {
+                        let time=crate::local_backup::snapshot_time(&remote_path)?;
+                        let data=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
+                        let mut clock=crate::sync_decision::snapshot_clock(time,data.len() as u64,ring::digest::digest(&ring::digest::SHA256,&data));
+                        clock["etag"]=serde_json::json!(etag);
+                        repaired=Some(clock);
+                        batch=None;
+                    } else {
+                        active.from_checkpoint(&remote_path)?;
+                    }
+                }
                 Some(crate::local_backup::snapshot_time(&remote_path)?)
             } else { None };
             (source,etag,remote_time)
         };
+        if let Some(active)=&batch {
+            if remote_time!=Some(active.time){return Err(crate::sync_batch::INVALID.into())}
+            plan.staged_hash=Some(active.head.clone());
+        }
         let old_name = source != url;
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         let legacy = if remote_time == Some(local_time) && config.mode != "pull" {
             let db = rusqlite::Connection::open_with_flags(&remote_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
             crate::image_store::legacy(&db)?
         } else { false };
-        let decision=plan.decision(local_time, remote_time, &config.mode, legacy || old_name)?;
+        let decision=plan.decision(local_time, remote_time, &config.mode, legacy || old_name || (remote_time==Some(local_time) && !plan.both_changed(local_time,local_time,&config.mode) && plan.compact(batch.as_ref())))?;
         match decision {
             Some(crate::sync_decision::SyncDecision::Unchanged) if plan.startup => Ok(("本地与 WebDAV 已是最新".into(),Some(local_time))),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if config.mode != "pull" {
                     upload_images(&dir,&client,&config,&remote_path).await?;
-                    let bytes=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
-                    publish_clock(&client,&config,&url,local_time,&bytes,etag.as_deref()).await?;
+                    if batch.is_none() {
+                        let bytes=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
+                        publish_clock(&client,&config,&url,local_time,&bytes,etag.as_deref()).await?;
+                    }
                 }
                 Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
-                plan.verify_publish(&remote_path)?;
+                if let Some(active)=&batch {active.verify(plan)?} else {plan.verify_publish(&remote_path)?;}
                 crate::local_backup::snapshot(&observer, &local_path)?;
                 if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if plan.replica.is_none() { backup_local(Some(&local_path))?; }
@@ -321,6 +403,12 @@ pub(super) async fn sync_location(
                 if old_name {
                     let check = client.head(source.clone()).basic_auth(&config.username, Some(&config.password)).header(reqwest::header::IF_MATCH, etag.as_deref().unwrap()).send().await.map_err(network_error)?;
                     if !check.status().is_success() || check.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != etag.as_deref() { return Err("旧版云端备份已变化，请重试".into()); }
+                }
+                if let Some((value,tag))=&record {
+                    if batch.is_some() || repaired.is_some() || (value["version"]==2 && tag.is_some()) {
+                        let seal=crate::sync_batch::Batch::seal(repaired.as_ref().unwrap_or(value),&crate::sync_delta::hash(&bytes));
+                        replace_record(&client,&config,&url,tag.as_deref().ok_or("同步记录缺少强 ETag")?,&seal).await?;
+                    } else if read_record(&client,&config,&url).await?!=record {return Err("同步记录已变化，请重新同步".into())}
                 }
                 request = match etag.filter(|_| !old_name) { Some(tag) => request.header(reqwest::header::IF_MATCH, tag), None => request.header(reqwest::header::IF_NONE_MATCH, "*") };
                 let response = request.body(bytes.clone()).send().await.map_err(|_| "上传 WebDAV 备份失败")?;
@@ -340,10 +428,11 @@ pub(super) async fn sync_location(
             },
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Download | crate::sync_decision::SyncDecision::Merge) => {
-                if old_name && client.head(url).basic_auth(&config.username, Some(&config.password)).send().await.map_err(network_error)?.status() != reqwest::StatusCode::NOT_FOUND { return Err("云端已出现 PageHub 备份，请重试".into()); }
+                if old_name && client.head(url.clone()).basic_auth(&config.username, Some(&config.password)).send().await.map_err(network_error)?.status() != reqwest::StatusCode::NOT_FOUND { return Err("云端已出现 PageHub 备份，请重试".into()); }
                 let check = if incremental { client.head(source) } else { client.get(source) }.basic_auth(&config.username, Some(&config.password)).header(reqwest::header::IF_MATCH, etag.as_ref().unwrap()).send().await.map_err(|_| "无法确认云端数据")?;
 
                 if !check.status().is_success() || check.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != etag.as_deref() { return Err("云端数据已变化，请重试".into()); }
+                if read_record(&client,&config,&url).await?!=record {return Err("同步记录已变化，请重新同步".into())}
                 if decision==Some(crate::sync_decision::SyncDecision::Merge) {
                     return crate::sync_merge::merge(dir,plan,&observer,version,database()?,&remote_path);
                 }

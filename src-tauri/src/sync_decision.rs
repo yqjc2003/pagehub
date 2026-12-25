@@ -51,6 +51,7 @@ pub struct SyncPlan {
     pub started: Option<i64>,
     pub base: Option<i64>,
     pub startup: bool,
+    pub automatic: bool,
     pub resolution: Option<Resolution>,
     pub conflict: Option<Conflict>,
     pub pending: bool,
@@ -75,6 +76,10 @@ impl SyncPlan {
             return None;
         }
         self.base.filter(|base| *base==local || (mode=="bidirectional" && self.ancestor.is_some() && !self.startup && *base<local))
+    }
+
+    pub fn compact(&self, batch:Option<&crate::sync_batch::Batch>) -> bool {
+        batch.is_some_and(|b|!self.startup && (!self.automatic || b.due()))
     }
 
     pub fn verify_publish(&self, path:&std::path::Path) -> Result<(),String> {

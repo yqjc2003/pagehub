@@ -401,6 +401,21 @@ pub fn stage(
     if bytes.len() > MAX_BYTES {
         return Err("oversized delta".into());
     }
+    let work = tempfile::tempdir_in(path.parent().ok_or("missing parent")?)?;
+    let tmp = work.path().join("staged.db");
+    crate::local_backup::snapshot(db, &tmp)?;
+    replay(&tmp, bytes, local, remote, hash)?;
+    if crate::local_backup::snapshot_time(&tmp)? != remote {
+        return Err("invalid clock".into());
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub(super) fn replay(path: &Path, bytes: &[u8], local: i64, remote: i64, hash: &str) -> Result<()> {
+    if bytes.len() > MAX_BYTES {
+        return Err("oversized delta".into());
+    }
     let packet: Packet = serde_json::from_slice(bytes)?;
     if packet.version != 1
         || packet.database_sha256 != hash
@@ -416,11 +431,8 @@ pub fn stage(
     {
         return Err("invalid delta".into());
     }
-    let work = tempfile::tempdir_in(path.parent().ok_or("missing parent")?)?;
-    let tmp = work.path().join("staged.db");
-    crate::local_backup::snapshot(db, &tmp)?;
     {
-        let mut copy = Connection::open(&tmp)?;
+        let mut copy = Connection::open(path)?;
         let tx = copy.transaction()?;
         if crate::collection_clock(&tx)? != local {
             return Err("local changes".into());
@@ -445,10 +457,6 @@ pub fn stage(
         crate::image_store::refs(&tx, None)?;
         tx.commit()?;
     }
-    if crate::local_backup::snapshot_time(&tmp)? != remote {
-        return Err("invalid clock".into());
-    }
-    std::fs::rename(tmp, path)?;
     Ok(())
 }
 

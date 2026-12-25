@@ -389,6 +389,7 @@ pub async fn cloud_sync(
     let mut plan = SyncPlan {
         started: Some(started),
         base: primary.synced_ms,
+        automatic,
         startup,
         resolution,
         ..Default::default()
@@ -779,6 +780,114 @@ mod tests {
                 );
                 assert!(db.prepare("SELECT * FROM merge_origin").is_err());
             }
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn webdav_incremental_upload_then_replay_merge_and_manual_checkpoint() {
+        use crate::sync_batch::tests::{accept, automatic};
+        use crate::sync_delta::tests::open;
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let writer = open(a.path());
+            writer
+                .execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let sync = async |dir: &Path, plan: &mut SyncPlan| {
+                crate::webdav::sync_location(
+                    dir,
+                    config.clone(),
+                    plan,
+                    || Ok(open(dir)),
+                    |_| Ok(()),
+                )
+                .await
+            };
+            sync(a.path(), &mut SyncPlan::default()).await.unwrap();
+            let base = accept(&writer, a.path());
+            let mut current = base;
+            let db_path = "/app/pagehub/pagehub.db";
+            let clock_path = "/app/pagehub/pagehub.sync.json";
+            let original = files.lock().unwrap()[db_path].clone();
+            sync(b.path(), &mut SyncPlan::default()).await.unwrap();
+            let second = open(b.path());
+            assert_eq!(accept(&second, b.path()), base);
+            for sql in [
+                "UPDATE items SET liked=1",
+                "INSERT INTO reader_notes(item_id,body) SELECT id,'note' FROM items",
+            ] {
+                writer.execute_batch(sql).unwrap();
+                let report = sync(a.path(), &mut automatic(&writer, a.path(), current))
+                    .await
+                    .unwrap();
+                assert!(report.0.contains("增量上传"), "{report:?}");
+                current = accept(&writer, a.path());
+                assert_eq!(files.lock().unwrap()[db_path], original);
+            }
+            let good = files.lock().unwrap()[clock_path].clone();
+            let mut clock: serde_json::Value = serde_json::from_slice(&good).unwrap();
+            assert_eq!(clock["updates"].as_array().unwrap().len(), 2);
+            clock["updated_ms"] = serde_json::json!(1);
+            files
+                .lock()
+                .unwrap()
+                .insert(clock_path.into(), Bytes::from(clock.to_string()));
+            assert!(sync(b.path(), &mut automatic(&second, b.path(), base))
+                .await
+                .is_err());
+            assert_eq!(crate::collection_clock(&second).unwrap(), base);
+            files.lock().unwrap().insert(clock_path.into(), good);
+            let empty = tempfile::tempdir().unwrap();
+            assert_eq!(
+                sync(empty.path(), &mut SyncPlan::default())
+                    .await
+                    .unwrap()
+                    .1,
+                Some(current)
+            );
+            assert_eq!(
+                crate::list_notes_in_db(&open(empty.path()), None).unwrap()[0].body,
+                "note"
+            );
+            second
+                .execute_batch("UPDATE items SET title='my own title'")
+                .unwrap();
+            let mut merge = automatic(&second, b.path(), base);
+            sync(b.path(), &mut merge).await.unwrap();
+            assert!(
+                merge.merged.is_some() && merge.staged_hash.is_some(),
+                "{:?}",
+                merge.conflict_reason
+            );
+            assert_eq!(
+                second
+                    .query_row("SELECT title FROM items WHERE liked=1", [], |r| r
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "my own title"
+            );
+            let mut manual = automatic(&writer, a.path(), current);
+            manual.automatic = false;
+            sync(a.path(), &mut manual).await.unwrap();
+            let remote = files.lock().unwrap();
+            assert_ne!(remote[db_path], original);
+            let reset: serde_json::Value = serde_json::from_slice(&remote[clock_path]).unwrap();
+            assert_eq!(reset["version"], 2);
+            assert_eq!(reset["updated_ms"], current);
+            assert!(reset.get("updates").is_none());
             server.abort();
         });
     }

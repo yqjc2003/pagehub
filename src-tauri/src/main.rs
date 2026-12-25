@@ -8,6 +8,7 @@ mod badges;
 mod identity;
 mod sync_journal;
 mod sync_delta;
+mod sync_batch;
 mod sync_merge;
 mod image_archive;
 mod image_store;
