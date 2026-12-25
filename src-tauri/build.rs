@@ -1,8 +1,9 @@
 use std::{env, fs, io::Write, path::PathBuf};
 
 fn main() {
-    // Bundle only runtime files, never signing keys or previously generated archives.
+    // Bundle only the license and runtime files, never signing keys or old archives.
     let files = [
+        "LICENSE",
         "manifest.json",
         "_locales/zh_CN/messages.json",
         "_locales/en_US/messages.json",
@@ -17,7 +18,8 @@ fn main() {
     ];
     let (mut archive, mut central) = (Vec::new(), Vec::new());
     for name in files {
-        let path = PathBuf::from("../extension").join(name);
+        let base = if name == "LICENSE" { ".." } else { "../extension" };
+        let path = PathBuf::from(base).join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         let data = fs::read(path).expect("read extension file");
         let mut crc = !0u32;

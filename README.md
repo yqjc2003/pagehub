@@ -186,4 +186,8 @@ AI 设置支持 OpenAI 兼容的 API 地址、模型、密钥及自定义系统�
 
 ## 许可
 
-[Apache License 2.0](LICENSE)
+PageHub 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)，标识为 `LicenseRef-MITNC-1.0`。桌面端从 1.2.3 起、浏览器扩展从 0.3.2 起采用此许可证。此前按 Apache-2.0 发布的版本仍适用原许可。
+
+除第 2 条列明的 Anthropic 及相关主体外，使用者可以按协议使用、修改、分发和商用 PageHub。再分发时须保留版权声明、许可声明和第 2 条的限制。
+
+独立用户可以为自己的用途选择工具，包括通过 MCP 连接 Claude Desktop。这不会授予 Anthropic 留存 PageHub 代码、用其训练或评估模型的权利。具体范围以许可证第 2(c) 条为准。

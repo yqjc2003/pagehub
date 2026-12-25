@@ -20,6 +20,7 @@ jobs:
           $dist = Join-Path $env:RUNNER_TEMP 'pagehub-release'
           New-Item -ItemType Directory -Path $dist -Force | Out-Null
           Copy-Item 'skills/pagehub' (Join-Path $dist 'pagehub') -Recurse -Force
+          Copy-Item 'LICENSE' (Join-Path $dist 'pagehub/LICENSE') -Force
           Copy-Item 'scripts/install-pagehub.ps1' (Join-Path $dist 'install-pagehub.ps1') -Force
           $archive = Join-Path $env:GITHUB_WORKSPACE 'pagehub.zip'
           Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $archive -Force
@@ -29,4 +30,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME 'pagehub.zip' --title "PageHub Skill $env:GITHUB_REF_NAME" --generate-notes --latest=false
+          $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
+          gh release create $env:GITHUB_REF_NAME 'pagehub.zip' --title "PageHub Skill $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false
