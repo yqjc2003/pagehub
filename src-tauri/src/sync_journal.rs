@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS journal.sync_tombstones (
 CREATE TABLE IF NOT EXISTS journal.sync_cursors (
     location_id TEXT NOT NULL, source_device TEXT NOT NULL,
     sequence INTEGER NOT NULL CHECK(sequence >= 0),
+    snapshot_ms INTEGER,
     PRIMARY KEY(location_id,source_device)
 ) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS journal.track_delete AFTER INSERT ON sync_changes
@@ -44,17 +45,26 @@ CREATE TRIGGER IF NOT EXISTS journal.track_live AFTER INSERT ON sync_changes
 WHEN NEW.operation<>'delete' BEGIN
     DELETE FROM sync_tombstones WHERE entity_type=NEW.entity_type AND entity_id=NEW.entity_id;
 END;
-PRAGMA journal.user_version=1;";
+PRAGMA journal.user_version=2;";
 
 pub fn attach(db: &Connection, dir: &Path) -> Result<()> {
     db.execute(
         "ATTACH DATABASE ?1 AS journal",
         [dir.join("sync-local.db").to_string_lossy().as_ref()],
     )?;
-    if db.query_row("PRAGMA journal.user_version", [], |r| r.get::<_, i64>(0))? == 0 {
+    let version =
+        |db: &Connection| db.query_row("PRAGMA journal.user_version", [], |r| r.get::<_, i64>(0));
+    if version(db)? < 2 {
         let tx =
             rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(SCHEMA)?;
+        match version(&tx)? {
+            0 => tx.execute_batch(SCHEMA)?,
+            1 => tx.execute_batch(
+                "ALTER TABLE journal.sync_cursors ADD COLUMN snapshot_ms INTEGER;
+                                   PRAGMA journal.user_version=2;",
+            )?,
+            _ => (),
+        }
         tx.execute(
             "INSERT OR IGNORE INTO journal.sync_device(singleton,device_id,observed_ms)
              SELECT 1,?1,updated_ms FROM main.sync_clock WHERE id=1",
@@ -95,31 +105,68 @@ pub fn attach(db: &Connection, dir: &Path) -> Result<()> {
     db.execute_batch(&TRIGGERS)
 }
 
+// Shared whitelist for recording edits and reconstructing the published snapshot.
+pub const TRACKED: &[(&str, &str, &str, &str)] = &[
+    (
+        "items",
+        "article",
+        "@.id",
+        "url title created_at summary tags body source_note liked archived content_type",
+    ),
+    (
+        "reader_notes",
+        "note",
+        "@.id",
+        "item_id body created_at updated_at anchor_text start_offset end_offset element_index tags",
+    ),
+    ("custom_tags", "tag", "lower(@.name)", "name"),
+    (
+        "image_refs",
+        "image",
+        "json_array(@.item_id,@.source)",
+        "item_id source mime hash size",
+    ),
+];
+
 fn triggers() -> String {
     let mut sql = String::from(
         "CREATE TEMP TRIGGER track_clock AFTER UPDATE ON main.sync_clock
         BEGIN UPDATE sync_device SET observed_ms=NEW.updated_ms WHERE singleton=1; END;",
     );
-    for (table, kind, key, fields) in [
-        ("items", "article", "@.id", "url title created_at summary tags body source_note liked archived content_type"),
-        ("reader_notes", "note", "@.id", "item_id body created_at updated_at anchor_text start_offset end_offset element_index tags"),
-        ("custom_tags", "tag", "lower(@.name)", "name"),
-        ("image_refs", "image", "json_array(@.item_id,@.source)", "item_id source mime hash size"),
-    ] {
-        for (event, operation) in [("INSERT","create"), ("UPDATE","update"), ("DELETE","delete")] {
+    for &(table, kind, key, fields) in TRACKED {
+        for (event, operation) in [
+            ("INSERT", "create"),
+            ("UPDATE", "update"),
+            ("DELETE", "delete"),
+        ] {
             let id = key.replace('@', if event == "DELETE" { "OLD" } else { "NEW" });
             let mut condition = String::new();
             let payload = match event {
                 "DELETE" => "'{}'".to_string(),
-                "INSERT" => format!("json_object({})", fields.split_whitespace()
-                    .map(|f| format!("'{f}',NEW.{f}")).collect::<Vec<_>>().join(",")),
+                "INSERT" => format!(
+                    "json_object({})",
+                    fields
+                        .split_whitespace()
+                        .map(|f| format!("'{f}',NEW.{f}"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
                 _ => {
                     let changed = |f: &str| format!("OLD.{f} IS NOT NEW.{f}");
-                    condition = format!("WHEN {}", fields.split_whitespace().map(changed).collect::<Vec<_>>().join(" OR "));
+                    condition = format!(
+                        "WHEN {}",
+                        fields
+                            .split_whitespace()
+                            .map(changed)
+                            .collect::<Vec<_>>()
+                            .join(" OR ")
+                    );
                     // Preserve nulls and omit unchanged fields, particularly large article bodies.
-                    let columns = fields.split_whitespace().map(|f|
-                        format!("SELECT '{f}' AS k, NEW.{f} AS v WHERE {}", changed(f))
-                    ).collect::<Vec<_>>().join(" UNION ALL ");
+                    let columns = fields
+                        .split_whitespace()
+                        .map(|f| format!("SELECT '{f}' AS k, NEW.{f} AS v WHERE {}", changed(f)))
+                        .collect::<Vec<_>>()
+                        .join(" UNION ALL ");
                     format!("(SELECT json_group_object(k,v) FROM ({columns}))")
                 }
             };
@@ -233,7 +280,7 @@ mod tests {
         target
             .execute_batch(
                 "INSERT INTO custom_tags VALUES('tag'); DELETE FROM custom_tags;
-            INSERT INTO sync_cursors VALUES('cloud','another',100);",
+            INSERT INTO sync_cursors VALUES('cloud','another',100,123);",
             )
             .unwrap();
         assert_eq!(count(&target, "sync_tombstones"), 1);

@@ -36,6 +36,7 @@ pub struct Resolution {
 
 #[derive(Default)]
 pub struct SyncPlan {
+    pub cut: Option<crate::sync_delta::Cut>,
     pub replica: Option<i64>,
     pub started: Option<i64>,
     pub base: Option<i64>,

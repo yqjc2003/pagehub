@@ -289,7 +289,12 @@ async fn sync(
     } else {
         &item.mode
     };
-    if let Some(mut dav) = item.dav.clone() {
+    // Capture the upper sequence before networking. Edits during transfer
+    // must stay pending even when the frozen snapshot uploads successfully.
+    plan.cut = crate::database(app)
+        .ok()
+        .and_then(|db| crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok());
+    let result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
     } else if item.onedrive.is_some() {
@@ -303,7 +308,16 @@ async fn sync(
             plan,
         )
         .await
+    };
+    if let Ok((_, Some(time))) = &result {
+        // Reopen after a restore to let the journal establish the new baseline.
+        if let Ok(db) = crate::database(app) {
+            if let Some(cut) = plan.cut.as_ref() {
+                let _ = cut.acknowledge(&db, *time);
+            }
+        }
     }
+    result
 }
 // Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
 async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), String> {
@@ -500,7 +514,7 @@ mod tests {
         match method {
             Method::PUT => {
                 files.insert(uri.path().into(), body);
-                StatusCode::CREATED.into_response()
+                (StatusCode::CREATED, [("etag", r#""v1""#)]).into_response()
             }
             Method::GET | Method::HEAD => match files.get(uri.path()) {
                 Some(data) => ([("etag", r#""v1""#)], data.clone()).into_response(),
@@ -508,6 +522,96 @@ mod tests {
             },
             _ => StatusCode::OK.into_response(),
         }
+    }
+    #[test]
+    fn webdav_uses_verified_delta_or_downloads_snapshot_if_packet_is_missing() {
+        use crate::sync_delta::{tests::open, Cut};
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let config = Config {
+                url: format!("http://{addr}/"),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = open(dir.path());
+            db.execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let base = crate::collection_clock(&db).unwrap();
+            let mut first = SyncPlan {
+                cut: Some(Cut::capture(&db, "main", None).unwrap()),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(
+                dir.path(),
+                config.clone(),
+                &mut first,
+                || Ok(open(dir.path())),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            first.cut.unwrap().acknowledge(&db, base).unwrap();
+            let old = files.lock().unwrap()["/app/pagehub/pagehub.db"].clone();
+            db.execute_batch("UPDATE items SET liked=1").unwrap();
+            let target = crate::collection_clock(&db).unwrap();
+            let mut next = SyncPlan {
+                base: Some(base),
+                cut: Some(Cut::capture(&db, "main", Some(base)).unwrap()),
+                ..Default::default()
+            };
+            let result = crate::webdav::sync_location(
+                dir.path(),
+                config.clone(),
+                &mut next,
+                || Ok(open(dir.path())),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert!(result.0.contains("已附加增量包"));
+            for valid in [true, false] {
+                let receiver = tempfile::tempdir().unwrap();
+                fs::write(receiver.path().join("pagehub.sqlite3"), &old).unwrap();
+                if !valid {
+                    files
+                        .lock()
+                        .unwrap()
+                        .retain(|name, _| !name.contains("pagehub.delta-"));
+                }
+                let mut backups = 0;
+                let report = crate::webdav::sync_location(
+                    receiver.path(),
+                    config.clone(),
+                    &mut SyncPlan {
+                        base: Some(base),
+                        startup: true,
+                        ..Default::default()
+                    },
+                    || Ok(open(receiver.path())),
+                    |p| {
+                        assert!(p.is_none());
+                        backups += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.0.contains("增量还原"), valid, "{report:?}");
+                assert_eq!(backups, 1);
+                assert_eq!(report.1, Some(target));
+                assert!(open(receiver.path())
+                    .query_row("SELECT liked FROM items", [], |r| r.get::<_, bool>(0))
+                    .unwrap());
+            }
+            server.abort();
+        });
     }
     #[test]
     fn replicas_can_restore_and_continue_without_original() {

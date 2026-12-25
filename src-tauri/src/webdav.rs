@@ -166,9 +166,10 @@ pub async fn validate(config:&mut Config, old:Option<&Config>)->Result<(),String
 }
 
 // The database clock remains authoritative for older servers and interrupted writes.
-async fn publish_clock(client:&reqwest::Client,config:&Config,db:&url::Url,time:i64,bytes:&[u8])->Result<(),String>{
+async fn publish_clock(client:&reqwest::Client,config:&Config,db:&url::Url,time:i64,bytes:&[u8],etag:Option<&str>)->Result<(),String>{
     let url=db.join("pagehub.sync.json").map_err(|e|e.to_string())?;
-    let value=crate::sync_decision::snapshot_clock(time, bytes.len() as u64, ring::digest::digest(&ring::digest::SHA256, bytes));
+    let mut value=crate::sync_decision::snapshot_clock(time, bytes.len() as u64, ring::digest::digest(&ring::digest::SHA256, bytes));
+    if let Some(tag)=etag.filter(|tag|!tag.starts_with("W/")) {value["etag"]=tag.into();}
     let auth=|r:reqwest::RequestBuilder|r.basic_auth(&config.username,Some(&config.password));
     let old=auth(client.get(url.clone())).send().await.map_err(network_error)?;
     let mut put=auth(client.put(url));
@@ -183,6 +184,50 @@ async fn publish_clock(client:&reqwest::Client,config:&Config,db:&url::Url,time:
     let response=put.json(&value).send().await.map_err(network_error)?;
     if !response.status().is_success(){return Err(status_error(response.status()));}
     Ok(())
+}
+
+async fn read_small(client: &reqwest::Client, config: &Config, url: url::Url, max: usize) -> Option<Vec<u8>> {
+    let mut response = client.get(url).basic_auth(&config.username, Some(&config.password))
+        .send().await.ok()?.error_for_status().ok()?;
+    if response.content_length().is_some_and(|n| n > max as u64) {return None;}
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if bytes.len() + chunk.len() > max {return None;}
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
+enum QuickCheck {
+    Unchanged,
+    Delta { time:i64, tag:String, hash:String, packet:Vec<u8> },
+}
+
+// Legacy clocks have no ETag. For them, and for any incomplete publication,
+// continue to use the existing GET-and-validate path.
+async fn try_delta(client: &reqwest::Client, config: &Config, url: &url::Url,
+    plan: &crate::sync_decision::SyncPlan, local: i64,
+) -> Option<QuickCheck> {
+    if plan.base != Some(local) || plan.replica.is_some() || config.mode=="push" || plan.resolution.is_some() {
+        return None;
+    }
+    let data=read_small(client,config,url.join("pagehub.sync.json").ok()?,65536).await?;
+    let clock:serde_json::Value=serde_json::from_slice(&data).ok()?;
+    let tag=clock["etag"].as_str()?;
+    let time=clock["updated_ms"].as_i64()?;
+    let hash=clock["database_sha256"].as_str()?;
+    let size=clock["database_size"].as_u64()?;
+    let unchanged = plan.startup && time==local;
+    if clock["version"]!=2 || (!unchanged && time<=local) || !tag.starts_with('"') || !tag.ends_with('"') ||
+        size==0 || size>512*1024*1024 {return None;}
+    let remote=client.head(url.clone()).basic_auth(&config.username,Some(&config.password))
+        .header(reqwest::header::IF_MATCH,tag).send().await.ok()?;
+    if !remote.status().is_success() || remote.headers().get(reqwest::header::ETAG)?.to_str().ok()?!=tag ||
+        remote.headers().get(reqwest::header::CONTENT_LENGTH)?.to_str().ok()?.parse::<u64>().ok()?!=size {return None;}
+    let name=crate::sync_delta::name(hash)?;
+    if unchanged {return Some(QuickCheck::Unchanged);}
+    let packet=read_small(client,config,url.join(&name).ok()?,crate::sync_delta::MAX_BYTES).await?;
+    Some(QuickCheck::Delta {time,tag:tag.to_owned(),hash:hash.to_owned(),packet})
 }
 
 pub async fn sync(app:tauri::AppHandle,local_storage:&HashMap<String,String>,config:Config,plan:&mut crate::sync_decision::SyncPlan)->crate::cloud::Outcome{
@@ -201,32 +246,49 @@ pub(super) async fn sync_location(
     let client = client(&config)?;
     let url = remote_directory(&config.url)?.join("pagehub.db").map_err(|_| "WebDAV 地址无效")?;
     let get = |url| client.get(url).basic_auth(&config.username, Some(&config.password)).send();
-    let mut source = url.clone();
-    let mut response = get(source.clone()).await.map_err(network_error)?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        let old = endpoint(&config.url)?.join(&format!("{LEGACY_DIRECTORY}catchlinger.db")).map_err(|_| "旧备份地址无效")?;
-        response = get(old.clone()).await.map_err(network_error)?;
-        if response.status().is_success() { source = old; }
-    }
-    let old_name = source != url;
-    let status = response.status();
-    let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    if status != reqwest::StatusCode::NOT_FOUND && !status.is_success() { return Err(format!("读取 WebDAV 备份 GET {} 失败：HTTP {status}", url.path())); }
-    if status.is_success() && etag.as_ref().is_none_or(|s| s.starts_with("W/")) { return Err("服务器未提供强 ETag，无法安全同步".into()); }
-
     let remote_path = dir.join(format!(".webdav-{}.db", uuid::Uuid::new_v4()));
     let local_path = dir.join(format!(".webdav-local-{}.db", uuid::Uuid::new_v4()));
     let result = async {
         let observer = database()?;
         let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
-        let remote_time = if status.is_success() {
-            if response.content_length().is_some_and(|n| n > 512 * 1024 * 1024) { return Err("云端数据库超过 512 MB".into()); }
-            let bytes = response.bytes().await.map_err(|_| "下载 WebDAV 备份失败")?;
-            if bytes.len() > 512 * 1024 * 1024 { return Err("云端数据库超过 512 MB".into()); }
-            std::fs::write(&remote_path, bytes).map_err(|_| "保存临时数据库失败")?;
-            Some(crate::local_backup::snapshot_time(&remote_path)?)
-        } else { None };
+        let delta = match crate::sync_delta::optional(try_delta(&client,&config,&url,plan,local_time)).await {
+            Some(QuickCheck::Unchanged) => {
+                if crate::database_version(&observer).map_err(|e|e.to_string())? != version || plan.started.is_some_and(|start|start!=local_time) {
+                    return Err(crate::sync_decision::LOCAL_CHANGED.into());
+                }
+                return Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)));
+            }
+            Some(QuickCheck::Delta{time,tag,hash,packet}) => {
+                crate::sync_delta::stage(&observer,&remote_path,&packet,local_time,time,&hash).ok().map(|_|(time,tag))
+            }
+            None => None,
+        };
+        let incremental = delta.is_some();
+        let (source,etag,remote_time) = if let Some((time,tag))=delta {
+            (url.clone(),Some(tag),Some(time))
+        } else {
+            let mut source = url.clone();
+            let mut response = get(source.clone()).await.map_err(network_error)?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                let old = endpoint(&config.url)?.join(&format!("{LEGACY_DIRECTORY}catchlinger.db")).map_err(|_| "旧备份地址无效")?;
+                response = get(old.clone()).await.map_err(network_error)?;
+                if response.status().is_success() { source = old; }
+            }
+            let status = response.status();
+            let etag = response.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_owned);
+            if status != reqwest::StatusCode::NOT_FOUND && !status.is_success() { return Err(format!("读取 WebDAV 备份 GET {} 失败：HTTP {status}", url.path())); }
+            if status.is_success() && etag.as_ref().is_none_or(|s| s.starts_with("W/")) { return Err("服务器未提供强 ETag，无法安全同步".into()); }
+            let remote_time = if status.is_success() {
+                if response.content_length().is_some_and(|n| n > 512 * 1024 * 1024) { return Err("云端数据库超过 512 MB".into()); }
+                let bytes = response.bytes().await.map_err(|_| "下载 WebDAV 备份失败")?;
+                if bytes.len() > 512 * 1024 * 1024 { return Err("云端数据库超过 512 MB".into()); }
+                std::fs::write(&remote_path, bytes).map_err(|_| "保存临时数据库失败")?;
+                Some(crate::local_backup::snapshot_time(&remote_path)?)
+            } else { None };
+            (source,etag,remote_time)
+        };
+        let old_name = source != url;
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         let legacy = if remote_time == Some(local_time) && config.mode != "pull" {
             let db = rusqlite::Connection::open_with_flags(&remote_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
@@ -238,7 +300,7 @@ pub(super) async fn sync_location(
                 if config.mode != "pull" {
                     upload_images(&dir,&client,&config,&remote_path).await?;
                     let bytes=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
-                    publish_clock(&client,&config,&url,local_time,&bytes).await?;
+                    publish_clock(&client,&config,&url,local_time,&bytes,etag.as_deref()).await?;
                 }
                 Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)))
             },
@@ -263,13 +325,23 @@ pub(super) async fn sync_location(
                 request = match etag.filter(|_| !old_name) { Some(tag) => request.header(reqwest::header::IF_MATCH, tag), None => request.header(reqwest::header::IF_NONE_MATCH, "*") };
                 let response = request.body(bytes.clone()).send().await.map_err(|_| "上传 WebDAV 备份失败")?;
                 if !response.status().is_success() { return Err(format!("上传 WebDAV 备份 PUT {} 失败：HTTP {}", url.path(), response.status())); }
-                publish_clock(&client,&config,&url,local_time,&bytes).await?;
-                Ok(("已同步到 WebDAV".into(),Some(local_time)))
+                let tag=response.headers().get(reqwest::header::ETAG).and_then(|v|v.to_str().ok());
+                publish_clock(&client,&config,&url,local_time,&bytes,tag).await?;
+                let mut message = "已同步到 WebDAV".to_owned();
+                if let Some((name,delta))=crate::sync_delta::outgoing(&observer,plan,&local_path,remote_time,&crate::sync_delta::hash(&bytes)) {
+                    message.push_str(crate::sync_delta::publish(async {match url.join(&name) {
+                        Ok(path) => client.put(path).basic_auth(&config.username,Some(&config.password))
+                            .header(reqwest::header::IF_NONE_MATCH,"*").body(delta).send().await
+                            .is_ok_and(|r|r.status().is_success()),
+                        Err(_) => false,
+                    }}).await);
+                }
+                Ok((message,Some(local_time)))
             },
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Download) => {
                 if old_name && client.head(url).basic_auth(&config.username, Some(&config.password)).send().await.map_err(network_error)?.status() != reqwest::StatusCode::NOT_FOUND { return Err("云端已出现 PageHub 备份，请重试".into()); }
-                let check = client.get(source).basic_auth(&config.username, Some(&config.password)).header(reqwest::header::IF_MATCH, etag.as_ref().unwrap()).send().await.map_err(|_| "无法确认云端数据")?;
+                let check = if incremental { client.head(source) } else { client.get(source) }.basic_auth(&config.username, Some(&config.password)).header(reqwest::header::IF_MATCH, etag.as_ref().unwrap()).send().await.map_err(|_| "无法确认云端数据")?;
 
                 if !check.status().is_success() || check.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != etag.as_deref() { return Err("云端数据已变化，请重试".into()); }
                 backup_local(None)?;
@@ -282,7 +354,9 @@ pub(super) async fn sync_location(
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| e.to_string())?;
                 drop(backup);
-                Ok(("已从 WebDAV 恢复，还原前数据已备份".into(),remote_time))
+                let message = if incremental { "已从 WebDAV 增量还原，还原前数据已备份" }
+                    else { "已从 WebDAV 恢复，还原前数据已备份" };
+                Ok((message.into(),remote_time))
             }
         }
     }.await;

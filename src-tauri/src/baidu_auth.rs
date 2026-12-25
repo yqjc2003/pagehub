@@ -362,7 +362,7 @@ async fn publish_cloud_snapshot_at(
             rename_cloud_file_at(client, token, CLOUD_PATH, path, file, file_api).await?;
         }
         let published = rename_cloud_file_at(client, token, &pending_db, CLOUD_PATH, &staged, file_api).await?;
-        let clock = serde_json::json!({"version": 2, "database_fs_id": published.fs_id, "database_size": published.size, "database_server_mtime": published.server_mtime, "database_server_md5": published.md5, "updated_ms": updated_ms}).to_string();
+        let clock = serde_json::json!({"version": 2, "database_sha256":crate::sync_delta::hash(bytes), "database_fs_id": published.fs_id, "database_size": published.size, "database_server_mtime": published.server_mtime, "database_server_md5": published.md5, "updated_ms": updated_ms}).to_string();
         report_optional(app, "正在更新云端时间文件", None);
         let clock_id = upload_bytes(app, client, token, &pending_clock, clock.as_bytes(), None, file_api, upload_api).await?;
         pending_clock_id = Some(clock_id);
@@ -588,13 +588,18 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
         let observer = crate::database(&app)?;
         let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
         let mut legacy_remote = false;
+        let mut remote_hash = None;
         let remote_time = match (remote, remote_clock) {
             (None, None) => None,
             (Some(file), Some(clock)) => {
                 if clock.size > 65536 { return Err("云端时间文件过大".into()); }
                 let bytes = download_cloud(&download_client, &token, clock, None).await?;
                 let time = parse_remote_clock(&bytes, file)?;
-                legacy_remote = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?["version"].as_u64() == Some(1);
+                let record = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?;
+                legacy_remote = record["version"].as_u64() == Some(1);
+                if !source.old_name && !legacy_remote {
+                    remote_hash = record["database_sha256"].as_str().map(str::to_owned);
+                }
                 Some(time)
             },
             _ => return Err("云端数据库和时间文件不完整，已停止同步".into()),
@@ -623,13 +628,39 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 let (old_db, old_clock) = if source.old_name { (None, None) } else { (remote.as_ref(), remote_clock.as_ref()) };
                 publish_cloud_snapshot(&app, &client, &token, &bytes, local_time, remote_time, old_db, old_clock).await?;
-                Ok(("已同步到百度网盘".into(),Some(local_time)))
+                let mut message = "已同步到百度网盘".to_owned();
+                if let Some((name,delta)) = crate::sync_delta::outgoing(&observer,plan,&local,remote_time,&crate::sync_delta::hash(&bytes)) {
+                    let path = format!("/apps/PageHub/{name}");
+                    message.push_str(crate::sync_delta::publish(async {
+                        upload_bytes(None,&client,&token,&path,&delta,None,FILE_API,UPLOAD_API).await.is_ok()
+                    }).await);
+                }
+                Ok((message,Some(local_time)))
             }
             Some(crate::sync_decision::SyncDecision::Download) => {
                 let file = remote.as_ref().ok_or("云端数据库不存在")?;
-                let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
-                report_progress(&app, "正在校验云端数据库", None);
-                std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
+                let packet = crate::sync_delta::optional(async {
+                    let time = remote_time?;
+                    let hash = remote_hash.as_deref()?;
+                    if !crate::sync_delta::eligible(plan,&mode,local_time,time) {return None;}
+                    let name = crate::sync_delta::name(hash)?;
+                    let path = format!("/apps/PageHub/{name}");
+                    let packet = find_cloud_file(&client,&token,&path).await.ok()??;
+                    if packet.size > crate::sync_delta::MAX_BYTES as u64 {return None;}
+                    let data = download_cloud(&client,&token,&packet,None).await.ok()?;
+                    Some((time,hash,data))
+                }).await;
+                let incremental = packet.is_some_and(|(time,hash,data)| {
+                    crate::sync_delta::stage(&observer,&temp,&data,local_time,time,hash).is_ok()
+                });
+                if !incremental {
+                    let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
+                    report_progress(&app, "正在校验云端数据库", None);
+                    if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&bytes)) {
+                        return Err("百度网盘数据库与同步记录校验不一致".into());
+                    }
+                    std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
+                }
                 if Some(snapshot_time(&temp)?) != remote_time { return Err("云端数据库与更新时间不匹配，已停止同步".into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 report_progress(&app, "正在备份并还原本地数据库", None);
@@ -645,7 +676,9 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 drop(backup);
                 let _ = std::fs::write(dir.join("image-provider"), "baidu");
                 let _ = app.emit("collection-changed", ());
-                Ok(("已从百度网盘恢复，还原前数据已备份".into(),remote_time))
+                let message = if incremental { "已从百度网盘增量还原，还原前数据已备份" }
+                    else { "已从百度网盘恢复，还原前数据已备份" };
+                Ok((message.into(),remote_time))
             }
         }
     }.await;
@@ -823,6 +856,8 @@ mod cloud_publication_tests {
             publish_cloud_snapshot_at(None, &reqwest::Client::new(), "test", b"new database", timestamp + 1000, Some(timestamp), Some(&old_db), Some(&old_clock), &file_api, &upload_api).await.unwrap();
             let cloud = state.lock().unwrap();
             assert_eq!(cloud.files[CLOUD_PATH].bytes, b"new database");
+            let clock:serde_json::Value=serde_json::from_slice(&cloud.files[CLOCK_PATH].bytes).unwrap();
+            assert_eq!(clock["database_sha256"],crate::sync_delta::hash(b"new database"));
             let expected_archive = dated_archive_path(CLOUD_PATH, timestamp, "_2").unwrap();
             assert_eq!(cloud.files[&expected_archive].file.fs_id, old_db.fs_id);
             assert_eq!(cloud.files[&occupied].bytes, b"existing archive");

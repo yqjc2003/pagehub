@@ -498,11 +498,36 @@ async fn sync_location(
     // The DB is authoritative after an interrupted clock upload. Only skip downloading
     // unchanged content when the record is bound to this exact Graph version.
     let mut repaired = None;
+    let mut incremental = false;
     let remote = if let Some(db) = &file {
         let cached = previous
             .as_ref()
             .filter(|v| v["version"] == 2 && v["etag"] == db.tag && v["database_size"] == db.size);
-        if cached.is_some_and(|v| v["updated_ms"] == local) {
+        // Only a clock tied to this exact driveItem can authorize a delta.
+        let packet = crate::sync_delta::optional(async {
+            let record = cached?;
+            let time = record["updated_ms"].as_i64()?;
+            let hash = record["database_sha256"].as_str()?;
+            if !crate::sync_delta::eligible(plan, mode, local, time) {
+                return None;
+            }
+            let name = crate::sync_delta::name(hash)?;
+            let file = drive.metadata(&name).await.ok()??;
+            let bytes = drive
+                .download(&file, crate::sync_delta::MAX_BYTES)
+                .await
+                .ok()?;
+            Some((time, hash, bytes))
+        })
+        .await;
+        let staged = packet.and_then(|(time, hash, bytes)| {
+            crate::sync_delta::stage(&observer, &remote_path, &bytes, local, time, hash).ok()?;
+            Some(time)
+        });
+        if staged.is_some() {
+            incremental = true;
+            staged
+        } else if cached.is_some_and(|v| v["updated_ms"] == local) {
             Some(local)
         } else {
             progress("正在下载并校验 OneDrive 数据库");
@@ -526,7 +551,9 @@ async fn sync_location(
     }
     match plan.decision(local, remote, mode, false)? {
         None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(), None)),
-        Some(SyncDecision::Unchanged) if plan.startup => Ok(("本地与 OneDrive 已是最新".into(), Some(local))),
+        Some(SyncDecision::Unchanged) if plan.startup => {
+            Ok(("本地与 OneDrive 已是最新".into(), Some(local)))
+        }
         Some(SyncDecision::Unchanged) => {
             if mode != "pull" {
                 let images = image_store::refs(&observer, None)?;
@@ -578,7 +605,22 @@ async fn sync_location(
             drive
                 .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
                 .await?;
-            Ok(("已同步到 OneDrive".into(), Some(local)))
+            let mut message = "已同步到 OneDrive".to_owned();
+            if let Some((name, delta)) = crate::sync_delta::outgoing(
+                &observer,
+                plan,
+                &local_path,
+                remote,
+                value["database_sha256"].as_str().unwrap_or_default(),
+            ) {
+                message.push_str(
+                    crate::sync_delta::publish(async {
+                        drive.upload(&name, Bytes::from(delta), None).await.is_ok()
+                    })
+                    .await,
+                );
+            }
+            Ok((message, Some(local)))
         }
         Some(SyncDecision::Download) => {
             progress("正在备份并还原本地数据库");
@@ -592,7 +634,12 @@ async fn sync_location(
                 rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
             copy.run_to_completion(128, Duration::from_millis(50), None)
                 .map_err(|e| e.to_string())?;
-            Ok(("已从 OneDrive 还原，还原前数据已备份".into(), remote))
+            let message = if incremental {
+                "已从 OneDrive 增量还原，还原前数据已备份"
+            } else {
+                "已从 OneDrive 还原，还原前数据已备份"
+            };
+            Ok((message.into(), remote))
         }
     }
 }

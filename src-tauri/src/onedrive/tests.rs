@@ -19,6 +19,8 @@ struct Remote {
     corrupt_archive: bool,
     archive_puts: usize,
     archive_reads: usize,
+    db_reads: usize,
+    fail_delta: bool,
     conflict: bool,
     uploads: usize,
     pending: Vec<u8>,
@@ -50,7 +52,8 @@ async fn graph(
             headers["content-range"],
             format!("bytes {start}-{}/{total}", end - 1)
         );
-        if (name == CLOCK && remote.fail_clock)
+        if (name.starts_with("pagehub.delta-") && remote.fail_delta)
+            || (name == CLOCK && remote.fail_clock)
             || (name.starts_with("pagehub_") && remote.fail_archive)
         {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -134,6 +137,9 @@ async fn graph(
         return Json(json!({"uploadUrl":format!("{}/session/{name}",remote.base)})).into_response();
     }
     if let Some(name) = path.strip_suffix("/content") {
+        if name == DB {
+            remote.db_reads += 1;
+        }
         if name.starts_with("pagehub_") {
             remote.archive_reads += 1;
         }
@@ -478,6 +484,129 @@ fn graph_backup_repair_restore_and_conflicts() {
         let data = Bytes::from(vec![7; CHUNK + 123]);
         let file = drive.upload("large.db", data.clone(), None).await.unwrap();
         assert_eq!(drive.download(&file, MAX_DB).await.unwrap(), data);
+        server.abort();
+    });
+}
+
+#[test]
+fn incremental_restore_skips_db_and_falls_back_on_damage_or_upload_failure() {
+    use crate::sync_delta::{tests::open, Cut};
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let writer = tempfile::tempdir().unwrap();
+        let db = open(writer.path());
+        db.execute_batch("INSERT INTO items(title) VALUES('old');")
+            .unwrap();
+        let base = crate::collection_clock(&db).unwrap();
+        let mut initial = SyncPlan {
+            cut: Some(Cut::capture(&db, "main", None).unwrap()),
+            ..Default::default()
+        };
+        sync_location(
+            &drive,
+            writer.path(),
+            "bidirectional",
+            &mut initial,
+            || Ok(open(writer.path())),
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        initial.cut.unwrap().acknowledge(&db, base).unwrap();
+        let previous = state.lock().unwrap().files[DB].clone();
+        db.execute_batch("UPDATE items SET title='new';").unwrap();
+        let target = crate::collection_clock(&db).unwrap();
+        let mut next = SyncPlan {
+            base: Some(base),
+            cut: Some(Cut::capture(&db, "main", Some(base)).unwrap()),
+            ..Default::default()
+        };
+        let result = sync_location(
+            &drive,
+            writer.path(),
+            "bidirectional",
+            &mut next,
+            || Ok(open(writer.path())),
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(result.0.contains("已附加增量包"), "{result:?}");
+        next.cut.unwrap().acknowledge(&db, target).unwrap();
+        for valid in [true, false] {
+            let receiver = tempfile::tempdir().unwrap();
+            fs::write(receiver.path().join("pagehub.sqlite3"), &previous).unwrap();
+            let before = {
+                let mut remote = state.lock().unwrap();
+                if !valid {
+                    let (_, bytes) = remote
+                        .files
+                        .iter_mut()
+                        .find(|(k, _)| k.starts_with("pagehub.delta-"))
+                        .unwrap();
+                    bytes[0] = b'!';
+                }
+                remote.db_reads
+            };
+            let mut backups = 0;
+            let report = sync_location(
+                &drive,
+                receiver.path(),
+                "pull",
+                &mut SyncPlan {
+                    base: Some(base),
+                    startup: true,
+                    ..Default::default()
+                },
+                || Ok(open(receiver.path())),
+                |path| {
+                    assert!(path.is_none());
+                    backups += 1;
+                    Ok(())
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.0.contains("增量还原"), valid, "{report:?}");
+            assert_eq!(report.1, Some(target));
+            assert_eq!(backups, 1);
+            assert_eq!(state.lock().unwrap().db_reads - before, usize::from(!valid));
+            assert_eq!(
+                open(receiver.path())
+                    .query_row("SELECT title FROM items", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                "new"
+            );
+        }
+        db.execute_batch("UPDATE items SET title='last';").unwrap();
+        state.lock().unwrap().fail_delta = true;
+        let mut plan = SyncPlan {
+            base: Some(target),
+            cut: Some(Cut::capture(&db, "main", Some(target)).unwrap()),
+            ..Default::default()
+        };
+        let report = sync_location(
+            &drive,
+            writer.path(),
+            "bidirectional",
+            &mut plan,
+            || Ok(open(writer.path())),
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(report.0.contains("完整快照可用"));
+        assert_eq!(report.1, Some(crate::collection_clock(&db).unwrap()));
+        let remote = state.lock().unwrap();
+        let clock: Value = serde_json::from_slice(&remote.files[CLOCK]).unwrap();
+        assert_eq!(
+            clock["database_sha256"],
+            crate::image_store::content_hash(&remote.files[DB])
+        );
         server.abort();
     });
 }

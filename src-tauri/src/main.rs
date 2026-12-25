@@ -7,6 +7,7 @@ mod assets;
 mod badges;
 mod identity;
 mod sync_journal;
+mod sync_delta;
 mod image_archive;
 mod image_store;
 mod local_backup;
