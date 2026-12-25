@@ -1421,7 +1421,8 @@ document.querySelector('#search').addEventListener('input', () => {
   searchTimer = setTimeout(() => refresh().catch((error) => { libraryMessage.textContent = String(error); }), 180);
 });
 refreshSettings().catch((error) => { showSettingsFeedback('settings', String(error)); });
-refresh().catch((error) => { libraryMessage.textContent = String(error); });
+refresh().then(() => upgradeReaderPositions().catch(() => {}))
+  .catch((error) => { libraryMessage.textContent = String(error); });
 reloadLocations().then(() => {
   if (!backupDialog.open && !savedBackupProvider && locations.length) showBackupOverview(providerOf(locations[0]));
   // Leave time to review the restored library before the next scheduled sync.
@@ -1770,6 +1771,15 @@ function updateReadingEstimate() {
 }
 function scheduleReadingEstimate() {
   if (!estimateFrame) estimateFrame = requestAnimationFrame(updateReadingEstimate);
+}
+async function upgradeReaderPositions() {
+  const keys = Object.keys(localStorage).filter(key => /^reader-position:\d+:/.test(key));
+  if (!keys.length) return;
+  for (const [oldKey, newKey] of await invoke('upgrade_position_keys', { keys })) {
+    const position = localStorage.getItem(oldKey);
+    if (position != null && !localStorage.getItem(newKey)) localStorage.setItem(newKey, position);
+    localStorage.removeItem(oldKey);
+  }
 }
 function positionKey(item) {
   return `reader-position:${item.id}:${item.url}`;

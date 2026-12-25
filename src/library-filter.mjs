@@ -19,14 +19,14 @@ export function matchesLibraryView(item, view, selectedTags) {
 // Text clips and reader notes share the tag namespace,
 // but each has its own tag bindings.
 /**
- * @template {{id: number, inspiration?: object, tags?: string[]}} T
- * @template {{item_id: number, tags?: string[], body?: string, anchor_text?: string}} N
+ * @template {{id: string | number, inspiration?: object, tags?: string[]}} T
+ * @template {{item_id: string | number, tags?: string[], body?: string, anchor_text?: string}} N
  * @param {T[]} items
  * @param {N[]} notes
  * @param {string[]} selectedTags
  * @param {boolean} uncategorized
  * @param {string} query
- * @param {Set<number>} matchedItemIds
+ * @param {Set<string | number>} matchedItemIds
  * @returns {{item: T, standalone: boolean, entries: N[]}[]}
  */
 export function inspirationGroups(items, notes, selectedTags = [], uncategorized = false, query = '', matchedItemIds = new Set()) {
@@ -55,11 +55,11 @@ export function inspirationGroups(items, notes, selectedTags = [], uncategorized
 
 /**
  * An article can contribute multiple notes written on different days.
- * @template {{id: number, created_at?: string}} T
- * @template {{id: number, created_at?: string}} N
+ * @template {{id: string | number, created_at?: string}} T
+ * @template {{id: string | number, created_at?: string}} N
  * @param {{item: T, standalone: boolean, entries: N[]}[]} groups
  * @param {string} order
- * @returns {{item: T, note: N | null, id: number, created_at?: string}[]}
+ * @returns {{item: T, note: N | null, id: string | number, created_at?: string}[]}
  */
 export function inspirationRows(groups, order) {
   const rows = [];
@@ -78,7 +78,9 @@ export function sortLibraryResults(items, order) {
   // Filtering preserves the BM25 order supplied by SQLite.
   if (order === 'relevance') return items;
   return items.sort((a, b) => {
-    const delta = (a.created_at || '').localeCompare(b.created_at || '') || a.id - b.id;
+    // Match SQLite's tie-break order for canonical UUIDs.
+    const delta = (a.created_at || '').localeCompare(b.created_at || '') ||
+      (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     return order === 'newest' ? -delta : delta;
   });
 }

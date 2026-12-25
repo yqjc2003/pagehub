@@ -90,7 +90,7 @@ pub(super) fn search(db: &Connection, args: SearchQuery, read_body: bool) -> Res
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct ByItem {
     /// PageHub item ID from pagehub_list, pagehub_search or pagehub_save.
-    pub id: i64,
+    pub id: String,
     #[serde(flatten)]
     pub page: Page,
 }
@@ -100,12 +100,12 @@ pub(super) struct NoteSearch {
     /// Literal keywords to find in annotation text or the highlighted passage. Spaces mean AND.
     pub query: String,
     /// Restrict results to a single article if provided.
-    pub item_id: Option<i64>,
+    pub item_id: Option<String>,
     #[serde(flatten)]
     pub page: Page,
 }
 
-fn require_item(db: &Connection, id: i64) -> Result<(), String> {
+fn require_item(db: &Connection, id: &str) -> Result<(), String> {
     db.query_row("SELECT 1 FROM items WHERE id=?1", [id], |_| Ok(()))
         .optional()
         .map_err(|e| e.to_string())?
@@ -114,7 +114,7 @@ fn require_item(db: &Connection, id: i64) -> Result<(), String> {
 
 pub(super) fn notes(
     db: &Connection,
-    id: Option<i64>,
+    id: Option<String>,
     query: Option<&str>,
     pagination: Page,
 ) -> Result<Value, String> {
@@ -125,7 +125,7 @@ pub(super) fn notes(
     {
         return Err("请提供 1 至 32 个批注关键词，最多 1024 个字符".into());
     }
-    if let Some(id) = id {
+    if let Some(id) = &id {
         require_item(db, id)?;
     }
     // Keep private annotations out of the shared full-text index and its cache.
@@ -137,7 +137,7 @@ pub(super) fn notes(
          WHERE (?1 IS NULL OR n.item_id=?1) AND NOT EXISTS (
              SELECT 1 FROM json_each(?2) t WHERE instr(lower(n.body),lower(t.value))=0
                 AND instr(lower(n.anchor_text),lower(t.value))=0
-         ) ORDER BY n.id DESC LIMIT ?3 OFFSET ?4",
+         ) ORDER BY n.created_at DESC,n.id DESC LIMIT ?3 OFFSET ?4",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -145,7 +145,7 @@ pub(super) fn notes(
             params![id, json!(terms).to_string(), limit + 1, offset],
             |row| {
                 Ok(json!({
-                    "note_id": row.get::<_, i64>(0)?, "item_id": row.get::<_, i64>(1)?,
+                    "note_id": row.get::<_, String>(0)?, "item_id": row.get::<_, String>(1)?,
                     "title": row.get::<_, String>(2)?, "url": row.get::<_, Option<String>>(3)?,
                     "body": row.get::<_, String>(4)?, "anchor_text": row.get::<_, String>(5)?,
                     "created_at": row.get::<_, String>(6)?, "updated_at": row.get::<_, String>(7)?
@@ -161,7 +161,7 @@ pub(super) fn notes(
 
 pub(super) fn related(db: &Connection, args: ByItem) -> Result<Value, String> {
     let (limit, offset) = args.page.bounds(10, 50);
-    require_item(db, args.id)?;
+    require_item(db, &args.id)?;
     let mut stmt = db
         .prepare(
             "WITH source AS MATERIALIZED (
@@ -172,7 +172,7 @@ pub(super) fn related(db: &Connection, args: ByItem) -> Result<Value, String> {
          SELECT i.id,i.title,i.url,i.summary,json_group_array(DISTINCT s.tag)
          FROM items i JOIN json_each(CASE WHEN json_valid(i.tags) THEN i.tags ELSE '[]' END) t
          JOIN source s ON s.tag=t.value COLLATE NOCASE WHERE i.id<>?1
-         GROUP BY i.id ORDER BY count(DISTINCT s.tag) DESC,i.id DESC LIMIT ?2 OFFSET ?3",
+         GROUP BY i.id ORDER BY count(DISTINCT s.tag) DESC,i.created_at DESC,i.id DESC LIMIT ?2 OFFSET ?3",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -180,7 +180,7 @@ pub(super) fn related(db: &Connection, args: ByItem) -> Result<Value, String> {
             let shared: Vec<String> =
                 serde_json::from_str(row.get_ref(4)?.as_str()?).unwrap_or_default();
             Ok(json!({
-                "id": row.get::<_, i64>(0)?, "title": row.get::<_, String>(1)?,
+                "id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?,
                 "url": row.get::<_, Option<String>>(2)?, "summary": row.get::<_, String>(3)?,
                 "shared_tags": shared
             }))
@@ -194,19 +194,20 @@ pub(super) fn related(db: &Connection, args: ByItem) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::identity::{ID1, ID2, ID3, ID4};
     use super::*;
 
     fn library() -> Connection {
         let db = Connection::open_in_memory().unwrap();
         crate::initialize_database(&db).unwrap();
         db.execute_batch(r#"
-        INSERT INTO items(title,body,content_type,tags,liked,archived,created_at) VALUES
-            ('第一篇','优化数据库的查询性能','article','["Rust","数据库"]',1,0,datetime('2026-12-01 00:05:00','utc')),
-            ('第二篇','优化数据库的查询性能','note','["rust","数据库"]',1,1,datetime('2026-12-02 08:00:00','utc')),
-            ('数据库性能优化','正文','article','["Rust"]',0,0,datetime('2026-12-03 01:00:00','utc')),
-            ('链接','','video','[]',0,0,datetime('2026-12-04 09:00:00','utc'));
-        INSERT INTO reader_notes(item_id,body,anchor_text) VALUES
-            (1,'私人笔记','索引 Rust'),(1,'下次研究','数据库'),(2,'私人笔记','Hello');"#).unwrap();
+        INSERT INTO items(id,title,body,content_type,tags,liked,archived,created_at) VALUES
+            ('00000000-0000-4000-8000-000000000001','第一篇','优化数据库的查询性能','article','["Rust","数据库"]',1,0,datetime('2026-12-01 00:05:00','utc')),
+            ('00000000-0000-4000-8000-000000000002','第二篇','优化数据库的查询性能','note','["rust","数据库"]',1,1,datetime('2026-12-02 08:00:00','utc')),
+            ('00000000-0000-4000-8000-000000000003','数据库性能优化','正文','article','["Rust"]',0,0,datetime('2026-12-03 01:00:00','utc')),
+            ('00000000-0000-4000-8000-000000000004','链接','','video','[]',0,0,datetime('2026-12-04 09:00:00','utc'));
+        INSERT INTO reader_notes(id,item_id,body,anchor_text) VALUES
+            ('00000000-0000-4000-8000-000000000001','00000000-0000-4000-8000-000000000001','私人笔记','索引 Rust'),('00000000-0000-4000-8000-000000000002','00000000-0000-4000-8000-000000000001','下次研究','数据库'),('00000000-0000-4000-8000-000000000003','00000000-0000-4000-8000-000000000002','私人笔记','Hello');"#).unwrap();
         db
     }
 
@@ -225,7 +226,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(result["items"][0]["id"], 2);
+            assert_eq!(result["items"][0]["id"], ID2);
             assert_eq!(result["next_offset"], 1);
             let last = list(
                 &db,
@@ -234,7 +235,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            assert_eq!(last["items"][0]["id"], 1);
+            assert_eq!(last["items"][0]["id"], ID1);
             assert_eq!(last["next_offset"], Value::Null);
             let only = list(
                 &db,
@@ -245,7 +246,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(only["items"].as_array().unwrap().len(), 1);
-            assert_eq!(only["items"][0]["id"], 1);
+            assert_eq!(only["items"][0]["id"], ID1);
         }
         let hit = list(
             &db,
@@ -254,7 +255,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(hit["items"][0]["id"], 3);
+        assert_eq!(hit["items"][0]["id"], ID3);
         assert_eq!(
             list(&db, parse(json!({"tags":["Rus"]})), "", false).unwrap()["items"],
             json!([])
@@ -273,14 +274,14 @@ mod tests {
     fn annotations_are_separate_from_articles_and_search_matches_both_fields() {
         let db = library();
         let hit = notes(&db, None, Some("私人 rust"), parse(json!({}))).unwrap();
-        assert_eq!(hit["items"][0]["item_id"], 1);
+        assert_eq!(hit["items"][0]["item_id"], ID1);
         assert_eq!(hit["items"][0]["anchor_text"], "索引 Rust");
         assert_eq!(hit["items"].as_array().unwrap().len(), 1);
-        let recent = notes(&db, Some(1), None, parse(json!({"limit":1}))).unwrap();
+        let recent = notes(&db, Some(ID1.into()), None, parse(json!({"limit":1}))).unwrap();
         assert_eq!(recent["items"][0]["body"], "下次研究");
         assert_eq!(recent["next_offset"], 1);
         assert!(notes(&db, None, Some(" "), parse(json!({}))).is_err());
-        assert!(notes(&db, Some(99), None, parse(json!({}))).is_err());
+        assert!(notes(&db, Some("missing".into()), None, parse(json!({}))).is_err());
         assert_eq!(
             list(&db, parse(json!({})), "私人笔记", true).unwrap()["items"],
             json!([])
@@ -290,16 +291,16 @@ mod tests {
     #[test]
     fn related_excludes_source_and_orders_by_distinct_shared_tags() {
         let db = library();
-        let hit = related(&db, parse(json!({"id":1}))).unwrap();
+        let hit = related(&db, parse(json!({"id":ID1}))).unwrap();
         assert_eq!(hit["items"].as_array().unwrap().len(), 2);
-        assert_eq!(hit["items"][0]["id"], 2);
+        assert_eq!(hit["items"][0]["id"], ID2);
         assert_eq!(hit["items"][0]["shared_tags"].as_array().unwrap().len(), 2);
-        assert_eq!(hit["items"][1]["id"], 3);
+        assert_eq!(hit["items"][1]["id"], ID3);
         assert_eq!(
-            related(&db, parse(json!({"id":4}))).unwrap()["items"],
+            related(&db, parse(json!({"id":ID4}))).unwrap()["items"],
             json!([])
         );
-        assert!(related(&db, parse(json!({"id":99}))).is_err());
+        assert!(related(&db, parse(json!({"id":"missing"}))).is_err());
         assert_eq!(
             stats(&db).unwrap(),
             json!({"total":4,"liked":2,"archived":1,"handwritten":1,"annotations":3,"tags":2})

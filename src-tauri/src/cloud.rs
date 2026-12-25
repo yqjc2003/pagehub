@@ -520,7 +520,7 @@ mod tests {
             {
                 let conn = db().unwrap();
                 crate::initialize_database(&conn).unwrap();
-                crate::image_store::insert(&conn, 1, &image).unwrap();
+                crate::image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
                 conn.execute(
                     "INSERT INTO settings VALUES ('ai_system_prompt','device-only-prompt')",
                     [],
@@ -640,7 +640,7 @@ mod tests {
                 "device-only-prompt"
             );
             assert_eq!(
-                crate::image_store::refs(&db().unwrap(), Some(1)).unwrap()[0]
+                crate::image_store::refs(&db().unwrap(), Some(crate::identity::ID1)).unwrap()[0]
                     .bytes(&dir)
                     .await
                     .unwrap(),

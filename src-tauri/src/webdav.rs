@@ -324,8 +324,8 @@ mod tests {
             let db_path = dir.join("snapshot.db");
             let db = rusqlite::Connection::open(&db_path).unwrap();
             crate::initialize_database(&db).unwrap();
-            crate::image_store::insert(&db,1,&image).unwrap();
-            crate::image_store::insert(&db,2,&image).unwrap();
+            crate::image_store::insert(&db,crate::identity::ID1,&image).unwrap();
+            crate::image_store::insert(&db,crate::identity::ID2,&image).unwrap();
             drop(db);
             let remote = Arc::new(Mutex::new(Remote::default()));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -338,7 +338,7 @@ mod tests {
             let file = dir.join("assets").join(&image.hash[..2]).join(&image.hash);
             std::fs::remove_file(&file).unwrap();
             let restored = crate::image_store::prepare_restore(&db_path,&dir).unwrap();
-            assert_eq!(crate::image_store::refs(&restored,Some(2)).unwrap().len(),1);
+            assert_eq!(crate::image_store::refs(&restored,Some(crate::identity::ID2)).unwrap().len(),1);
             drop(restored);
             assert_eq!(remote.lock().unwrap().gets,0);
             assert_eq!(image.bytes(&dir).await.unwrap(),bytes);

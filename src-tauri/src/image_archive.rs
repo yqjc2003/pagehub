@@ -21,7 +21,7 @@ pub(crate) fn missing_key(source: &str) -> String {
 
 #[derive(Serialize)]
 pub(crate) struct Status {
-    id: i64,
+    id: String,
     title: String,
     total: usize,
     saved: usize,
@@ -37,7 +37,7 @@ fn status(
 ) -> Status {
     let urls = sources(&item.body, &item.url);
     let mut result = Status {
-        id: item.id,
+        id: item.id.clone(),
         title: item.title.clone(),
         total: urls.len(),
         saved: 0,
@@ -62,24 +62,24 @@ fn status(
     result
 }
 
-fn scan(conn: &Connection, dir: &Path, id: Option<i64>) -> Result<Vec<Status>, String> {
+fn scan(conn: &Connection, dir: &Path, id: Option<String>) -> Result<Vec<Status>, String> {
     let ids = match id {
-        Some(id) => vec![id],
+        Some(ref id) => vec![id.clone()],
         None => {
             let mut stmt = conn
-                .prepare("SELECT id FROM items WHERE body <> '' ORDER BY id DESC")
+                .prepare("SELECT id FROM items WHERE body <> '' ORDER BY created_at DESC, id DESC")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |row| row.get(0))
                 .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<i64>, _>>()
+            rows.collect::<Result<Vec<String>, _>>()
                 .map_err(|e| e.to_string())?
         }
     };
     let mut verified = HashMap::new();
     let mut rows = Vec::new();
     for item_id in ids {
-        let item = get_reader_item_in_db(conn, item_id)?;
+        let item = get_reader_item_in_db(conn, &item_id)?;
         if item.content_type.is_link_only() {
             continue;
         }
@@ -97,7 +97,7 @@ fn scan(conn: &Connection, dir: &Path, id: Option<i64>) -> Result<Vec<Status>, S
 #[tauri::command]
 pub(crate) async fn scan_image_archive(
     app: tauri::AppHandle,
-    id: Option<i64>,
+    id: Option<String>,
 ) -> Result<Vec<Status>, String> {
     tauri::async_runtime::spawn_blocking(move || scan(&database(&app)?, &data_dir(&app)?, id))
         .await
@@ -127,7 +127,7 @@ impl Prepared {
         tx: &rusqlite::Transaction<'_>,
         old: &ReaderItem,
     ) -> Result<(), String> {
-        let current = get_reader_item_in_db(tx, old.id)?;
+        let current = get_reader_item_in_db(tx, &old.id)?;
         if current.body != old.body
             || current.url != old.url
             || current.content_type != old.content_type
@@ -146,13 +146,13 @@ impl Prepared {
         }
         for image in &self.images {
             if !old.images.contains(image) {
-                image_store::insert(tx, old.id, image)?;
+                image_store::insert(tx, &old.id, image)?;
             }
         }
         Ok(())
     }
 
-    pub(crate) fn insert(&self, tx: &Connection, id: i64) -> Result<(), String> {
+    pub(crate) fn insert(&self, tx: &Connection, id: &str) -> Result<(), String> {
         for image in &self.images {
             image_store::insert(tx, id, image)?;
         }
@@ -229,7 +229,7 @@ fn commit_one(conn: &mut Connection, old: &ReaderItem, image: &ImageRef) -> Resu
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let current = get_reader_item_in_db(&tx, old.id)?;
+    let current = get_reader_item_in_db(&tx, &old.id)?;
     if current.body != old.body
         || current.url != old.url
         || current.content_type != old.content_type
@@ -242,7 +242,7 @@ fn commit_one(conn: &mut Connection, old: &ReaderItem, image: &ImageRef) -> Resu
         }
     } else {
         check_capacity(&current.images, image.size)?;
-        image_store::insert(&tx, old.id, image)?;
+        image_store::insert(&tx, &old.id, image)?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -250,10 +250,10 @@ fn commit_one(conn: &mut Connection, old: &ReaderItem, image: &ImageRef) -> Resu
 #[tauri::command]
 pub(crate) async fn repair_reader_image(
     app: tauri::AppHandle,
-    id: i64,
+    id: String,
     key: String,
 ) -> Result<ImageRef, String> {
-    let item = get_reader_item_in_db(&database(&app)?, id)?;
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
     let url = item.url.as_str();
     let image = fetch_one(&item, &key, &data_dir(&app)?, |source| async move {
         assets::download_source(&source, url).await
@@ -359,10 +359,10 @@ where
 #[tauri::command]
 pub(crate) async fn repair_article_images(
     app: tauri::AppHandle,
-    id: i64,
+    id: String,
 ) -> Result<Status, String> {
     let dir = data_dir(&app)?;
-    let item = get_reader_item_in_db(&database(&app)?, id)?;
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
     if item.content_type.is_link_only() {
         return Err("这条收藏没有可修复的正文。".into());
     }
@@ -374,7 +374,7 @@ pub(crate) async fn repair_article_images(
     prepared.apply(&tx, &item)?;
     tx.commit().map_err(|e| e.to_string())?;
     let mut row = status(
-        &get_reader_item_in_db(&conn, id)?,
+        &get_reader_item_in_db(&conn, &id)?,
         &dir,
         &mut HashMap::new(),
     );
@@ -384,6 +384,7 @@ pub(crate) async fn repair_article_images(
 
 #[cfg(test)]
 mod tests {
+    use crate::identity::ID1;
     use super::*;
     use tauri::async_runtime::block_on;
 
@@ -391,7 +392,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("pagehub.sqlite3")).unwrap();
         crate::initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,title,url,body,content_type,archived) VALUES(1,'历史文章','https://example.org/a',?1,'article',1)", [body]).unwrap();
+        conn.execute("INSERT INTO items(id,title,url,body,content_type,archived) VALUES('00000000-0000-4000-8000-000000000001','历史文章','https://example.org/a',?1,'article',1)", [body]).unwrap();
         (dir, conn)
     }
 
@@ -405,8 +406,8 @@ mod tests {
             b"GIF89a",
         )
         .unwrap();
-        image_store::insert(&conn, 1, &removed).unwrap();
-        let item = get_reader_item_in_db(&conn, 1).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &removed).unwrap();
+        let item = get_reader_item_in_db(&conn, ID1).unwrap();
         let body =
             "![之前缺失](old.png) ![新增](new.png) ![](new.png) ![失败](bad.png) `![](code)`";
         let plan = block_on(prepare_with(
@@ -443,7 +444,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         repaired.apply(&tx, &saved).unwrap();
         tx.commit().unwrap();
-        let final_item = get_reader_item_in_db(&conn, 1).unwrap();
+        let final_item = get_reader_item_in_db(&conn, ID1).unwrap();
         assert_eq!(final_item.body, body);
         assert_eq!(final_item.images.len(), 3);
         assert!(scan(&conn, dir.path(), None).unwrap().is_empty());
@@ -465,12 +466,12 @@ mod tests {
         let (dir, conn) = fixture(&body);
         let cached =
             image_store::save(dir.path(), stars.into(), "image/gif".into(), b"GIF89a").unwrap();
-        image_store::insert(&conn, 1, &cached).unwrap();
-        let item = get_reader_item_in_db(&conn, 1).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &cached).unwrap();
+        let item = get_reader_item_in_db(&conn, ID1).unwrap();
         let html = markdown::render_refs(&body, &item.images).unwrap();
         assert!(!html.contains(&cached.hash));
         assert_eq!(html.matches("pagehub-image:").count(), 1);
-        let rows = scan(&conn, dir.path(), Some(1)).unwrap();
+        let rows = scan(&conn, dir.path(), Some(ID1.to_owned())).unwrap();
         assert_eq!((rows[0].saved, rows[0].total), (0, 1));
         assert_eq!(rows[0].pending_hashes.len(), 1);
         let download = |src: String| {
@@ -484,7 +485,7 @@ mod tests {
             assert_eq!(plan.images.len(), 1);
             assert_eq!(plan.images[0].source, "chart.png");
         }
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, body);
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().body, body);
         assert!(cached.cached(dir.path()).is_ok());
     }
 
@@ -498,21 +499,21 @@ mod tests {
             b"GIF89a",
         )
         .unwrap();
-        image_store::insert(&conn, 1, &image).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
         let mut stale = image.clone();
         stale.source = "old.gif".into();
-        image_store::insert(&conn, 1, &stale).unwrap();
-        conn.execute("INSERT INTO items(id,title,body,content_type) VALUES(2,'视频','![](cover)','video'), (3,'手写文章','![](https://example.org/i.jpg)','note')", []).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &stale).unwrap();
+        conn.execute("INSERT INTO items(id,title,body,content_type) VALUES('00000000-0000-4000-8000-000000000002','视频','![](cover)','video'), ('00000000-0000-4000-8000-000000000003','手写文章','![](https://example.org/i.jpg)','note')", []).unwrap();
         let rows = scan(&conn, dir.path(), None).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[1].id, rows[1].total, rows[1].saved), (1, 2, 1));
+        assert_eq!((rows[1].id.as_str(), rows[1].total, rows[1].saved), (ID1, 2, 1));
         let file = dir
             .path()
             .join("assets")
             .join(&image.hash[..2])
             .join(&image.hash);
         std::fs::write(&file, b"GIF87a").unwrap();
-        let rows = scan(&conn, dir.path(), Some(1)).unwrap();
+        let rows = scan(&conn, dir.path(), Some(ID1.to_owned())).unwrap();
         assert_eq!(rows[0].saved, 0);
         assert_eq!(rows[0].pending_hashes[&image.hash], 1);
         let changed =
@@ -520,7 +521,7 @@ mod tests {
         assert!(block_on(restore(&image, dir.path(), &changed)).is_err());
         assert!(image.cached(dir.path()).is_err());
         std::fs::remove_file(file).unwrap();
-        assert_eq!(scan(&conn, dir.path(), Some(1)).unwrap()[0].saved, 0);
+        assert_eq!(scan(&conn, dir.path(), Some(ID1.to_owned())).unwrap()[0].saved, 0);
         let original =
             |_: String| std::future::ready(Ok(("image/gif".to_owned(), b"GIF89a".to_vec())));
         block_on(restore(&image, dir.path(), &original)).unwrap();
@@ -536,7 +537,7 @@ mod tests {
             std::future::ready(Ok(("image/gif".into(), b"GIF89a".to_vec())))
         }));
         let tx = conn.transaction().unwrap();
-        crate::create_note_article_in_db(
+        let id = crate::create_note_article_in_db(
             &tx,
             crate::NewNoteArticle {
                 title: "手写文章".into(),
@@ -546,10 +547,9 @@ mod tests {
             },
         )
         .unwrap();
-        let id = tx.last_insert_rowid();
-        plan.insert(&tx, id).unwrap();
+        plan.insert(&tx, &id).unwrap();
         tx.commit().unwrap();
-        let item = get_reader_item_in_db(&conn, id).unwrap();
+        let item = get_reader_item_in_db(&conn, &id).unwrap();
         assert_eq!(item.images.len(), 1);
         assert_eq!(
             markdown::render_refs(body, &item.images)
@@ -570,8 +570,8 @@ mod tests {
             b"GIF89a",
         )
         .unwrap();
-        image_store::insert(&conn, 1, &image).unwrap();
-        let old = get_reader_item_in_db(&conn, 1).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
+        let old = get_reader_item_in_db(&conn, ID1).unwrap();
         let mut body = old.body.clone();
         for i in 0..assets::MAX_IMAGES {
             body.push_str(&format!(" ![]({i}.gif)"));
@@ -586,9 +586,9 @@ mod tests {
         assert_eq!(plan.images.len(), assets::MAX_IMAGES);
         assert_eq!(plan.failures.values().sum::<usize>(), 1);
         image.source = "sync.gif".into();
-        image_store::insert(&conn, 1, &image).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
         assert!(crate::update_reader_body_in_db(&mut conn, &old, &body, &plan).is_err());
-        let current = get_reader_item_in_db(&conn, 1).unwrap();
+        let current = get_reader_item_in_db(&conn, ID1).unwrap();
         assert_eq!(current.images.len(), 2);
         assert_eq!(current.body, old.body);
     }
@@ -611,8 +611,8 @@ mod tests {
     #[test]
     fn single_retries_merge_in_parallel_reject_unrelated_sources_and_preserve_edits() {
         let (dir, mut conn) = fixture("![](first.png) ![](second.png) ![](first.png)");
-        let item = get_reader_item_in_db(&conn, 1).unwrap();
-        let pending = scan(&conn, dir.path(), Some(1)).unwrap();
+        let item = get_reader_item_in_db(&conn, ID1).unwrap();
+        let pending = scan(&conn, dir.path(), Some(ID1.to_owned())).unwrap();
         assert_eq!(pending[0].pending_hashes.len(), 2);
         let download = |source: String| {
             let mut data = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -643,7 +643,7 @@ mod tests {
         commit_one(&mut conn, &item, &first).unwrap();
         commit_one(&mut conn, &item, &second).unwrap();
         commit_one(&mut conn, &item, &first).unwrap();
-        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        let saved = get_reader_item_in_db(&conn, ID1).unwrap();
         assert_eq!(saved.body, item.body);
         assert_eq!(saved.images.len(), 2);
         assert!(scan(&conn, dir.path(), None).unwrap().is_empty());
@@ -658,16 +658,16 @@ mod tests {
             first
         );
         assert!(first.cached(dir.path()).is_ok());
-        conn.execute("UPDATE items SET body='新正文' WHERE id=1", [])
+        conn.execute("UPDATE items SET body='新正文' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
         assert!(commit_one(&mut conn, &item, &first).is_err());
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, "新正文");
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().body, "新正文");
     }
 
     #[test]
     fn rejects_local_and_unresolvable_note_sources_without_losing_the_body() {
         let (dir, mut conn) = fixture("");
-        let old = get_reader_item_in_db(&conn, 1).unwrap();
+        let old = get_reader_item_in_db(&conn, ID1).unwrap();
         let body = "![](file:///private.png) ![](http://127.0.0.1/image)";
         let plan = block_on(prepare_edit(Some(&old), body, dir.path())).unwrap();
         assert_eq!(plan.failures.values().sum::<usize>(), 2);

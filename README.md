@@ -71,24 +71,26 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 
 只有 `pagehub_save` 会写入收藏，其余八个工具均为只读。搜索会维护本机索引，不改动文章、阅读状态或云同步时间。阅读批注和划线原文默认不开放。可在「设置 → MCP 设置」分别为 HTTP 和 stdio 开启批注权限，保存后下次调用生效。HTTP 还需允许读取正文，关闭正文授权会同时撤销 HTTP 批注权限。权限适用于本机使用相同连接方式和资料库的所有客户端，不随云同步或备份迁移。
 
+文章和批注的 ID 已改为 UUID 字符串。调用工具时请直接传回列表或搜索结果中的 `id`、`item_id` 或 `note_id`。旧客户端缓存的数字 ID 需要重新查询。
+
 | MCP 工具 | 示例参数 | 返回内容 |
 | --- | --- | --- |
 | `pagehub_stats` | `{}` | 收藏、喜欢、归档、手写文章、批注和标签的数量。通过 `permissions.read_body`、`permissions.read_notes` 查看当前连接的读取权限 |
 | `pagehub_list` | `{"tags":["Rust"],"liked":true,"archived":false}` | 按收录顺序从新到旧列出收藏，不返回正文 |
 | `pagehub_search` | `{"query":"Rust 并发","limit":10,"offset":0}` | 收藏数组，跨视图检索，包含归档。正文命中且已授权时提供 `snippet` 和 `snippet_offset`。省略查询词按最新收录排序。默认 10 条，最多 50 条 |
-| `pagehub_read` | `{"id":12,"offset":0,"limit":4000}` 或 `{"url":"https://example.com/"}` | 按 ID 或完整网址读取正文，默认返回 Markdown。`format` 可选 `markdown`、`text`、`html`，`body_format` 标识返回格式，`source_format` 标识保存格式。另返回标题、原始网址、类型、标签及收藏状态。按字符分页，默认 4000 字符，最多 12000 字符。将 `next_offset` 用作下一页的 `offset`，为 `null` 时结束 |
+| `pagehub_read` | `{"id":"978fbe36-afaa-4e24-a27e-20b3c7536fea","offset":0,"limit":4000}` 或 `{"url":"https://example.com/"}` | 按 ID 或完整网址读取正文，默认返回 Markdown。`format` 可选 `markdown`、`text`、`html`，`body_format` 标识返回格式，`source_format` 标识保存格式。另返回标题、原始网址、类型、标签及收藏状态。按字符分页，默认 4000 字符，最多 12000 字符。将 `next_offset` 用作下一页的 `offset`，为 `null` 时结束 |
 | `pagehub_list_tags` | `{}` | 已有标签 |
-| `pagehub_related` | `{"id":12}` | 按共同标签数降序列出其他收藏，返回 `shared_tags`。无共同标签则返回空列表 |
-| `pagehub_get_notes` | `{"id":12}` | 指定文章的批注和划线原文，按最新添加排序，需批注授权 |
-| `pagehub_search_notes` | `{"query":"缓存 性能","item_id":12}` | 在批注正文和划线原文中查找全部关键词，按字面匹配。省略 `item_id` 搜索全部批注，需批注授权 |
+| `pagehub_related` | `{"id":"978fbe36-afaa-4e24-a27e-20b3c7536fea"}` | 按共同标签数降序列出其他收藏，返回 `shared_tags`。无共同标签则返回空列表 |
+| `pagehub_get_notes` | `{"id":"978fbe36-afaa-4e24-a27e-20b3c7536fea"}` | 指定文章的批注和划线原文，按最新添加排序，需批注授权 |
+| `pagehub_search_notes` | `{"query":"缓存 性能","item_id":"978fbe36-afaa-4e24-a27e-20b3c7536fea"}` | 在批注正文和划线原文中查找全部关键词，按字面匹配。省略 `item_id` 搜索全部批注，需批注授权 |
 | `pagehub_save` | `{"url":"https://example.com/"}` | 新增和已有收藏均返回 `id`，重复收录不会覆盖已有内容 |
 
 ### 用 MCP 定位章节和段落
 
 `pagehub_search` 的 `scope` 默认为 `article`。使用 `section` 或 `paragraph` 需要正文读取权限和非空关键词，可加 `item_id` 限定一篇文章。先用本机 SQLite FTS5 和 BM25 筛选并排序文章，再按文中顺序返回同时满足关键词的片段。章节从标题到下一个标题，标题前的引言单列，无标题时全文为一个章节。段落模式将标题、段落、引用、列表项、表格和代码块分别作为检索单元。结果附带标题路径 `heading_path`。不建立向量库，不额外保存 Markdown 副本。
 
-1. 使用 `pagehub_search` 查询 `{"query":"Tika","scope":"paragraph","item_id":12}`。
-2. 将选中结果的 `id`、`offset` 和 `end_offset` 传给 `pagehub_read`，例如 `{"id":12,"offset":80,"end_offset":168}`。
+1. 使用 `pagehub_search` 查询 `{"query":"Tika","scope":"paragraph","item_id":"978fbe36-afaa-4e24-a27e-20b3c7536fea"}`。
+2. 将选中结果的 `id`、`offset` 和 `end_offset` 传给 `pagehub_read`，例如 `{"id":"978fbe36-afaa-4e24-a27e-20b3c7536fea","offset":80,"end_offset":168}`。
 3. 若返回 `next_offset`，仅更新 `offset`，原样带上 `end_offset`，直至 `next_offset` 为 null。
 
 `snippet_offset` 以及片段起止位置均按默认 Markdown 的 Unicode 字符计数，从零开始，结束位置不包含在内。搜索请求的 `offset` 仍按结果条数计。改用纯文本或 HTML 读取时请从零开始，后续使用该格式返回的分页位置。旧版按 HTML 源码记录的位置不可复用。
@@ -120,6 +122,10 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 SQLite 数据库和归档图片位于应用的本地数据目录，AI 密钥保存在该目录的 `.env.local`；阅读位置保存在本地 WebView 存储中。开发或隔离测试可使用环境变量 `PAGEHUB_DATA_DIR` 指定其他绝对路径，此操作不会迁移已有数据。
 
 Windows 资料库位于 `%LOCALAPPDATA%\tech.sxyicheng.pagehub\library`，数据库名为 `pagehub.sqlite3`。升级前退出旧客户端和 MCP 进程。首次打开时会复制旧版资料库、离线图片、备份和服务设置；安装程序会迁移已有的 WebView2 阅读记录。升级后请重新复制 stdio 配置，并重新加载新版浏览器扩展。
+
+**共用同一云端资料库的设备请一并升级，完成前暂停同步。** 首次打开数字主键的资料库时，应用会先在 `backups/pre-uuid-*.sqlite3` 保存原数据库，再将文章和批注主键及相关引用改为 UUID。旧版客户端无法读取新版快照。新版可在本地转换旧快照，转换本身不改变同步时间。
+
+`sync-local.db` 在本机保存设备标识，以及从升级起通过 PageHub 新增、修改和删除文章、批注、标签和图片引用的记录。历史记录可能保留修改前或已删除的内容，目前不会自动清理。云端仍同步整库快照和归档图片，云端快照和导出的 ZIP 均不包含此日志。
 
 在「备份与同步」中选择百度网盘、OneDrive 或 WebDAV，分别添加多个账号或目录。第一个位置为主库，其他位置为从库。主库按设置的方向同步，成功后依次向从库写入快照。从库数据较新时跳过覆盖。点「设为主库」可直接切换到双向同步，原主库改为从库。自动同步需要开启主库和相应从库的自动同步。「同步全部」包含关闭自动同步的位置。
 

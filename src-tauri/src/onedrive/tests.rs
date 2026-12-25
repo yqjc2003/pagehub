@@ -305,7 +305,7 @@ fn graph_backup_repair_restore_and_conflicts() {
         {
             let conn = db().unwrap();
             crate::initialize_database(&conn).unwrap();
-            image_store::insert(&conn, 1, &image).unwrap();
+            image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
             conn.execute(
                 "INSERT INTO settings VALUES ('ai_system_prompt','private-setting')",
                 [],

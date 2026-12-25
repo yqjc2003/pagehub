@@ -202,8 +202,8 @@ struct ReadQuery {
     format: Format,
     /// Exclusive character boundary in this format. Pass the same end_offset on every page.
     end_offset: Option<u32>,
-    /// Saved item ID. Provide either id or url, never both.
-    id: Option<i64>,
+    /// Saved item UUID. Provide either id or url, never both.
+    id: Option<String>,
     /// Exact saved HTTP(S) URL, including query and fragment. Local lookup only.
     url: Option<String>,
     /// Zero-based character offset, e.g. snippet_offset or next_offset.
@@ -216,7 +216,7 @@ fn read_page(db: &rusqlite::Connection, args: ReadQuery) -> Result<serde_json::V
     let offset = args.offset.unwrap_or(0) as usize;
     let limit = args.limit.unwrap_or(4000).clamp(1, 12000) as usize;
     let (field, key) = match (args.id, args.url) {
-        (Some(id), None) => ("id", rusqlite::types::Value::Integer(id)),
+        (Some(id), None) => ("id", rusqlite::types::Value::Text(id)),
         (None, Some(raw)) => {
             let url = Url::parse(raw.trim())
                 .ok()
@@ -234,7 +234,7 @@ fn read_page(db: &rusqlite::Connection, args: ReadQuery) -> Result<serde_json::V
             let kind = crate::content_kind::ContentKind::from_stored(row.get_ref(4)?.as_str()?, url.as_deref().unwrap_or(""));
             let tags: Vec<String> = serde_json::from_str(row.get_ref(5)?.as_str()?).unwrap_or_default();
             Ok((json!({
-                "id": row.get::<_,i64>(0)?, "title":row.get::<_,String>(1)?, "url":url,
+                "id": row.get::<_,String>(0)?, "title":row.get::<_,String>(1)?, "url":url,
                 "content_type":kind, "tags":tags, "created_at":row.get::<_,String>(6)?,
                 "liked":row.get::<_,bool>(7)?, "archived":row.get::<_,bool>(8)?
             }),row.get::<_,String>(3)?,url.unwrap_or_default()))
@@ -315,7 +315,7 @@ impl LocalServer {
         }
         let normalized = url.as_str().to_string();
         let existing = database(&self.app).and_then(|db|
-            db.query_row("SELECT id FROM items WHERE url=?1", [&normalized], |row| row.get::<_, i64>(0))
+            db.query_row("SELECT id FROM items WHERE url=?1", [&normalized], |row| row.get::<_, String>(0))
                 .optional().map_err(|e| e.to_string()))
             .map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
         if let Some(id) = existing {
@@ -382,7 +382,7 @@ impl LocalServer {
         let db = database(&self.app).map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
         let created = save_item_in_db_with_options(&db, item, true)
             .map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
-        let id: i64 = db.query_row("SELECT id FROM items WHERE url=?1", [&normalized], |r| r.get(0))
+        let id: String = db.query_row("SELECT id FROM items WHERE url=?1", [&normalized], |r| r.get(0))
             .map_err(|err| rmcp::ErrorData::internal_error(err.to_string(), None))?;
         if created {
             let _ = self.app.emit("collection-changed", ());
@@ -733,15 +733,15 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::initialize_database(&db).unwrap();
         db.execute_batch(
-            "INSERT INTO items(title,body) VALUES('手写','甲🍎乙丙');
-            INSERT INTO reader_notes(item_id,body) VALUES(1,'私人批注');",
+            "INSERT INTO items(id,title,body) VALUES('00000000-0000-4000-8000-000000000001','手写','甲🍎乙丙');
+            INSERT INTO reader_notes(item_id,body) VALUES('00000000-0000-4000-8000-000000000001','私人批注');",
         )
         .unwrap();
-        let read = |id, offset| {
+        let read = |id: &str, offset| {
             read_page(
                 &db,
                 ReadQuery {
-                    id: Some(id),
+                    id: Some(id.to_owned()),
                     url: None,
                     offset: Some(offset),
                     limit: Some(2),
@@ -750,15 +750,15 @@ mod tests {
                 },
             )
         };
-        let page = read(1, 0).unwrap();
+        let page = read(crate::identity::ID1, 0).unwrap();
         assert_eq!(page["body"], "甲🍎");
         assert_eq!(page["next_offset"], 2);
         assert_eq!(page["total_chars"], 4);
         assert!(!page.to_string().contains("私人批注"));
-        assert_eq!(read(1, 2).unwrap()["body"], "乙丙");
-        assert!(read(1, 2).unwrap()["next_offset"].is_null());
-        assert_eq!(read(1, 4).unwrap()["body"], "");
-        assert!(read(2, 0).is_err());
+        assert_eq!(read(crate::identity::ID1, 2).unwrap()["body"], "乙丙");
+        assert!(read(crate::identity::ID1, 2).unwrap()["next_offset"].is_null());
+        assert_eq!(read(crate::identity::ID1, 4).unwrap()["body"], "");
+        assert!(read(crate::identity::ID2, 0).is_err());
     }
 
     #[test]
@@ -782,14 +782,14 @@ mod tests {
             assert!(!saved.contains(junk), "{saved}");
         }
         db.execute(
-            "INSERT INTO items(title,body,url) VALUES('测试',?1,?2)",
+            "INSERT INTO items(id,title,body,url) VALUES('00000000-0000-4000-8000-000000000001','测试',?1,?2)",
             (&saved, url),
         )
         .unwrap();
         let read = |value| read_page(&db, serde_json::from_value(value).unwrap()).unwrap();
         let search =
             |args, access| library::search(&db, serde_json::from_value(args).unwrap(), access);
-        let page = read(json!({"id":1}));
+        let page = read(json!({"id":crate::identity::ID1}));
         let md = page["body"].as_str().unwrap();
         assert_eq!(page["body_format"], "markdown");
         assert_eq!(page["source_format"], "html");
@@ -799,11 +799,11 @@ mod tests {
                 && md.contains("  <dependencyManagement>\n    Tika"),
             "{md}"
         );
-        assert!(read(json!({"id":1,"format":"html"}))["body"]
+        assert!(read(json!({"id":crate::identity::ID1,"format":"html"}))["body"]
             .as_str()
             .unwrap()
             .contains("<h2>"));
-        let plain = read(json!({"id":1,"format":"text"}));
+        let plain = read(json!({"id":crate::identity::ID1,"format":"text"}));
         assert!(!plain["body"].as_str().unwrap().contains("##"));
         assert_eq!(
             plain["total_chars"],
@@ -813,20 +813,20 @@ mod tests {
         let hit = &article["items"][0];
         assert!(hit["snippet_offset"].as_u64().unwrap() > 0);
         assert_eq!(
-            read(json!({"id":1,"offset":hit["snippet_offset"],"limit":200}))["body"],
+            read(json!({"id":crate::identity::ID1,"offset":hit["snippet_offset"],"limit":200}))["body"],
             hit["snippet"]
         );
         let section = search(
-            json!({"query":"依赖 Tika","scope":"section","item_id":1}),
+            json!({"query":"依赖 Tika","scope":"section","item_id":crate::identity::ID1}),
             true,
         )
         .unwrap();
         let hit = &section["items"][0];
         assert_eq!(hit["heading_path"], json!(["引入依赖"]), "{section}");
         let first =
-            read(json!({"id":1,"offset":hit["offset"],"end_offset":hit["end_offset"],"limit":8}));
+            read(json!({"id":crate::identity::ID1,"offset":hit["offset"],"end_offset":hit["end_offset"],"limit":8}));
         let last =
-            read(json!({"id":1,"offset":first["next_offset"],"end_offset":hit["end_offset"]}));
+            read(json!({"id":crate::identity::ID1,"offset":first["next_offset"],"end_offset":hit["end_offset"]}));
         assert!(first["body"].as_str().unwrap().starts_with("## 引入依赖"));
         assert!(last["body"]
             .as_str()
@@ -840,7 +840,7 @@ mod tests {
         assert_eq!(paragraphs["next_offset"], 1);
         let hit = &paragraphs["items"][0];
         assert_eq!(
-            read(json!({"id":1,"offset":hit["offset"],"end_offset":hit["end_offset"]}))["body"],
+            read(json!({"id":crate::identity::ID1,"offset":hit["offset"],"end_offset":hit["end_offset"]}))["body"],
             "在 Spring Boot 中使用 Apache Tika。"
         );
         let last = search(json!({"query":"Tika","scope":"paragraph","offset":1}), true).unwrap();
@@ -851,7 +851,7 @@ mod tests {
             .contains("dependencyManagement"));
         for args in [
             json!({"query":"Tika 依赖","scope":"paragraph"}),
-            json!({"query":"Tika","scope":"section","item_id":2}),
+            json!({"query":"Tika","scope":"section","item_id":crate::identity::ID2}),
             json!({"query":"Tika","scope":"section","liked":true}),
         ] {
             assert_eq!(search(args, true).unwrap()["items"], json!([]));
@@ -865,9 +865,9 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::initialize_database(&db).unwrap();
         db.execute_batch(
-            r#"INSERT INTO items(title,url,body,tags,liked) VALUES
-            ('只有链接','https://example.org/?page=1','','[]',0),
-            ('有正文','https://example.org/?page=2','内容','["学习"]',1);"#,
+            r#"INSERT INTO items(id,title,url,body,tags,liked) VALUES
+            ('00000000-0000-4000-8000-000000000001','只有链接','https://example.org/?page=1','','[]',0),
+            ('00000000-0000-4000-8000-000000000002','有正文','https://example.org/?page=2','内容','["学习"]',1);"#,
         )
         .unwrap();
         let read = |value| read_page(&db, serde_json::from_value(value).unwrap());
@@ -876,14 +876,14 @@ mod tests {
             false
         );
         let page = read(json!({"url":"https://EXAMPLE.org?page=2"})).unwrap();
-        assert_eq!(page, read(json!({"id":2})).unwrap());
+        assert_eq!(page, read(json!({"id":crate::identity::ID2})).unwrap());
         assert_eq!(page["tags"], json!(["学习"]));
         assert_eq!(page["liked"], true);
         assert_eq!(page["has_body"], true);
         assert_eq!(page["body"], "内容");
         for invalid in [
             json!({}),
-            json!({"id":1,"url":"https://example.org/?page=2"}),
+            json!({"id":crate::identity::ID1,"url":"https://example.org/?page=2"}),
             json!({"url":"file:///test"}),
             json!({"url":"https://example.org/?page=3"}),
         ] {

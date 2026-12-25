@@ -296,8 +296,8 @@ mod tests {
         crate::initialize_database(&source).unwrap();
         source
             .execute_batch(
-                "INSERT INTO items(title,body) VALUES('saved','text');
-            INSERT INTO reader_notes(item_id,body) VALUES(1,'note');
+                "INSERT INTO items(id,title,body) VALUES('00000000-0000-4000-8000-000000000001','saved','text');
+            INSERT INTO reader_notes(item_id,body) VALUES('00000000-0000-4000-8000-000000000001','note');
             INSERT INTO custom_tags VALUES('tag')",
             )
             .unwrap();
@@ -308,7 +308,7 @@ mod tests {
             b"\x89PNG\r\n\x1a\n",
         )
         .unwrap();
-        image_store::insert(&source, 1, &image).unwrap();
+        image_store::insert(&source, crate::identity::ID1, &image).unwrap();
         source
             .execute("UPDATE sync_clock SET updated_ms=100", [])
             .unwrap();
@@ -456,8 +456,8 @@ mod tests {
         crate::initialize_database(&conn).unwrap();
         let png = b"\x89PNG\r\n\x1a\n";
         let image = image_store::save(dir, "pic".into(), "image/png".into(), png).unwrap();
-        image_store::insert(&conn, 1, &image).unwrap();
-        image_store::insert(&conn, 2, &image).unwrap();
+        image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
+        image_store::insert(&conn, crate::identity::ID2, &image).unwrap();
         for key in AI_KEYS {
             conn.execute(
                 "INSERT OR REPLACE INTO settings VALUES (?1,'private-ai-value')",

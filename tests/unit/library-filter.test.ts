@@ -9,6 +9,17 @@ describe('桌面收藏筛选', () => {
     expect(sortLibraryResults([...hits], 'oldest')[0].id).toBe(1);
   });
 
+  it('按 UUID 关联文章与批注，并在同一时间按主键稳定排序', () => {
+    const articles = ['10aaaaaa', '2aaaaaaa'].map(prefix => ({
+      id: prefix + '-1111-4111-8111-aaaaaaaaaaaa', created_at: '2026-12-25', tags: []
+    }));
+    const note = { item_id: articles[1].id, body: '正文' };
+    expect(inspirationGroups(articles, [note])).toEqual([
+      { item: articles[1], standalone: false, entries: [note] }
+    ]);
+    expect(sortLibraryResults([...articles], 'newest')).toEqual([...articles].reverse());
+  });
+
   it('按字面高亮中文、英文与代码中的符号', () => {
     expect(matchPattern('  ')).toBeNull();
     expect('用C++写[知识库]'.match(matchPattern('知识 知识库 c++ [ ]')!)).toEqual(['C++', '[', '知识库', ']']);

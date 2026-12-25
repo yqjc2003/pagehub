@@ -773,8 +773,8 @@ mod cloud_publication_tests {
             let path = dir.join("articles.db");
             let db = rusqlite::Connection::open(&path).unwrap();
             crate::initialize_database(&db).unwrap();
-            crate::image_store::insert(&db,1,&image).unwrap();
-            crate::image_store::insert(&db,2,&image).unwrap();
+            crate::image_store::insert(&db,crate::identity::ID1,&image).unwrap();
+            crate::image_store::insert(&db,crate::identity::ID2,&image).unwrap();
             drop(db);
             let client = reqwest::Client::new();
             upload_images(None,&dir,&client,"test",&path,&file_api,&upload_api).await.unwrap();
