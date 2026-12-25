@@ -17,12 +17,16 @@ describe('浏览器扩展', () => {
     expect(hooks).toContain('WriteRegStr ' + key + ' "" "$INSTDIR\\pagehub-firefox.json"');
     expect(hooks).toContain('DeleteRegKey ' + key);
   });
-  it('允许商店版扩展连接桌面收录程序', () => {
-    const id = 'phnicdbfpkjcbfgfbgijaaclmfncibdk';
-    expect(read('src-tauri/src/main.rs')).toContain(`https://microsoftedge.microsoft.com/addons/detail/${id}`);
+  it.each([
+    ['chrome', 'https://chromewebstore.google.com/detail', 'kdifiohjoggipnfbbhkhlkdkomaekajj'],
+    ['edge', 'https://microsoftedge.microsoft.com/addons/detail', 'phnicdbfpkjcbfgfbgijaaclmfncibdk'],
+  ])('%s 的安装入口与本机通信允许的商店 ID 一致', (browser, store, id) => {
+    const url = `${store}/${id}`;
+    expect(read('src/index.html')).toContain(`data-browser="${browser}"`);
+    expect(read('src-tauri/src/main.rs')).toContain(url);
+    expect(read('website/index.html')).toContain(`href="${url}"`);
     const host = read('src-tauri/installer-hooks.nsh').match(/FileWrite \$0 '(.+)'/)![1];
     expect(JSON.parse(host).allowed_origins).toContain(`chrome-extension://${id}/`);
-    expect(JSON.parse(host).allowed_origins).toContain('chrome-extension://kdifiohjoggipnfbbhkhlkdkomaekajj/');
   });
 
   it.each([

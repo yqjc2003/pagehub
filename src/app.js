@@ -431,17 +431,23 @@ document.querySelector('#open-extension').addEventListener('click', () => {
   document.querySelector('#extension-dialog').showModal();
 });
 document.querySelector('#close-extension').addEventListener('click', () => document.querySelector('#extension-dialog').close());
-document.querySelector('#open-edge-extension').addEventListener('click', async () => {
-  extensionStatus.textContent = '';
-  try { await invoke('open_edge_extension'); }
-  catch (error) { extensionStatus.textContent = String(error); }
-});
+for (const button of document.querySelectorAll('#extension-dialog [data-browser]')) {
+  button.addEventListener('click', async () => {
+    extensionStatus.textContent = '';
+    try { await invoke('open_extension_store', { browser: button.dataset.browser }); }
+    catch (error) {
+      extensionStatus.textContent = String(error);
+      extensionStatus.scrollIntoView({ block: 'nearest' });
+    }
+  });
+}
 document.querySelector('#export-extension').addEventListener('click', async () => {
   extensionStatus.textContent = '';
   try {
     const path = await invoke('export_browser_extension', { format: 'zip' });
     if (path) extensionStatus.textContent = `插件包已保存：${path}`;
   } catch (error) { extensionStatus.textContent = `导出失败：${error}`; }
+  if (extensionStatus.textContent) extensionStatus.scrollIntoView({ block: 'nearest' });
 });
 function snapshotLocalStorage() {
   const snapshot = {};

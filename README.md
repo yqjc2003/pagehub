@@ -101,7 +101,13 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 
 [PageHub Skill](skills/pagehub/SKILL.md) 可将网址交给正在运行的客户端。Windows 下执行 `pnpm skill:install` 可为当前用户安装 Skill。
 
-请先运行 PageHub 1.0.1 或更高版本的 Windows 安装程序，再用 Edge 从 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk) 获取扩展。升级旧版客户端时也需要运行安装程序，以便注册商店版的本机通信权限。Chrome 用户可在「设置 → 浏览器插件 → Chrome 或手动安装」中导出 ZIP。点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
+先运行最新版 PageHub Windows 安装程序，注册扩展所需的本机通信权限。升级旧版客户端时也需要运行安装程序。在「设置 → 浏览器插件」中，点击常用浏览器旁的「打开商店」，然后在浏览器中确认添加扩展。
+
+- 用 Google Chrome 打开 [Chrome 应用商店](https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj)，点击「添加至 Chrome」。
+- 用 Microsoft Edge 打开 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk)，点击「获取」。
+- Firefox 版暂未上架。
+
+无法访问商店时，可在「设置 → 浏览器插件 → 手动安装」中导出 ZIP，按提示在 Chrome 或 Edge 中加载。安装后，点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
 
 如需收录文字灵感，安装包含灵感功能的配套客户端和扩展，在 HTTP(S) 网页选中文字（最多 10000 字），右键选择「收录为灵感」。只保存选中文字、页面标题及来源链接，不读取或收录整页，也不调用 AI；可对同一页面收录多个不同片段。随后在「灵感」中编辑标签，或打开来源链接。
 

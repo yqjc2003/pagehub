@@ -1669,15 +1669,35 @@ fn replace_reader_source_in_db(
     get_reader_item_in_db(conn, existing.id)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExtensionBrowser {
+    Chrome,
+    Edge,
+}
+
 #[tauri::command]
-fn open_edge_extension() -> Result<(), String> {
-    const STORE_URL: &str =
-        "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk";
-    #[cfg(windows)]
-    let opened = open::with_detached(STORE_URL, "msedge.exe");
-    #[cfg(not(windows))]
-    let opened = open::that_detached(STORE_URL);
-    opened.map_err(|_| format!("无法打开 Microsoft Edge，请复制链接到 Edge 中访问：{STORE_URL}"))
+fn open_extension_store(browser: ExtensionBrowser) -> Result<(), String> {
+    let (name, executable, url) = match browser {
+        ExtensionBrowser::Chrome => (
+            "Google Chrome",
+            "chrome.exe",
+            "https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj",
+        ),
+        ExtensionBrowser::Edge => (
+            "Microsoft Edge",
+            "msedge.exe",
+            "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk",
+        ),
+    };
+    let opened = if cfg!(windows) {
+        open::with_detached(url, executable)
+    } else {
+        open::that_detached(url)
+    };
+    opened.map_err(|_| {
+        format!("无法打开 {name}。请确认已安装该浏览器，或复制以下链接到 {name} 中打开：\n{url}")
+    })
 }
 
 #[tauri::command]
@@ -2050,7 +2070,7 @@ fn main() {
             export_backup,
             restore_backup,
             export_browser_extension,
-            open_edge_extension,
+            open_extension_store,
             export_markdown,
             export_html,
             convert_to_markdown,
