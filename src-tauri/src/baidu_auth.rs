@@ -573,7 +573,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
     result
 }
 
-pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections::HashMap<String, String>, mode: String, token: String, expected: Option<i64>) -> crate::cloud::Outcome {
+pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections::HashMap<String, String>, mode: String, token: String, plan: &mut crate::sync_decision::SyncPlan) -> crate::cloud::Outcome {
     report_progress(&app, "正在比较本地和云端备份", None);
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
     // Cloud downloads can take arbitrarily long when the provider throttles transfer speeds.
@@ -600,17 +600,14 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             _ => return Err("云端数据库和时间文件不完整，已停止同步".into()),
         };
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
-        if expected.is_some_and(|t| t != local_time) { return Err("主库同步后本地数据已变化，请重新同步".into()); }
-        let decision = crate::sync_decision::decide(local_time, remote_time, remote.is_some()).map_err(str::to_string)?;
-        if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+        if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
-        let decision = crate::sync_decision::upgrade_snapshot(decision, legacy_remote || source.old_name, &mode);
-        match crate::sync_decision::allow_mode(decision, &mode).map_err(str::to_string)? {
+        match plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name)? {
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
-                if expected.is_some() {
+                if plan.replica.is_some() {
                     crate::local_backup::snapshot(&observer, &local)?;
-                    if snapshot_time(&local)? != local_time {return Err("同步期间本地数据已变化".into());}
+                    if snapshot_time(&local)? != local_time {return Err(crate::sync_decision::LOCAL_CHANGED.into());}
                     upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
                 }
                 Ok(("本地与云端已是最新".into(),Some(local_time)))
@@ -618,11 +615,10 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             Some(crate::sync_decision::SyncDecision::Upload) => {
                 report_progress(&app, "正在准备数据库快照", None);
                 crate::local_backup::snapshot(&observer, &local)?;
-                if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
-                if expected.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
+                if plan.replica.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
                 upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("上传图片期间本地数据发生变化，请重试".into()); }
                 let bytes = std::fs::read(&local).map_err(|_| "读取本地快照失败")?;
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 let (old_db, old_clock) = if source.old_name { (None, None) } else { (remote.as_ref(), remote_clock.as_ref()) };
@@ -638,11 +634,12 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 report_progress(&app, "正在备份并还原本地数据库", None);
                 crate::save_sync_backup(&app, &local_storage, None)?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let staged = crate::image_store::prepare_restore(&temp,&dir)?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let mut target = crate::database(&app)?;
                 crate::local_backup::preserve_ai(&staged, &target)?;
+                crate::sync_decision::check_restore(&observer,version)?;
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
                 drop(backup);

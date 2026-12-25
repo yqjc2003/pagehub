@@ -1,7 +1,7 @@
 pub mod auth;
 use crate::{
     image_store::{self, ImageRef},
-    sync_decision::{self, SyncDecision},
+    sync_decision::{self, SyncDecision, SyncPlan, LOCAL_CHANGED},
 };
 use axum::body::Bytes;
 use futures_util::{stream, TryStreamExt};
@@ -19,7 +19,6 @@ const CHUNK: usize = 5 * 1024 * 1024; // 16 x 320 KiB
                                       // Keep ordinary archive creation to one request. Larger transfers use resumable uploads.
 const SINGLE_PUT: usize = 32 * 1024 * 1024;
 const CHANGED: &str = "OneDrive 文件已变化，请重新同步";
-const LOCAL_CHANGED: &str = "同步期间本地数据发生变化，请重试";
 
 fn client() -> Result<Client, String> {
     Client::builder()
@@ -441,7 +440,7 @@ pub async fn sync(
     storage: &HashMap<String, String>,
     id: &str,
     mode: &str,
-    expected: Option<i64>,
+    plan: &mut SyncPlan,
 ) -> crate::cloud::Outcome {
     let dir = crate::data_dir(app)?;
     let drive = Drive::connect(&dir, id).await?;
@@ -450,7 +449,7 @@ pub async fn sync(
         &drive,
         &dir,
         mode,
-        expected,
+        plan,
         || crate::database(app),
         |path| {
             restored = path.is_none();
@@ -471,7 +470,7 @@ async fn sync_location(
     drive: &Drive,
     dir: &Path,
     mode: &str,
-    expected: Option<i64>,
+    plan: &mut SyncPlan,
     database: impl Fn() -> Result<rusqlite::Connection, String>,
     mut backup: impl FnMut(Option<&Path>) -> Result<(), String>,
     progress: impl Fn(&str),
@@ -484,9 +483,6 @@ async fn sync_location(
             r.get(0)
         })
         .map_err(|_| "本地更新时间无效")?;
-    if expected.is_some_and(|t| t != local) {
-        return Err("主库同步后本地数据已变化，请重新同步".into());
-    }
     let temp = tempfile::tempdir_in(dir).map_err(|_| "无法创建同步目录")?;
     let remote_path = temp.path().join("remote.db");
     let local_path = temp.path().join("local.db");
@@ -525,12 +521,12 @@ async fn sync_location(
     } else {
         None
     };
-    let decision = sync_decision::decide(local, remote, file.is_some())?;
     if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
         return Err(LOCAL_CHANGED.into());
     }
-    match sync_decision::allow_mode(decision, mode)? {
+    match plan.decision(local, remote, mode, false)? {
         None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(), None)),
+        Some(SyncDecision::Unchanged) if plan.startup => Ok(("本地与 OneDrive 已是最新".into(), Some(local))),
         Some(SyncDecision::Unchanged) => {
             if mode != "pull" {
                 let images = image_store::refs(&observer, None)?;
@@ -551,7 +547,7 @@ async fn sync_location(
             if crate::local_backup::snapshot_time(&local_path)? != local {
                 return Err(LOCAL_CHANGED.into());
             }
-            if expected.is_none() {
+            if plan.replica.is_none() {
                 backup(Some(&local_path))?;
             }
             progress("正在补齐 OneDrive 图片");
@@ -575,9 +571,6 @@ async fn sync_location(
             }
             let bytes = Bytes::from(fs::read(&local_path).map_err(|_| "无法读取本地快照")?);
             drive.check(CLOCK, record.as_ref()).await?;
-            if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
-                return Err(LOCAL_CHANGED.into());
-            }
             progress("正在上传 OneDrive 数据库");
             let uploaded = drive.upload(DB, bytes.clone(), file.as_ref()).await?;
             let value = clock(&uploaded, local, &bytes);
@@ -594,9 +587,7 @@ async fn sync_location(
             backup(None)?;
             let mut target = database()?;
             crate::local_backup::preserve_ai(&staged, &target)?;
-            if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
-                return Err(LOCAL_CHANGED.into());
-            }
+            sync_decision::check_restore(&observer, version)?;
             let copy =
                 rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
             copy.run_to_completion(128, Duration::from_millis(50), None)

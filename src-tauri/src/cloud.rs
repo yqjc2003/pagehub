@@ -1,4 +1,5 @@
 use crate::onedrive::auth::Account;
+use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
@@ -13,6 +14,8 @@ pub struct Location {
     pub name: String,
     pub enabled: bool,
     pub mode: String,
+    #[serde(default)]
+    synced_ms: Option<i64>,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onedrive: Option<Account>,
@@ -33,7 +36,7 @@ impl Location {
     fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id":self.id,"name":self.name,"enabled":self.enabled,"mode":self.mode,
-            "provider": self.provider(),
+            "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
             "expired": self.provider()=="baidu" && self.token().is_err()
@@ -65,6 +68,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             dav: Some(dav),
             onedrive: None,
             enabled: false,
+            synced_ms: None,
             token: None,
             expires_at: 0,
         });
@@ -81,6 +85,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             dav: None,
             onedrive: None,
             enabled: false,
+            synced_ms: None,
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
         });
@@ -146,7 +151,8 @@ fn upsert(
     {
         return Err("请输入位置名称并选择同步方式".into());
     }
-    let item = Location {
+    let mut item = Location {
+        synced_ms: None,
         id: edit
             .id
             .clone()
@@ -186,6 +192,13 @@ fn upsert(
             .is_some_and(|(a, b)| a.root_id != b.root_id)
         {
             return Err("此位置已绑定其他 OneDrive 文件夹，请重新选择原账号或添加新位置".into());
+        }
+        let same_target = match (&old.dav, &item.dav) {
+            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
+            _ => item.onedrive.is_some() || old.token == item.token,
+        };
+        if same_target {
+            item.synced_ms = old.synced_ms;
         }
         *old = item;
     } else {
@@ -269,56 +282,126 @@ async fn sync(
     app: &tauri::AppHandle,
     item: &Location,
     storage: &HashMap<String, String>,
-    expected: Option<i64>,
+    plan: &mut SyncPlan,
 ) -> Outcome {
-    let mode = if expected.is_some() {
+    let mode = if plan.replica.is_some() {
         "push"
     } else {
         &item.mode
     };
     if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
-        crate::webdav::sync(app.clone(), storage, dav, expected).await
+        crate::webdav::sync(app.clone(), storage, dav, plan).await
     } else if item.onedrive.is_some() {
-        crate::onedrive::sync(app, storage, &item.id, mode, expected).await
+        crate::onedrive::sync(app, storage, &item.id, mode, plan).await
     } else {
         crate::baidu_auth::sync(
             app.clone(),
             storage,
             mode.into(),
             item.token()?.to_owned(),
-            expected,
+            plan,
         )
         .await
     }
 }
+// Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
+async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), String> {
+    if item.synced_ms == Some(time) {
+        return Ok(());
+    }
+    let _config = CONFIG_LOCK.lock().await;
+    let mut items = load(dir)?;
+    let current = items
+        .iter_mut()
+        .find(|i| i.id == item.id)
+        .ok_or("同步位置不存在")?;
+    current.synced_ms = Some(time);
+    save(dir, &items)
+}
+
+#[derive(Default, Serialize)]
+pub struct Report {
+    messages: Vec<String>,
+    synced: Option<i64>,
+    pending: bool,
+    restored: bool,
+    conflict: Option<Conflict>,
+}
+
 #[tauri::command]
 pub async fn cloud_sync(
     app: tauri::AppHandle,
     local_storage: HashMap<String, String>,
     automatic: bool,
-) -> Result<Vec<String>, String> {
+    startup: bool,
+    resolution: Option<Resolution>,
+) -> Result<Report, String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
-    let items = load(&crate::data_dir(&app)?)?;
+    let dir = crate::data_dir(&app)?;
+    let items = load(&dir)?;
     let (primary, replicas) = items.split_first().ok_or("请先配置主库")?;
+    let mut report = Report::default();
     if automatic && !primary.enabled {
-        return Ok(vec![]);
+        return Ok(report);
     }
-    let (msg, time) = sync(&app, primary, &local_storage, None)
-        .await
-        .map_err(|e| format!("{}：{e}", primary.name))?;
-    let mut results = vec![format!("{}：{msg}", primary.name)];
-    if time.is_some() {
+    if resolution
+        .as_ref()
+        .is_some_and(|r| automatic || startup || r.id != primary.id)
+    {
+        return Err("主库已变化，请重新同步".into());
+    }
+    let started = crate::collection_clock(&crate::database(&app)?)?;
+    let mut plan = SyncPlan {
+        started: Some(started),
+        base: primary.synced_ms,
+        startup,
+        resolution,
+        ..Default::default()
+    };
+    let (msg, time) = match sync(&app, primary, &local_storage, &mut plan).await {
+        Err(e) if e == LOCAL_CHANGED => {
+            return Ok(Report {
+                pending: true,
+                ..report
+            })
+        }
+        Err(e) => return Err(format!("{}：{e}", primary.name)),
+        Ok(result) => result,
+    };
+    report.conflict = plan.conflict;
+    report.pending = plan.pending;
+    if report.conflict.is_some() || report.pending {
+        return Ok(report);
+    }
+    report.messages.push(format!("{}：{msg}", primary.name));
+    if let Some(time) = time {
+        record_sync(&dir, primary, time).await?;
+        report.synced = Some(time);
+        report.restored = time != started;
         for item in replicas.iter().filter(|i| !automatic || i.enabled) {
-            let msg = match sync(&app, item, &local_storage, time).await {
-                Ok((msg, Some(_))) => msg,
+            if startup {
+                report.pending |= item.synced_ms != Some(time);
+                continue;
+            }
+            let msg = match sync(&app, item, &local_storage, &mut SyncPlan::replica(time)).await {
+                Ok((msg, Some(t))) => {
+                    record_sync(&dir, item, t).await?;
+                    msg
+                }
                 Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
+                Err(e) if e == LOCAL_CHANGED => {
+                    report.pending = true;
+                    break;
+                }
                 Err(e) => format!("备份失败：{e}"),
             };
-            results.push(format!("{}：{msg}", item.name));
+            report.messages.push(format!("{}：{msg}", item.name));
         }
+        // The live database may have changed after the immutable snapshot was made.
+        report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
     }
-    Ok(results)
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -477,7 +560,11 @@ mod tests {
                 crate::webdav::sync_location(
                     &dir,
                     config,
-                    if name == "original" { None } else { Some(100) },
+                    &mut if name == "original" {
+                        SyncPlan::default()
+                    } else {
+                        SyncPlan::replica(100)
+                    },
                     db,
                     |_| Ok(()),
                 )
@@ -511,7 +598,25 @@ mod tests {
             db().unwrap()
                 .execute("UPDATE sync_clock SET updated_ms=0", [])
                 .unwrap();
-            crate::webdav::sync_location(&dir, config.clone(), None, db, |p| {
+            let mut startup = SyncPlan {
+                startup: true,
+                ..Default::default()
+            };
+            let interrupted =
+                crate::webdav::sync_location(&dir, config.clone(), &mut startup, db, |p| {
+                    assert!(p.is_none());
+                    db()?
+                        .execute("UPDATE sync_clock SET updated_ms=1", [])
+                        .unwrap();
+                    Ok(())
+                })
+                .await;
+            assert_eq!(interrupted.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 1);
+            db().unwrap()
+                .execute("UPDATE sync_clock SET updated_ms=0", [])
+                .unwrap();
+            crate::webdav::sync_location(&dir, config.clone(), &mut SyncPlan::default(), db, |p| {
                 assert!(p.is_none());
                 Ok(())
             })
@@ -544,12 +649,49 @@ mod tests {
             db().unwrap()
                 .execute("UPDATE sync_clock SET updated_ms=200", [])
                 .unwrap();
-            crate::webdav::sync_location(&dir, config, None, db, |p| {
-                assert!(p.is_some());
-                Ok(())
+            let mut check = SyncPlan {
+                startup: true,
+                base: Some(100),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(&dir, config.clone(), &mut check, db, |_| {
+                panic!("startup upload")
             })
             .await
             .unwrap();
+            assert!(check.pending);
+            let mut conflict = SyncPlan {
+                base: Some(50),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(&dir, config.clone(), &mut conflict, db, |_| {
+                panic!("conflict overwrite")
+            })
+            .await
+            .unwrap();
+            assert_eq!(conflict.conflict.unwrap().remote, 100);
+            let result = crate::webdav::sync_location(
+                &dir,
+                config,
+                &mut SyncPlan {
+                    base: Some(100),
+                    ..Default::default()
+                },
+                db,
+                |p| {
+                    assert!(p.is_some());
+                    db()?
+                        .execute("UPDATE sync_clock SET updated_ms=201", [])
+                        .unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.1, Some(200));
+            assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 201);
+            record_sync(&dir, &items[0], 200).await.unwrap();
+            assert_eq!(load(&dir).unwrap()[0].synced_ms, Some(200));
             let clock: serde_json::Value = serde_json::from_slice(
                 &files.lock().unwrap()["/second/app/pagehub/pagehub.sync.json"],
             )

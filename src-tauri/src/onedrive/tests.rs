@@ -221,9 +221,20 @@ fn sync_archives_multi_chunk_database_after_name_conflict_and_delayed_visibility
         db().unwrap()
             .execute("INSERT INTO items(title) VALUES ('restored')", [])
             .unwrap();
-        sync_location(&drive, dir, "bidirectional", None, db, |_| Ok(()), |_| {})
-            .await
-            .unwrap();
+        sync_location(
+            &drive,
+            dir,
+            "bidirectional",
+            &mut SyncPlan {
+                base: Some(100),
+                ..Default::default()
+            },
+            db,
+            |_| Ok(()),
+            |_| {},
+        )
+        .await
+        .unwrap();
         let archive = sync_decision::dated_archive_path(DB, 100, "_2").unwrap();
         let cloud = state.lock().unwrap();
         assert_eq!(cloud.archive_puts, 2);
@@ -243,7 +254,21 @@ fn archive_conflicts_and_wrong_bytes_cannot_replace_the_live_database() {
         let dir = temp.path();
         let db = || rusqlite::Connection::open(dir.join("live.db")).map_err(|e| e.to_string());
         crate::initialize_database(&db().unwrap()).unwrap();
-        let sync = || sync_location(&drive, dir, "bidirectional", None, db, |_| Ok(()), |_| {});
+        let sync = || async {
+            sync_location(
+                &drive,
+                dir,
+                "bidirectional",
+                &mut SyncPlan {
+                    base: Some(0),
+                    ..Default::default()
+                },
+                db,
+                |_| Ok(()),
+                |_| {},
+            )
+            .await
+        };
         sync().await.unwrap();
         let (old_db, old_clock) = {
             let mut remote = state.lock().unwrap();
@@ -293,11 +318,16 @@ fn graph_backup_repair_restore_and_conflicts() {
                 .unwrap()
         };
         set_time(100);
-        let sync =
-            |mode, expected| sync_location(&drive, dir, mode, expected, db, |_| Ok(()), |_| {});
-        assert_eq!(sync("pull", None).await.unwrap().1, None);
+        let sync = |mode, mut plan: SyncPlan| {
+            let drive = &drive;
+            async move { sync_location(drive, dir, mode, &mut plan, db, |_| Ok(()), |_| {}).await }
+        };
+        assert_eq!(sync("pull", SyncPlan::default()).await.unwrap().1, None);
         assert!(state.lock().unwrap().files.is_empty());
-        assert!(sync("push", None).await.unwrap_err().contains("503"));
+        assert!(sync("push", SyncPlan::default())
+            .await
+            .unwrap_err()
+            .contains("503"));
         {
             let mut remote = state.lock().unwrap();
             assert_eq!(remote.files[&image.hash], png);
@@ -307,18 +337,27 @@ fn graph_backup_repair_restore_and_conflicts() {
             assert!(!remote.files.contains_key(CLOCK));
             remote.fail_clock = false;
         }
-        assert_eq!(sync("bidirectional", None).await.unwrap().1, Some(100));
+        assert_eq!(
+            sync("bidirectional", SyncPlan::default()).await.unwrap().1,
+            Some(100)
+        );
         assert_eq!(state.lock().unwrap().uploads, 2);
-        assert_eq!(sync("push", Some(100)).await.unwrap().1, Some(100));
+        assert_eq!(
+            sync("push", SyncPlan::replica(100)).await.unwrap().1,
+            Some(100)
+        );
         set_time(1);
-        assert_eq!(sync("push", Some(1)).await.unwrap().1, None);
-        assert!(sync("push", Some(2)).await.is_err());
+        assert_eq!(sync("push", SyncPlan::replica(1)).await.unwrap().1, None);
+        assert!(sync("push", SyncPlan::replica(2)).await.is_err());
         let mut backed_up = false;
         sync_location(
             &drive,
             dir,
             "pull",
-            None,
+            &mut SyncPlan {
+                base: Some(1),
+                ..Default::default()
+            },
             db,
             |p| {
                 backed_up = p.is_none();
@@ -356,7 +395,7 @@ fn graph_backup_repair_restore_and_conflicts() {
             (remote.files[DB].clone(), remote.files[CLOCK].clone())
         };
         // Replicas also have to archive before an overwrite.
-        assert!(sync("push", Some(200))
+        assert!(sync("push", SyncPlan::replica(200))
             .await
             .unwrap_err()
             .contains("历史备份失败"));
@@ -368,14 +407,28 @@ fn graph_backup_repair_restore_and_conflicts() {
             remote.fail_archive = false;
             remote.conflict = true;
         }
-        assert_eq!(sync("push", None).await.unwrap_err(), CHANGED);
+        assert_eq!(
+            sync(
+                "push",
+                SyncPlan {
+                    base: Some(100),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap_err(),
+            CHANGED
+        );
         {
             let mut remote = state.lock().unwrap();
             assert_eq!(remote.files[&archive], old_db);
             assert_eq!(remote.files[DB], old_db);
             remote.conflict = false;
         }
-        assert_eq!(sync("push", Some(200)).await.unwrap().1, Some(200));
+        assert_eq!(
+            sync("push", SyncPlan::replica(200)).await.unwrap().1,
+            Some(200)
+        );
         {
             let remote = state.lock().unwrap();
             assert_eq!(remote.files[&collision], b"another snapshot");
@@ -392,7 +445,19 @@ fn graph_backup_repair_restore_and_conflicts() {
         }
         let db_200 = state.lock().unwrap().files[DB].clone();
         set_time(300);
-        assert_eq!(sync("bidirectional", None).await.unwrap().1, Some(300));
+        assert_eq!(
+            sync(
+                "bidirectional",
+                SyncPlan {
+                    base: Some(200),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .1,
+            Some(300)
+        );
         // Both timestamps fall in the same second. Preserve all three files.
         let third = sync_decision::dated_archive_path(DB, 200, "_3").unwrap();
         assert_eq!(state.lock().unwrap().files[&third], db_200);
@@ -406,7 +471,10 @@ fn graph_backup_repair_restore_and_conflicts() {
             image.hash
         );
         state.lock().unwrap().files.remove(DB);
-        assert!(sync("push", None).await.unwrap_err().contains("缺少数据库"));
+        assert!(sync("push", SyncPlan::default())
+            .await
+            .unwrap_err()
+            .contains("缺少数据库"));
         let data = Bytes::from(vec![7; CHUNK + 123]);
         let file = drive.upload("large.db", data.clone(), None).await.unwrap();
         assert_eq!(drive.download(&file, MAX_DB).await.unwrap(), data);

@@ -28,10 +28,6 @@ fn client(config: &Config) -> Result<reqwest::Client, String> {
     if endpoint(&config.url)?.host_str().and_then(|h| h.parse::<std::net::IpAddr>().ok()).is_some_and(|ip| match ip { std::net::IpAddr::V4(v) => v.is_private() || v.is_loopback() || v.is_link_local(), std::net::IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() }) { builder = builder.no_proxy(); }
     builder.build().map_err(|_| "无法创建网络连接".into())
 }
-fn sync_decision(local: i64, remote: Option<i64>, mode: &str) -> Result<Option<crate::sync_decision::SyncDecision>, String> {
-    let decision = crate::sync_decision::decide(local, remote, remote.is_some()).map_err(str::to_string)?;
-    crate::sync_decision::allow_mode(decision, mode).map_err(str::to_string)
-}
 fn remote_directory(raw: &str) -> Result<url::Url, String> {
     endpoint(raw)?.join("app/pagehub/").map_err(|_| "WebDAV 备份目录无效".into())
 }
@@ -189,16 +185,16 @@ async fn publish_clock(client:&reqwest::Client,config:&Config,db:&url::Url,time:
     Ok(())
 }
 
-pub async fn sync(app:tauri::AppHandle,local_storage:&HashMap<String,String>,config:Config,expected:Option<i64>)->crate::cloud::Outcome{
+pub async fn sync(app:tauri::AppHandle,local_storage:&HashMap<String,String>,config:Config,plan:&mut crate::sync_decision::SyncPlan)->crate::cloud::Outcome{
     let mut restored=false;
-    let result=sync_location(&crate::data_dir(&app)?,config,expected,
+    let result=sync_location(&crate::data_dir(&app)?,config,plan,
         ||crate::database(&app), |path|{ restored=path.is_none(); crate::save_sync_backup(&app,local_storage,path) }).await;
     if restored && result.is_ok() {let _=app.emit("collection-changed", ());}
     result
 }
 
 pub(super) async fn sync_location(
-    dir:&std::path::Path,config:Config,expected:Option<i64>,
+    dir:&std::path::Path,config:Config,plan:&mut crate::sync_decision::SyncPlan,
     database:impl Fn()->Result<rusqlite::Connection,String>,
     mut backup_local:impl FnMut(Option<&std::path::Path>)->Result<(),String>
 )->crate::cloud::Outcome {
@@ -224,7 +220,6 @@ pub(super) async fn sync_location(
         let observer = database()?;
         let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
-        if expected.is_some_and(|t| t != local_time) { return Err("主库同步后本地数据已变化，请重新同步".into()); }
         let remote_time = if status.is_success() {
             if response.content_length().is_some_and(|n| n > 512 * 1024 * 1024) { return Err("云端数据库超过 512 MB".into()); }
             let bytes = response.bytes().await.map_err(|_| "下载 WebDAV 备份失败")?;
@@ -232,12 +227,13 @@ pub(super) async fn sync_location(
             std::fs::write(&remote_path, bytes).map_err(|_| "保存临时数据库失败")?;
             Some(crate::local_backup::snapshot_time(&remote_path)?)
         } else { None };
-        if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+        if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         let legacy = if remote_time == Some(local_time) && config.mode != "pull" {
             let db = rusqlite::Connection::open_with_flags(&remote_path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
             crate::image_store::legacy(&db)?
         } else { false };
-        match sync_decision(local_time, remote_time, &config.mode)?.map(|decision| crate::sync_decision::upgrade_snapshot(decision,legacy || old_name,&config.mode)) {
+        match plan.decision(local_time, remote_time, &config.mode, legacy || old_name)? {
+            Some(crate::sync_decision::SyncDecision::Unchanged) if plan.startup => Ok(("本地与 WebDAV 已是最新".into(),Some(local_time))),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if config.mode != "pull" {
                     upload_images(&dir,&client,&config,&remote_path).await?;
@@ -248,11 +244,16 @@ pub(super) async fn sync_location(
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
                 crate::local_backup::snapshot(&observer, &local_path)?;
-                if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
-                if expected.is_none() { backup_local(Some(&local_path))?; }
+                if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
+                if plan.replica.is_none() { backup_local(Some(&local_path))?; }
                 ensure_directories(&client,&config).await?;
                 upload_images(&dir,&client,&config,&local_path).await?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("上传图片期间本地数据发生变化，请重试".into()); }
+                if plan.resolution.is_some() && remote_path.exists() {
+                    let backups = dir.join("backups");
+                    std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+                    std::fs::copy(&remote_path, backups.join(format!("webdav-conflict-{}.db", uuid::Uuid::new_v4())))
+                        .map_err(|e| format!("无法备份冲突的云端数据库：{e}"))?;
+                }
                 let bytes = axum::body::Bytes::from(std::fs::read(&local_path).map_err(|_| "读取快照失败")?);
                 let mut request = client.put(url.clone()).basic_auth(&config.username, Some(&config.password)).header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
                 if old_name {
@@ -272,11 +273,12 @@ pub(super) async fn sync_location(
 
                 if !check.status().is_success() || check.headers().get(reqwest::header::ETAG).and_then(|v| v.to_str().ok()) != etag.as_deref() { return Err("云端数据已变化，请重试".into()); }
                 backup_local(None)?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let staged = crate::image_store::prepare_restore(&remote_path,&dir)?;
-                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("同步期间本地数据发生变化，请重试".into()); }
+                if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let mut target = database()?;
                 crate::local_backup::preserve_ai(&staged, &target)?;
+                crate::sync_decision::check_restore(&observer,version)?;
                 let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
                 backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| e.to_string())?;
                 drop(backup);
@@ -294,9 +296,10 @@ mod tests {
     use crate::sync_decision::SyncDecision;
     #[test]
     fn push_never_restores_a_newer_remote_snapshot() {
-        assert_eq!(sync_decision(1, Some(2), "push").unwrap(), None);
-        assert_eq!(sync_decision(2, Some(1), "push").unwrap(), Some(SyncDecision::Upload));
-        assert_eq!(sync_decision(1, Some(2), "bidirectional").unwrap(), Some(SyncDecision::Download));
+        let plan = || crate::sync_decision::SyncPlan { base: Some(1), ..Default::default() };
+        assert_eq!(plan().decision(1, Some(2), "push", false).unwrap(), None);
+        assert_eq!(plan().decision(2, Some(1), "push", false).unwrap(), Some(SyncDecision::Upload));
+        assert_eq!(plan().decision(1, Some(2), "bidirectional", false).unwrap(), Some(SyncDecision::Download));
     }
     #[test]
     fn uploads_each_hash_once_and_recovers_verified_images_on_demand() {

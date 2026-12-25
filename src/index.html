@@ -271,9 +271,17 @@
       <button type="button" id="tab-local">本地备份</button>
     </div>
     <section id="cloud-panel" class="backup-actions" hidden>
+      <section id="cloud-conflict" class="cloud-recovery" hidden>
+        <strong>请选择要保留的版本</strong>
+        <p id="conflict-detail"></p>
+        <div class="backup-buttons">
+          <button id="conflict-local" class="backup-secondary" type="button">以本地为准</button>
+          <button id="conflict-cloud" class="backup-secondary" type="button">以云端为准</button>
+        </div>
+      </section>
       <section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪份更新。选择本地会先备份已有的云端数据库。选择云端会先备份本地并校验云端数据库。缺少云端数据库时只能选择本地。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section>
       <div><h3 id="location-title">备份位置</h3>
-        <p class="hint">主库按设定方向同步，从库只接收备份。自动同步在启动时及之后每小时运行。</p>
+        <p class="hint">主库按设定方向同步，从库只接收备份。开启自动同步后，启动时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。每小时再检查一次。</p>
       </div>
       <div id="locations"></div>
       <p id="cloud-progress-text" role="status"></p>

@@ -245,17 +245,27 @@ fn watch_database_changes(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut connection: Option<Connection> = None;
         let mut previous = None;
+        let mut clock = None;
         loop {
             if connection.is_none() {
                 connection = database(&app).ok();
-                if let Some(conn) = connection.as_ref() { let _ = write_local_sync_clock(&app, conn); }
+                if let Some(conn) = connection.as_ref() {
+                    clock = collection_clock(conn).ok();
+                    let _ = write_local_sync_clock(&app, conn);
+                }
                 previous = None;
             }
             if let Some(conn) = connection.as_ref() {
                 match database_version(conn) {
                     Ok(version) => {
-                        if previous.is_some_and(|last| last != version) {
-                            let _ = write_local_sync_clock(&app, conn);
+                        if previous != Some(version) {
+                            if let Ok(updated) = collection_clock(conn) {
+                                if clock != Some(updated) {
+                                    clock = Some(updated);
+                                    let _ = write_local_sync_clock(&app, conn);
+                                    let _ = app.emit("sync-clock-changed", updated);
+                                }
+                            }
                             let _ = app.emit("collection-changed", ());
                         }
                         previous = Some(version);
@@ -418,16 +428,13 @@ fn initialize_sync_clock(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn mark_collection_read(app: tauri::AppHandle) -> Result<(), String> {
-    let conn = database(&app)?;
-    conn.execute("UPDATE sync_clock SET updated_ms=max(updated_ms + 1, CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)) WHERE id=1", []).map_err(|e| e.to_string())?;
-    write_local_sync_clock(&app, &conn)?;
-    Ok(())
+fn collection_clock(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn write_local_sync_clock(app: &tauri::AppHandle, conn: &Connection) -> Result<(), String> {
-    let updated_ms: i64 = conn.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let updated_ms = collection_clock(conn)?;
     let text = serde_json::json!({"updated_ms": updated_ms}).to_string();
     std::fs::write(data_dir(app)?.join("collection-updated.json"), text).map_err(|e| e.to_string())
 }
@@ -2064,7 +2071,7 @@ fn main() {
             baidu_auth::baidu_finish_authorization,
             baidu_auth::baidu_cancel_authorization,
             baidu_auth::baidu_recover_incomplete_snapshot,
-            mark_collection_read,
+            sync_decision::cloud_editing,
             local_mcp::get_mcp_settings,
             local_mcp::set_mcp_enabled,
             export_backup,
@@ -2130,6 +2137,19 @@ mod tests {
         assert_eq!(tags, "[\"技术\",\"Rust\"]");
     }
 
+    #[test]
+    fn reading_an_article_does_not_change_the_sync_clock() {
+        let conn = super::Connection::open_in_memory().unwrap();
+        super::initialize_database(&conn).unwrap();
+        conn.execute("INSERT INTO items(title,body) VALUES ('article','original')", []).unwrap();
+        let before = super::collection_clock(&conn).unwrap();
+        let changes = conn.total_changes();
+        assert_eq!(super::get_reader_item_in_db(&conn, 1).unwrap().body, "original");
+        assert_eq!(conn.total_changes(), changes);
+        assert_eq!(super::collection_clock(&conn).unwrap(), before);
+        conn.execute("UPDATE items SET body='edited'", []).unwrap();
+        assert!(super::collection_clock(&conn).unwrap() > before);
+    }
     #[test]
     fn sync_clock_tracks_changes_transactionally() {
         let conn = super::Connection::open_in_memory().unwrap();
