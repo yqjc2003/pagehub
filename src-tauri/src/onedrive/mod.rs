@@ -1,5 +1,6 @@
 pub mod auth;
 mod cleanup;
+pub(crate) mod retention;
 use crate::{
     image_store::{self, ImageRef},
     sync_decision::{self, SyncDecision, SyncPlan, LOCAL_CHANGED},
@@ -723,6 +724,7 @@ async fn sync_location(
                 .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
                 .await?;
             if remote.is_some() {
+                plan.archived = true;
                 plan.checkpoint = value["database_sha256"].as_str().map(str::to_owned);
             }
             let mut message = "已同步到 OneDrive".to_owned();

@@ -47,6 +47,7 @@ pub struct SyncPlan {
     pub publishing: Option<String>,
     pub staged_hash: Option<String>,
     pub checkpoint: Option<String>,
+    pub archived: bool,
     pub conflict_reason: Option<String>,
     pub replica: Option<i64>,
     pub started: Option<i64>,

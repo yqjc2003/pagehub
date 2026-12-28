@@ -1,4 +1,5 @@
 mod cleanup;
+pub(crate) mod retention;
 use crate::{local_backup::snapshot_time, sync_decision::dated_archive_path};
 use serde::Serialize;
 use std::{sync::Mutex, time::Duration};
@@ -271,8 +272,17 @@ async fn delete_cloud_file_at(client: &reqwest::Client, token: &str, path: &str,
         crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some()) {
         return Err("不允许删除此云端文件".into());
     }
+    delete_verified_at(client,token,path,expected,endpoint).await
+}
+
+// Callers separately authorize disposable files and previewed dated snapshots.
+async fn delete_verified_at(client:&reqwest::Client,token:&str,path:&str,expected:&CloudFile,endpoint:&str)->Result<(),String>{
+    if !path.strip_prefix("/apps/PageHub/").is_some_and(|name|crate::sync_cleanup::baidu_temp(name) ||
+        crate::sync_cleanup::delta(name).is_some() || crate::retention::archive_name(name).is_some()) {
+        return Err("不允许删除此云端文件".into())
+    }
     if find_cloud_file_at(client, token, path, endpoint).await?.as_ref() != Some(expected) {
-        return Err("旧时间文件发生变化，未删除".into());
+        return Err("文件版本发生变化，未删除".into());
     }
     let filelist = serde_json::json!([path]).to_string();
     let result = match client.post(endpoint)
@@ -280,11 +290,11 @@ async fn delete_cloud_file_at(client: &reqwest::Client, token: &str, path: &str,
         .form(&[("async", "0"), ("filelist", filelist.as_str())])
         .send().await {
             Ok(response) => api_json(response).await.map(|_| ()),
-            Err(_) => Err("删除旧时间文件请求失败".into()),
+            Err(_) => Err("删除网盘文件请求失败".into()),
         };
     if find_cloud_file_at(client, token, path, endpoint).await?.is_none() { return Ok(()); }
     result?;
-    Err("旧时间文件未能删除".into())
+    Err("网盘文件未能删除".into())
 }
 
 async fn restore_cloud_file_at(client: &reqwest::Client, token: &str, fixed: &str, archived: Option<(&str, &CloudFile)>, new_id: Option<u64>, suffix: &str, endpoint: &str) -> Result<(), String> {
@@ -699,8 +709,10 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 let (old_db, old_clock) = if source.old_name { (None, None) } else { (remote.as_ref(), remote_clock.as_ref()) };
                 publish_cloud_snapshot(&app, &client, &token, &bytes, local_time, batch.as_ref().map(|b|b.base).or(remote_time), old_db, old_clock).await?;
+                let hash=crate::sync_delta::hash(&bytes);
+                if old_db.is_some(){plan.archived=true;plan.checkpoint=Some(hash.clone());}
                 let mut message = "已同步到百度网盘".to_owned();
-                if let Some((name,delta)) = crate::sync_delta::outgoing(&observer,plan,&local,remote_time,&crate::sync_delta::hash(&bytes)) {
+                if let Some((name,delta)) = crate::sync_delta::outgoing(&observer,plan,&local,remote_time,&hash) {
                     let path = format!("/apps/PageHub/{name}");
                     message.push_str(crate::sync_delta::publish(async {
                         upload_bytes(None,&client,&token,&path,&delta,None,FILE_API,UPLOAD_API).await.is_ok()
@@ -839,7 +851,7 @@ mod cloud_publication_tests {
                         assert!(cloud.files.contains_key(CLOUD_PATH) && cloud.files.contains_key(CLOCK_PATH));
                         let path = list[0].as_str().unwrap();
                         let name=path.strip_prefix("/apps/PageHub/").unwrap();
-                        assert!(crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some());
+                        assert!(crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some() || crate::retention::archive_name(name).is_some());
                         cloud.files.remove(path);
                         cloud.deleted_old_clock = true;
                         Json(serde_json::json!({"errno": 0}))
@@ -915,6 +927,41 @@ mod cloud_publication_tests {
             assert!(source_snapshot(&client, "test", &api).await.is_err());
             state.lock().unwrap().files.insert(CLOCK_PATH.into(), entry(4, b"clock"));
             assert!(!source_snapshot(&client, "test", &api).await.unwrap().old_name);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn baidu_archive_retention_preserves_pair_and_requires_matching_preview(){
+        use crate::retention::{Action,Job,Policy};
+        tauri::async_runtime::block_on(async{
+            let mut cloud=FakeCloud::default();
+            let clock=serde_json::json!({"version":2,"database_sha256":"1".repeat(64),"updated_ms":1735689600000i64,
+                "database_fs_id":1,"database_size":4096}).to_string();
+            cloud.files.insert(CLOUD_PATH.into(),entry(1,&[1;4096]));
+            cloud.files.insert(CLOCK_PATH.into(),entry(2,clock.as_bytes()));
+            for i in 1..=6 {
+                cloud.files.insert(format!("/apps/PageHub/pagehub_20190101_00000{i}.db"),entry(10+i,&[1;4096]));
+            }
+            let failed="/apps/PageHub/pagehub_20190101_000000_未完成_505aea6e.db";
+            cloud.files.insert(failed.into(),entry(20,&[1;4096]));
+            let state=Arc::new(Mutex::new(cloud));
+            let (api,_,server)=fake_server(state.clone()).await;
+            let client=reqwest::Client::new();
+            let source=source_snapshot(&client,"test",&api).await.unwrap();
+            let job=Job{location:"baidu",policy:Policy::default(),action:Action::Preview};
+            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job).await;
+            let first=run(&job).await.unwrap();
+            assert_eq!(first.files.len(),1);
+            let path=format!("/apps/PageHub/{}",first.files[0].name);
+            state.lock().unwrap().files.insert(path.clone(),entry(22,&[2;4096]));
+            assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.is_err());
+            assert_eq!(state.lock().unwrap().files.len(),9);
+            let second=run(&job).await.unwrap();
+            assert_eq!(run(&Job{action:Action::Confirm(&second.token),..job}).await.unwrap().deleted,1);
+            let files=&state.lock().unwrap().files;
+            assert_eq!(files.len(),8);
+            assert!(files.contains_key(failed) && !files.contains_key(&path));
             server.abort();
         });
     }

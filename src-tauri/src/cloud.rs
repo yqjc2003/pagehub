@@ -1,4 +1,5 @@
 use crate::onedrive::auth::Account;
+use crate::retention::{Action, Job, Policy, Preview};
 use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub struct Location {
     synced_ms: Option<i64>,
     #[serde(default)]
     backup: BackupSchedule,
+    #[serde(default)]
+    retention: Policy,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onedrive: Option<Account>,
@@ -38,6 +41,7 @@ impl Location {
     fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id":self.id,"name":self.name,"enabled":self.enabled,"mode":self.mode,
+            "retention":self.retention,
             "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
@@ -72,6 +76,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             enabled: false,
             synced_ms: None,
             backup: BackupSchedule::default(),
+            retention: Policy::default(),
             token: None,
             expires_at: 0,
         });
@@ -90,6 +95,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             enabled: false,
             synced_ms: None,
             backup: BackupSchedule::default(),
+            retention: Policy::default(),
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
         });
@@ -158,6 +164,7 @@ fn upsert(
     let mut item = Location {
         synced_ms: None,
         backup: BackupSchedule::default(),
+        retention: Policy::default(),
         id: edit
             .id
             .clone()
@@ -205,6 +212,7 @@ fn upsert(
         if same_target {
             item.synced_ms = old.synced_ms;
             item.backup = old.backup;
+            item.retention = old.retention;
         }
         *old = item;
     } else {
@@ -285,6 +293,62 @@ pub async fn cloud_change(app: tauri::AppHandle, id: String, remove: bool) -> Re
     change(&mut items, &id, remove)?;
     save(&dir, &items)
 }
+fn writable_archive_location(items: &[Location], id: &str) -> Result<usize, String> {
+    let index = items.iter().position(|i| i.id == id).ok_or("位置不存在")?;
+    if items[index].dav.is_some() || (index == 0 && items[index].mode == "pull") {
+        return Err("此位置没有可管理的云端历史快照或为只读主库".into());
+    }
+    Ok(index)
+}
+
+#[tauri::command]
+pub async fn save_retention(
+    app: tauri::AppHandle,
+    id: String,
+    policy: Policy,
+) -> Result<(), String> {
+    policy.validate()?;
+    let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
+    let _config = CONFIG_LOCK.lock().await;
+    let dir = crate::data_dir(&app)?;
+    let mut items = load(&dir)?;
+    let idx = writable_archive_location(&items, &id)?;
+    items[idx].retention = policy;
+    save(&dir, &items)
+}
+
+async fn manage_location(
+    app: &tauri::AppHandle,
+    item: &Location,
+    action: Action<'_>,
+) -> Result<Preview, String> {
+    let job = Job {
+        location: &item.id,
+        policy: item.retention,
+        action,
+    };
+    if item.onedrive.is_some() {
+        crate::onedrive::retention::run(&crate::data_dir(app)?, &job).await
+    } else if item.dav.is_none() {
+        crate::baidu_auth::retention::run(item.token()?, &job).await
+    } else {
+        Err("此位置不支持清理历史快照".into())
+    }
+}
+
+#[tauri::command]
+pub async fn manage_archives(
+    app: tauri::AppHandle,
+    id: String,
+    confirm: Option<String>,
+) -> Result<Preview, String> {
+    let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
+    let items = load(&crate::data_dir(&app)?)?;
+    let idx = writable_archive_location(&items, &id)?;
+    let action = confirm.as_deref().map_or(Action::Preview, Action::Confirm);
+    manage_location(&app, &items[idx], action).await
+}
+
 pub type Outcome = Result<(String, Option<i64>), String>;
 async fn sync(
     app: &tauri::AppHandle,
@@ -309,7 +373,7 @@ async fn sync(
             .as_ref()
             .and_then(|cut| crate::sync_merge::ancestor(&dir, cut));
     }
-    let result = if let Some(mut dav) = item.dav.clone() {
+    let mut result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
     } else if item.onedrive.is_some() {
@@ -341,6 +405,18 @@ async fn sync(
                         let _ = crate::sync_merge::remember(&dir, &db, cut, *time);
                     }
                 }
+            }
+        }
+    }
+    if plan.archived && item.retention.automatic && mode != "pull" {
+        if let (Ok((msg, Some(_))), Some(hash)) = (&mut result, plan.checkpoint.as_deref()) {
+            let cleanup = manage_location(app, item, Action::Automatic(hash));
+            match tokio::time::timeout(std::time::Duration::from_secs(10), cleanup).await {
+                Ok(Ok(preview)) if preview.deleted > 0 => {
+                    msg.push_str(&format!("，已清理 {} 份历史快照", preview.deleted))
+                }
+                Ok(Ok(_)) => (),
+                _ => msg.push_str("，历史快照清理未完成，可稍后重新预览"),
             }
         }
     }
@@ -671,6 +747,26 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    #[test]
+    fn archive_management_requires_a_writable_supported_location() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
+            {"id":"a","name":"a","enabled":true,"mode":"pull","expires_at":0},
+            {"id":"b","name":"b","enabled":true,"mode":"pull","expires_at":0},
+            {"id":"c","name":"c","enabled":true,"mode":"push","expires_at":0,
+              "dav":{"url":"https://example.org","username":"u","password":"p"}}
+        ]))
+        .unwrap();
+        assert!(writable_archive_location(&items, "a").is_err());
+        assert!(writable_archive_location(&items, "b").is_ok());
+        assert!(writable_archive_location(&items, "c").is_err());
+        assert!(writable_archive_location(&items, "absent").is_err());
+        assert!(!items[0].retention.automatic);
+        items[1].retention.automatic = true;
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &items).unwrap();
+        assert_eq!(load(dir.path()).unwrap()[1].retention, items[1].retention);
+    }
+
     #[test]
     fn replicas_throttle_independently_and_manual_backup_ignores_schedules() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([

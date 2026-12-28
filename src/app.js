@@ -1,3 +1,4 @@
+import { archiveSettings } from './archive-settings.mjs';
 import { initContentEditor } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
@@ -206,6 +207,11 @@ document.querySelectorAll('[data-backup-cancel]').forEach(button => {
   button.onclick = () => { showBackupOverview(); cloudEl('add-location').focus(); };
 });
 const syncResult = cloudEl('sync-result');
+const archives = archiveSettings({
+  invoke,
+  blocked: () => cloudSyncRunning || restoreRunning || cloudConflict || !cloudEl('cloud-recovery').hidden,
+  setBusy: value => { cloudSyncRunning = value; updateBackupProvider(); },
+});
 const contentDialog = document.querySelector('#add-dialog');
 const editingLibrary = () => contentDialog.open || readerEditing || readerSaving;
 const scheduler = createCloudScheduler({
@@ -317,6 +323,7 @@ async function reloadLocations() {
   });
 
   updateBackupProvider();
+  archives.configure(locations);
   if (!locations[0]?.enabled) replicaScheduler.schedule(null);
   scheduler.configure(Boolean(locations[0]?.enabled));
 }

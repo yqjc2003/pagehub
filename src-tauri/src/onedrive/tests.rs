@@ -120,7 +120,10 @@ async fn graph(
     }
     if method == Method::DELETE {
         let name = path.strip_prefix("/items/root:/").unwrap();
-        assert!(crate::sync_cleanup::delta(name).is_some());
+        assert!(
+            crate::sync_cleanup::delta(name).is_some()
+                || crate::retention::archive_name(name).is_some()
+        );
         assert_eq!(
             headers["if-match"].to_str().unwrap(),
             remote.item(name)["eTag"]
@@ -792,6 +795,110 @@ fn cleanup_checks_current_graph_version_and_skips_live_accelerator() {
         let remote = state.lock().unwrap();
         assert_eq!(remote.files.len(), 4);
         assert!(!remote.files.contains_key(&old));
+        server.abort();
+    });
+}
+
+#[test]
+fn retention_previews_and_revalidates_before_conditional_deletion() {
+    use crate::retention::{Action, Job, Policy};
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let job = Job {
+            location: "drive",
+            policy: Policy::default(),
+            action: Action::Preview,
+        };
+        let names: Vec<String> = (1..=6)
+            .map(|n| format!("pagehub_20200101_00000{n}.db"))
+            .collect();
+        {
+            let mut cloud = state.lock().unwrap();
+            for name in names.iter() {
+                cloud.files.insert(name.clone(), vec![1; 4096]);
+            }
+            cloud
+                .files
+                .insert("pagehub_20200101_000000_copy.db".into(), vec![1; 4096]);
+            cloud.files.insert(DB.into(), vec![1; 4096]);
+            let db = serde_json::from_value(cloud.item(DB)).unwrap();
+            let value = clock(&db, 1735689600000, &cloud.files[DB]);
+            cloud
+                .files
+                .insert(CLOCK.into(), value.to_string().into_bytes());
+        }
+        let first = drive.retain_archives(&job).await.unwrap();
+        assert_eq!(first.deleted, 0);
+        assert_eq!(first.files.len(), 1);
+        assert_eq!(first.files[0].name, names[0]);
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert(names[0].clone(), vec![2; 4096]);
+        let stale = Job {
+            action: Action::Confirm(&first.token),
+            ..job
+        };
+        assert!(drive.retain_archives(&stale).await.is_err());
+        assert_eq!(state.lock().unwrap().files.len(), 9);
+        let second = drive.retain_archives(&job).await.unwrap();
+        let confirmed = Job {
+            action: Action::Confirm(&second.token),
+            ..job
+        };
+        assert_eq!(drive.retain_archives(&confirmed).await.unwrap().deleted, 1);
+        let cloud = state.lock().unwrap();
+        assert!(!cloud.files.contains_key(&names[0]));
+        assert_eq!(cloud.files.len(), 8);
+        server.abort();
+    });
+}
+
+#[test]
+fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
+    use crate::retention::{Action, Job, Policy};
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let data = vec![1; 4096];
+        {
+            let mut remote = state.lock().unwrap();
+            for n in 1..=20 {
+                remote
+                    .files
+                    .insert(format!("pagehub_20191231_1259{n:02}.db"), data.clone());
+            }
+            remote.files.insert(DB.into(), data.clone());
+            let db = serde_json::from_value(remote.item(DB)).unwrap();
+            remote.files.insert(
+                CLOCK.into(),
+                clock(&db, 1735689600000, &data).to_string().into_bytes(),
+            );
+        }
+        let mut policy = Policy::default();
+        policy.automatic = true;
+        let hash = crate::sync_delta::hash(&data);
+        let job = Job {
+            location: "drive",
+            policy,
+            action: Action::Automatic(&hash),
+        };
+        let stale = Job {
+            action: Action::Automatic("mismatch"),
+            ..job
+        };
+        assert!(drive.retain_archives(&stale).await.is_err());
+        assert_eq!(state.lock().unwrap().files.len(), 22);
+        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 12);
+        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 3);
+        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 0);
+        let remote = state.lock().unwrap();
+        assert_eq!(remote.files.len(), 7);
+        for n in 16..=20 {
+            assert!(remote
+                .files
+                .contains_key(&format!("pagehub_20191231_1259{n}.db")));
+        }
         server.abort();
     });
 }
