@@ -19,6 +19,10 @@ function snapshot(form) {
   return JSON.stringify([...new FormData(form)]);
 }
 
+export function isLinkOnlyType(kind) {
+  return ['website', 'repo', 'profile', 'video'].includes(kind);
+}
+
 export async function saveEditorContent(invoke, mode, values, context, result) {
   const { item, data, note, anchor, clip, marker } = context;
   const tags = parsedTags(values.tags);
@@ -49,6 +53,8 @@ export async function saveEditorContent(invoke, mode, values, context, result) {
     if (clip && values.body === clip.text) content = { title: data.title, summary: data.summary, body: null };
   } else if (mode === 'article') {
     content.body = encodeBodySource(values.body, values.format, marker);
+  } else if (mode === 'link' && values.contentType && values.contentType !== item.content_type) {
+    content.content_type = values.contentType;
   }
   if (item) return invoke('edit_item', { item: { id: item.id, ...content, tags } });
   return invoke('create_note_article', { note: { ...content, tags } });
@@ -66,6 +72,8 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   const analyze = dialog.querySelector('#analyze');
   const hint = dialog.querySelector('#content-kind-hint');
   const webFormat = dialog.querySelector('#web-format-field');
+  const typeField = dialog.querySelector('#content-type-field');
+  const typeHint = dialog.querySelector('#content-type-hint');
   const source = dialog.querySelector('#clip-attribution');
   const sourceLink = source.querySelector('a');
   const quote = dialog.querySelector('#annotation-quote');
@@ -135,7 +143,14 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     input.focus({ preventScroll: true });
   }
 
-  function open(mode, { item = null, data = null, note = null, anchor = null, defaults = [] } = {}) {
+  function showTypeHint() {
+    typeHint.textContent = isLinkOnlyType(link.contentType.value)
+      ? '显示简介和原网页链接，已保存的正文会保留。'
+      : '显示已保存的正文。切换类型不会重新获取网页。';
+  }
+  link.contentType.addEventListener('change', showTypeHint);
+
+  function open(mode, { item = null, data = null, note = null, anchor = null, defaults = [], githubRepo = false } = {}) {
     if (dialog.open || saving) return;
     context = { item, data, note, anchor };
     for (const form of Object.values(forms)) {
@@ -146,6 +161,16 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     modes.hidden = !!item;
     collectionNote.open = false;
     link.url.disabled = collectionNote.hidden = dialog.querySelector('#link-fields').hidden = !!item;
+    typeField.hidden = link.contentType.disabled = mode !== 'link' || !item;
+    if (!typeField.hidden) {
+      // Legacy GitHub "repo" values reopen as "github_repo", with a README reader.
+      const unavailable = githubRepo ? ['repo', 'project_readme'] : ['github_repo'];
+      for (const option of link.contentType.options) {
+        option.hidden = option.disabled = unavailable.includes(option.value) && option.value !== item.content_type;
+      }
+      link.contentType.value = item.content_type;
+      showTypeHint();
+    }
     link.title.placeholder = item ? '标题' : '解析网页或手动填写标题';
     source.hidden = true;
     resetAnalysis();
@@ -346,7 +371,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
 
   return {
     create: (mode, defaults) => open(mode, { defaults }),
-    edit: (item, data) => open(item.inspiration ? 'clip' : item.content_type === 'note' ? 'article' : 'link', { item, data, defaults: item.tags }),
+    edit: (item, data, githubRepo) => open(item.inspiration ? 'clip' : item.content_type === 'note' ? 'article' : 'link', { item, data, githubRepo, defaults: item.tags }),
     note: (item, note = null, anchor = null) => open('note', { item, note, anchor, defaults: note?.tags ?? item.tags }),
     setTags(next) {
       tags = next;

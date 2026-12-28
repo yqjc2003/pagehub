@@ -1,5 +1,5 @@
 import { archiveSettings } from './archive-settings.mjs';
-import { initContentEditor } from './content-editor.mjs';
+import { initContentEditor, isLinkOnlyType } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
@@ -974,7 +974,9 @@ async function openTagEditor(item) {
   if (readerEditing) await leaveReaderEditor();
   try {
     const data = item.content_type === 'note' ? await invoke('get_reader_item', { id: item.id }) : null;
-    editor.edit(item, data);
+    const githubRepo = /^https?:\/\/(www\.)?github\.com\//i.test(item.url)
+      && await invoke('classify_url', { url: item.url }) === 'github_repo';
+    editor.edit(item, data, githubRepo);
   } catch (error) { libraryMessage.textContent = String(error); }
 }
 
@@ -1457,8 +1459,9 @@ function renderItems() {
     title.title = item.title;
     title.addEventListener('click', () => openReader(item));
     const url = document.createElement('small'); url.className = 'item-source';
-    const type = ['profile', 'github_repo', 'project_readme'].includes(item.content_type) ? 'repo' : item.content_type;
+    const type = ['github_repo', 'project_readme'].includes(item.content_type) ? 'repo' : item.content_type;
     const icons = { article: ['文章链接', 'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6'], website: ['网站链接', 'M4 5h16v14H4z M4 9h16 M7 7h.1'], video: ['视频链接', 'M3 5h18v14H3z M10 9l5 3-5 3z'], repo: ['代码库', 'M5 3h13v18H5z M8 3v18 M11 8l-2 2 2 2 M14 8l2 2-2 2'], note: ['笔记文章', 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'] };
+    icons.profile = ['主页链接', 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M5 21v-2a7 5 0 0 1 14 0v2'];
     const [label, path] = icons[type] || icons.article;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('role', 'img'); icon.setAttribute('aria-label', label); icon.classList.add('item-kind-icon');
@@ -1986,7 +1989,7 @@ document.querySelectorAll('[data-reader-theme]').forEach((button) => button.addE
 document.querySelectorAll('[data-reader-color]').forEach((button) => button.addEventListener('click', () => { color.value = button.dataset.readerColor; applyReaderSettings(); }));
 applyReaderSettings();
 function isLinkOnly(item) {
-  return !!item?.url && ['website', 'repo', 'profile', 'video'].includes(item.content_type);
+  return !!item?.url && isLinkOnlyType(item.content_type);
 }
 function showReaderKind(item) {
   const linkOnly = isLinkOnly(item);
@@ -2172,7 +2175,7 @@ async function retrieveReaderContent(force) {
   const item = currentItem;
   if (readerFetches.get(item.id)?.loading) return;
   const linkOnly = isLinkOnly(item);
-  if (force && !window.confirm(linkOnly ? '重新读取网页并更新简介。继续吗？' : '重新获取会重新判断网页类型，并更新正文和简介。继续吗？')) return;
+  if (force && !window.confirm('重新获取会重新判断网页类型，并更新正文和简介。继续吗？')) return;
   readerFetches.set(item.id, { loading: true });
   updateItemFetchSpinner(item.id);
   showReaderFetchStatus(item);

@@ -1233,12 +1233,17 @@ struct EditItem {
     title: String,
     summary: String,
     tags: Vec<String>,
+    content_type: Option<content_kind::ContentKind>,
     #[serde(default)]
     body: Option<String>,
 }
 
 fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
     validate_item_metadata(&item.title, &item.summary)?;
+    if item.content_type == Some(content_kind::ContentKind::Note) {
+        return Err("网页收藏不能改为手写文章".into());
+    }
+    let kind = item.content_type.map(content_kind::ContentKind::as_str);
     let tags = analysis::normalize_manual_tags(item.tags)?;
     let tags = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
     if item
@@ -1250,11 +1255,17 @@ fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
     }
     let count = conn
         .execute(
-            "UPDATE items SET title = ?1, summary = ?2, tags = ?3, body = CASE WHEN content_type = 'note' AND ?5 IS NOT NULL THEN ?5 ELSE body END WHERE id = ?4",
-            params![item.title.trim(), item.summary.trim(), tags, item.id, item.body],
+            "UPDATE items SET title = ?1, summary = ?2, tags = ?3,
+                body = CASE WHEN content_type = 'note' AND ?5 IS NOT NULL THEN ?5 ELSE body END,
+                content_type = coalesce(?6, content_type)
+             WHERE id = ?4 AND (?6 IS NULL OR (url <> '' AND content_type <> 'note'))",
+            params![item.title.trim(), item.summary.trim(), tags, item.id, item.body, kind],
         )
         .map_err(|e| e.to_string())?;
     if count == 0 {
+        if kind.is_some() {
+            return Err("找不到可修改类型的网页收藏".into());
+        }
         return Err("找不到这条收藏".into());
     }
     Ok(())
@@ -2792,6 +2803,7 @@ mod tests {
                 title: "改后".into(),
                 summary: "".into(),
                 tags: vec![],
+                content_type: None,
                 body: Some("更新后的正文".into()),
             },
         )
@@ -3064,6 +3076,45 @@ mod tests {
     }
 
     #[test]
+    fn edits_bookmark_type_without_replacing_body_or_notes() {
+        use content_kind::ContentKind::{Article, Note, Website};
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_database(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO items(id,url,title,body,content_type) VALUES
+                (?1,'https://example.com/dashboard','管理页','原文','article'),
+                (?2,NULL,'手写文章','手写正文','note')",
+            params![ID1, ID2],
+        ).unwrap();
+        conn.execute("INSERT INTO reader_notes(item_id,body) VALUES(?1,'笔记')", [ID1]).unwrap();
+        let edit = |id: &str, content_type| edit_item_in_db(&conn, EditItem {
+            id: id.into(),
+            title: "管理页".into(),
+            summary: "简介".into(),
+            tags: vec![],
+            body: None,
+            content_type,
+        });
+
+        edit(ID1, Some(Website)).unwrap();
+        edit(ID1, None).unwrap();
+        let list = search_items(&conn, "").unwrap();
+        let bookmark = list.iter().find(|item| item.id == ID1).unwrap();
+        assert_eq!(bookmark.content_type, Website);
+        assert_eq!(bookmark.note_count, 1);
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().content_type, Website);
+
+        edit(ID1, Some(Article)).unwrap();
+        let reader = get_reader_item_in_db(&conn, ID1).unwrap();
+        assert_eq!(reader.content_type, Article);
+        assert_eq!(reader.body, "原文");
+        assert_eq!(list_notes_in_db(&conn, Some(ID1)).unwrap()[0].body, "笔记");
+        assert!(edit(ID1, Some(Note)).is_err());
+        assert!(edit(ID2, Some(Website)).is_err());
+        assert_eq!(get_reader_item_in_db(&conn, ID2).unwrap().title, "手写文章");
+    }
+
+    #[test]
     fn edits_metadata_without_replacing_original_or_reading_state() {
         let conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
@@ -3075,6 +3126,7 @@ mod tests {
                 title: " 新标题 ".into(),
                 summary: " 新简介 ".into(),
                 tags: vec!["Rust".into(), "rust".into(), "学习".into()],
+                content_type: None,
                 body: None,
             },
         )
@@ -3103,6 +3155,7 @@ mod tests {
                 title: " ".into(),
                 summary: "".into(),
                 tags: vec![],
+                content_type: None,
                 body: None,
             }
         )

@@ -209,6 +209,20 @@
       </div>
       <label id="web-format-field" class="format-field" hidden>保存正文为<select name="webFormat"><option value="html">HTML（保留网页结构）</option><option value="md">Markdown（转换后保存）</option></select></label>
       <label>标题<input name="title" maxlength="500" placeholder="解析网页或手动填写标题" required></label>
+      <div id="content-type-field" hidden>
+        <label class="format-field">收藏类型
+          <select name="contentType" aria-describedby="content-type-hint" disabled required>
+            <option value="article">文章</option>
+            <option value="website">网站</option>
+            <option value="video">视频</option>
+            <option value="profile">主页</option>
+            <option value="repo">代码仓库</option>
+            <option value="github_repo">GitHub 仓库（README）</option>
+            <option value="project_readme">项目 README</option>
+          </select>
+        </label>
+        <p id="content-type-hint" class="hint" role="status"></p>
+      </div>
       <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
       <details id="collection-note-field">
         <summary>收录时添加笔记</summary>
