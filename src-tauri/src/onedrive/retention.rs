@@ -105,16 +105,7 @@ impl Drive {
                     .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
             }
             preview.verified_images = images
-                .verify(|hash, size| async move {
-                    let path = format!("assets/{hash}");
-                    let file = self.metadata(&path).await?.ok_or("OneDrive 中没有此图片")?;
-                    if file.size != size {
-                        return Err("图片大小不匹配".into());
-                    }
-                    let data = self.download(&file, size).await?;
-                    self.check(&path, Some(&file)).await?;
-                    Ok(data)
-                })
+                .verify(|image| async move { self.verified_image(job.repair_dir, &image).await })
                 .await?;
             self.check(DB, Some(&db)).await?;
             self.check(CLOCK, Some(&record)).await?;

@@ -143,6 +143,7 @@ async fn graph(
         let values: Vec<_> = remote
             .files
             .iter()
+            .filter_map(|(path, bytes)| Some((path.strip_prefix("assets/")?, bytes)))
             .filter(|(name, _)| image_store::valid_hash(name))
             .map(|(name, bytes)| json!({"name":name,"size":bytes.len()}))
             .collect();
@@ -152,7 +153,10 @@ async fn graph(
         .strip_prefix("/items/assets:/")
         .and_then(|s| s.strip_suffix(":/content"))
     {
-        assert!(remote.files.insert(name.into(), body.to_vec()).is_none());
+        assert!(remote
+            .files
+            .insert(format!("assets/{name}"), body.to_vec())
+            .is_none());
         return StatusCode::CREATED.into_response();
     }
     let path = path
@@ -381,7 +385,7 @@ fn graph_backup_repair_restore_and_conflicts() {
             .contains("503"));
         {
             let mut remote = state.lock().unwrap();
-            assert_eq!(remote.files[&image.hash], png);
+            assert_eq!(remote.files[&format!("assets/{}", image.hash)], png);
             assert!(!remote.files.contains_key(DB));
             assert!(!remote.files.contains_key(CLOCK));
             remote.fail_clock = false;
@@ -889,6 +893,7 @@ fn retention_verifies_remote_assets_again_on_confirmation() {
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let job = Job {
+            repair_dir: None,
             location: "drive",
             policy: Policy::default(),
             action: Action::Preview,
@@ -952,6 +957,21 @@ fn retention_verifies_remote_assets_again_on_confirmation() {
             .unwrap()
             .files
             .contains_key(&preview.files[0].name));
+        let dir = tempfile::tempdir().unwrap();
+        image_store::save(dir.path(), "pic".into(), "image/png".into(), bytes).unwrap();
+        let repair = Job {
+            repair_dir: Some(dir.path()),
+            ..job
+        };
+        state.lock().unwrap().conflict = true;
+        assert!(drive.retain_archives(&repair).await.is_err());
+        assert_eq!(state.lock().unwrap().files[&asset].len(), bytes.len() - 1);
+        state.lock().unwrap().conflict = false;
+        drive.retain_archives(&repair).await.unwrap();
+        assert_eq!(state.lock().unwrap().files[&asset], bytes);
+        state.lock().unwrap().files.remove(&asset);
+        drive.retain_archives(&repair).await.unwrap();
+        assert_eq!(state.lock().unwrap().files[&asset], bytes);
         server.abort();
     });
 }
@@ -962,6 +982,7 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let job = Job {
+            repair_dir: None,
             location: "drive",
             policy: Policy::default(),
             action: Action::Preview,
@@ -1080,6 +1101,7 @@ fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
         policy.automatic = true;
         let hash = crate::sync_delta::hash(&data);
         let job = Job {
+            repair_dir: None,
             location: "drive",
             policy,
             action: Action::Automatic(&hash),

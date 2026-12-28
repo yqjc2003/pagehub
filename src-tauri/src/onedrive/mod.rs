@@ -247,7 +247,7 @@ impl Drive {
             post = post.header("If-Match", &file.tag);
         }
         let r = post
-            .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior,"name":name}}))
+            .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior,"name":name.rsplit('/').next().unwrap()}}))
             .send()
             .await
             .map_err(network)?;
@@ -436,7 +436,46 @@ impl Drive {
         }
         Ok((folder, files))
     }
-    async fn upload_images(&self, dir: &Path, images: Vec<ImageRef>) -> Result<(), String> {
+    async fn verified_image(
+        &self,
+        dir: Option<&Path>,
+        image: &ImageRef,
+    ) -> Result<Vec<u8>, String> {
+        let path = format!("assets/{}", image.hash);
+        let old = self.metadata(&path).await?;
+        let reason = match &old {
+            Some(file) if file.size == image.size => {
+                let bytes = self.download(file, image.size).await?;
+                self.check(&path, Some(file)).await?;
+                match image.verify(&bytes) {
+                    Ok(()) => return Ok(bytes),
+                    Err(error) => error,
+                }
+            }
+            Some(_) => "图片大小不匹配".to_owned(),
+            None => "OneDrive 中没有此图片".to_owned(),
+        };
+        let dir = dir.ok_or_else(|| reason.clone())?;
+        let bytes = image
+            .bytes(dir)
+            .await
+            .map_err(|e| format!("{reason}，没有可用的修复副本：{e}"))?;
+        if old.is_none() && self.metadata("assets").await?.is_none() {
+            self.assets().await?;
+        }
+        let file = self.upload(&path, Bytes::from(bytes), old.as_ref()).await?;
+        let data = self.download(&file, image.size).await?;
+        image.verify(&data)?;
+        self.check(&path, Some(&file)).await?;
+        Ok(data)
+    }
+
+    async fn upload_images(
+        &self,
+        dir: &Path,
+        images: Vec<ImageRef>,
+        deep: bool,
+    ) -> Result<(), String> {
         if images.is_empty() {
             return Ok(());
         }
@@ -447,12 +486,15 @@ impl Drive {
                 let folder = &folder;
                 let files = &files;
                 async move {
-                    if let Some(size) = files.get(&image.hash) {
-                        return if *size == image.size {
-                            Ok(())
-                        } else {
-                            Err(format!("云端图片长度不匹配：{}", image.hash))
-                        };
+                    if deep
+                        || files
+                            .get(&image.hash)
+                            .is_some_and(|size| *size != image.size)
+                    {
+                        return self.verified_image(Some(dir), &image).await.map(|_| ());
+                    }
+                    if files.contains_key(&image.hash) {
+                        return Ok(());
                     }
                     let data = image.bytes(dir).await?;
                     let r = self
@@ -598,7 +640,7 @@ async fn sync_location(
                 plan.accepted = crate::sync_pair::state(&next).map(str::to_owned);
                 backup(Some(&fast))?;
                 drive
-                    .upload_images(dir, image_store::snapshot_refs(&fast)?)
+                    .upload_images(dir, image_store::snapshot_refs(&fast)?, false)
                     .await?;
                 drive.check(DB, file.as_ref()).await?;
                 drive
@@ -722,7 +764,7 @@ async fn sync_location(
         Some(SyncDecision::Unchanged) => {
             if mode != "pull" {
                 let images = image_store::refs(&observer, None)?;
-                drive.upload_images(dir, images).await?;
+                drive.upload_images(dir, images, !plan.automatic).await?;
             }
             drive.check(DB, file.as_ref()).await?;
             if mode != "pull" {
@@ -760,7 +802,11 @@ async fn sync_location(
             }
             progress("正在补齐 OneDrive 图片");
             drive
-                .upload_images(dir, image_store::snapshot_refs(&local_path)?)
+                .upload_images(
+                    dir,
+                    image_store::snapshot_refs(&local_path)?,
+                    !plan.automatic,
+                )
                 .await?;
             if fs::metadata(&local_path)
                 .map_err(|_| "无法读取本地快照")?

@@ -66,13 +66,16 @@ pub(crate) async fn fetch_image(
     image: &crate::image_store::ImageRef,
 ) -> Result<Vec<u8>, String> {
 
+    read_image(&client(config)?, config, image, true).await
+}
+
+async fn read_image(client: &reqwest::Client, config: &Config, image: &crate::image_store::ImageRef, legacy_fallback: bool) -> Result<Vec<u8>, String> {
     let url = remote_directory(&config.url)?
         .join(&format!("assets/{}", image.hash))
         .map_err(|_| "图片路径无效")?;
-    let client = client(&config)?;
     let get = |url| client.get(url).basic_auth(&config.username, Some(&config.password)).send();
     let mut res = get(url).await.map_err(network_error)?;
-    if res.status() == reqwest::StatusCode::NOT_FOUND {
+    if legacy_fallback && res.status() == reqwest::StatusCode::NOT_FOUND {
         let legacy = endpoint(&config.url)?.join(&format!("{LEGACY_DIRECTORY}assets/{}", image.hash)).map_err(|_| "图片路径无效")?;
         res = get(legacy).await.map_err(network_error)?;
     }
@@ -94,6 +97,7 @@ async fn upload_images(
     client: &reqwest::Client,
     config: &Config,
     snapshot: &std::path::Path,
+    deep: bool,
 ) -> Result<(), String> {
     let images = crate::image_store::snapshot_refs(snapshot)?;
     if images.is_empty() {
@@ -125,30 +129,32 @@ async fn upload_images(
                     .send()
                     .await
                     .map_err(network_error)?;
+                let mut put = auth(client.put(url.clone()));
                 if check.status().is_success() {
-                    if check
-                        .headers()
-                        .get(reqwest::header::CONTENT_LENGTH)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .is_some_and(|size| size != image.size)
-                    {
-                        return Err(format!("云端图片长度不匹配：{}", image.hash));
+                    let mismatch = check.headers().get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<usize>().ok())
+                        .is_some_and(|size| size != image.size);
+                    if !deep && !mismatch { return Ok(()); }
+                    let tag = check.headers().get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok()).filter(|s| s.starts_with('"') && s.ends_with('"'));
+                    if !mismatch {
+                        let bytes = read_image(client, config, &image, false).await?;
+                        if image.verify(&bytes).is_ok() { return Ok(()); }
                     }
-                    return Ok(());
-                }
-                if check.status() != reqwest::StatusCode::NOT_FOUND {
+                    put = put.header(reqwest::header::IF_MATCH, tag.ok_or("WebDAV 未提供强 ETag，无法安全替换损坏图片")?);
+                } else if check.status() == reqwest::StatusCode::NOT_FOUND {
+                    put = put.header(reqwest::header::IF_NONE_MATCH, "*");
+                } else {
                     return Err(status_error(check.status()));
                 }
-                let res = auth(client.put(url))
-                    .header(reqwest::header::IF_NONE_MATCH, "*")
-                    .body(image.bytes(dir).await?)
+                let res = put.body(image.bytes(dir).await?)
                     .send()
                     .await
                     .map_err(network_error)?;
                 if !res.status().is_success() {
                     return Err(status_error(res.status()));
                 }
+                if deep || check.status().is_success() { image.verify(&read_image(client, config, &image, false).await?)?; }
                 Ok(())
             }
         })
@@ -295,7 +301,7 @@ pub(super) async fn sync_location(
                         if let Some(next)=crate::sync_batch::prepare(&observer,plan,&fast,value) {
                             plan.accepted=crate::sync_pair::state(&next).map(str::to_owned);
                             backup_local(Some(&fast))?;
-                            upload_images(dir,&client,&config,&fast).await?;
+                            upload_images(dir,&client,&config,&fast,false).await?;
                             if !bound(&client,&config,&url,value).await {return Err("云端数据库已变化，请重试".into())}
                             replace_record(&client,&config,&url,tag.as_deref().unwrap(),&next).await?;
                             if !bound(&client,&config,&url,value).await {return Err("发布期间云端数据库发生变化，请重新同步".into())}
@@ -396,7 +402,7 @@ pub(super) async fn sync_location(
             Some(crate::sync_decision::SyncDecision::Unchanged) if plan.startup => Ok(("本地与 WebDAV 已是最新".into(),Some(local_time))),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
                 if config.mode != "pull" {
-                    upload_images(&dir,&client,&config,&remote_path).await?;
+                    upload_images(&dir,&client,&config,&remote_path,!plan.automatic).await?;
                     if batch.is_none() {
                         let bytes=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
                         let expected=&record.as_ref().ok_or(crate::sync_pair::MISSING)?.0;
@@ -412,7 +418,7 @@ pub(super) async fn sync_location(
                 if crate::local_backup::snapshot_time(&local_path)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if plan.replica.is_none() { backup_local(Some(&local_path))?; }
                 ensure_directories(&client,&config).await?;
-                upload_images(&dir,&client,&config,&local_path).await?;
+                upload_images(&dir,&client,&config,&local_path,!plan.automatic).await?;
                 if plan.resolution.is_some() && remote_path.exists() {
                     let backups = dir.join("backups");
                     std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
@@ -506,11 +512,14 @@ mod tests {
         use std::sync::{Arc,Mutex};
         #[derive(Default)]
         struct Remote { bytes: Vec<u8>, puts: usize, gets: usize }
-        async fn serve(State(shared): State<Arc<Mutex<Remote>>>, method: Method, bytes: Bytes) -> axum::response::Response {
+        async fn serve(State(shared): State<Arc<Mutex<Remote>>>, method: Method, headers: axum::http::HeaderMap, bytes: Bytes) -> axum::response::Response {
             let mut remote = shared.lock().unwrap();
             match method {
-                Method::HEAD if !remote.bytes.is_empty() => (StatusCode::OK,[("Content-Length",remote.bytes.len().to_string())]).into_response(),
-                Method::PUT => { remote.bytes = bytes.to_vec(); remote.puts += 1; StatusCode::CREATED.into_response() }
+                Method::HEAD if !remote.bytes.is_empty() => (StatusCode::OK,[("Content-Length",remote.bytes.len().to_string()),("ETag",String::from("\"img\""))]).into_response(),
+                Method::PUT => {
+                    if remote.bytes.is_empty() { assert_eq!(headers["if-none-match"],"*"); }
+                    else { assert_eq!(headers["if-match"],"\"img\""); }
+                    remote.bytes = bytes.to_vec(); remote.puts += 1; StatusCode::CREATED.into_response() }
                 Method::GET => { remote.gets += 1; remote.bytes.clone().into_response() }
                 m if m.as_str() == "MKCOL" => StatusCode::CREATED.into_response(),
                 _ => StatusCode::NOT_FOUND.into_response()
@@ -532,7 +541,7 @@ mod tests {
             let router = Router::new().fallback(any(serve)).with_state(remote.clone());
             let server = tokio::spawn(async move { axum::serve(listener,router).await.unwrap() });
             std::fs::write(dir.join("webdav.json"),serde_json::to_vec(&config).unwrap()).unwrap();
-            for _ in 0..2 { upload_images(&dir,&client(&config).unwrap(),&config,&db_path).await.unwrap(); }
+            for _ in 0..2 { upload_images(&dir,&client(&config).unwrap(),&config,&db_path,false).await.unwrap(); }
             assert_eq!(remote.lock().unwrap().puts,1);
             let file = dir.join("assets").join(&image.hash[..2]).join(&image.hash);
             std::fs::remove_file(&file).unwrap();
@@ -547,6 +556,10 @@ mod tests {
             remote.lock().unwrap().bytes = vec![0;bytes.len()];
             assert!(image.bytes(&dir).await.is_err());
             assert!(!file.exists());
+            image.store(&dir,bytes).unwrap();
+            upload_images(&dir,&client(&config).unwrap(),&config,&db_path,true).await.unwrap();
+            assert_eq!(remote.lock().unwrap().bytes,bytes);
+            assert_eq!(remote.lock().unwrap().puts,2);
             server.abort();
             std::fs::remove_dir_all(dir).unwrap();
         });

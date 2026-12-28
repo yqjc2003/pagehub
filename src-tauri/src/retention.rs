@@ -67,6 +67,7 @@ pub struct Preview {
 }
 
 pub struct Job<'a> {
+    pub repair_dir: Option<&'a std::path::Path>,
     pub location: &'a str,
     pub policy: Policy,
     pub action: Action<'a>,
@@ -250,14 +251,14 @@ impl Images {
 
     pub async fn verify<F, Fut>(self, fetch: F) -> Result<usize, String>
     where
-        F: Fn(String, usize) -> Fut,
+        F: Fn(ImageRef) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
     {
         use futures_util::{stream, TryStreamExt};
         let count = self.0.len();
         stream::iter(self.0.into_values().map(Ok::<_, String>))
             .try_for_each_concurrent(4, |image| {
-                let download = fetch(image.hash.clone(), image.size);
+                let download = fetch(image.clone());
                 async move {
                     let data = download
                         .await
@@ -456,6 +457,7 @@ mod tests {
         .validate()
         .is_err());
         let job = Job {
+            repair_dir: None,
             location: "a",
             policy,
             action: Action::Preview,

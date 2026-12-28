@@ -20,6 +20,7 @@ pub(crate) async fn run(token: &str, job: &Job<'_>) -> Result<Preview, String> {
         client,
         token,
         FILE_API,
+        UPLOAD_API,
         &source,
         &bytes,
         job,
@@ -28,7 +29,7 @@ pub(crate) async fn run(token: &str, job: &Job<'_>) -> Result<Preview, String> {
     .await
 }
 
-async fn inventory(
+pub(super) async fn inventory(
     client: &reqwest::Client,
     token: &str,
     api: &str,
@@ -91,6 +92,7 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
     client: &reqwest::Client,
     token: &str,
     api: &str,
+    upload_api: &str,
     source: &SourceSnapshot,
     bytes: &[u8],
     job: &Job<'_>,
@@ -150,24 +152,38 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
                 .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
         }
         if !images.is_empty() {
+            if job.repair_dir.is_some() {
+                ensure_assets(client, token, api).await?;
+            }
             let assets =
                 inventory(client, token, api, IMAGE_DIR, |name| images.contains(name)).await?;
             let download = &fetch;
             let files = &assets;
+            let verified = std::sync::Mutex::new(HashMap::new());
+            let checked = &verified;
             preview.verified_images = images
-                .verify(|hash, size| async move {
-                    let file = files.get(&hash).ok_or("百度网盘中没有此图片")?;
-                    if file.size != size as u64 {
-                        return Err("图片大小不匹配".into());
-                    }
-                    download(file.clone()).await
+                .verify(|image| async move {
+                    let (file, bytes) = image_repair::verify(
+                        client,
+                        token,
+                        api,
+                        upload_api,
+                        job.repair_dir,
+                        &image,
+                        files.get(&image.hash),
+                        download,
+                    )
+                    .await?;
+                    checked.lock().unwrap().insert(image.hash, file);
+                    Ok(bytes)
                 })
                 .await?;
+            let expected = verified.into_inner().unwrap();
             if inventory(client, token, api, IMAGE_DIR, |name| {
-                assets.contains_key(name)
+                expected.contains_key(name)
             })
             .await?
-                != assets
+                != expected
             {
                 return Err("校验期间网盘图片发生变化，已停止清理".into());
             }

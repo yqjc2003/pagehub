@@ -242,8 +242,9 @@ async fn source_snapshot(client: &reqwest::Client, token: &str, api: &str) -> Re
 
 async fn rename_cloud_file_at(client: &reqwest::Client, token: &str, source: &str, target: &str, expected: &CloudFile, endpoint: &str) -> Result<CloudFile, String> {
     const ROOT: &str = "/apps/PageHub/";
-    let name = target.strip_prefix(ROOT).filter(|name| !name.is_empty() && !name.contains('/')).ok_or("网盘目标文件名无效")?;
-    if !source.starts_with(ROOT) || source == target { return Err("网盘源文件名无效".into()); }
+    let parent = if source.starts_with("/apps/PageHub/assets/") { "/apps/PageHub/assets/" } else { ROOT };
+    let name = target.strip_prefix(parent).filter(|name| !name.is_empty() && !name.contains('/')).ok_or("网盘目标文件名无效")?;
+    if source.strip_prefix(parent).is_none_or(|name| name.contains('/')) || source == target { return Err("网盘源文件名无效".into()); }
     if find_cloud_file_at(client, token, source, endpoint).await?.as_ref() != Some(expected) || find_cloud_file_at(client, token, target, endpoint).await?.is_some() {
         return Err("网盘文件已发生变化，已停止重命名".into());
     }
@@ -519,6 +520,7 @@ async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile,
     Ok(bytes)
 }
 
+mod image_repair;
 const IMAGE_DIR: &str = "/apps/PageHub/assets";
 
 pub(crate) async fn fetch_image(
@@ -545,6 +547,7 @@ async fn upload_images(
     client: &reqwest::Client,
     token: &str,
     snapshot: &std::path::Path,
+    deep: bool,
     file_api: &str,
     upload_api: &str,
 ) -> Result<(), String> {
@@ -552,6 +555,30 @@ async fn upload_images(
     if images.is_empty() {
         return Ok(());
     }
+    ensure_assets(client,token,file_api).await?;
+    let count = images.len();
+    let existing = retention::inventory(client,token,file_api,IMAGE_DIR,crate::image_store::valid_hash).await?;
+    for (index,image) in images.into_iter().enumerate() {
+        let file=existing.get(&image.hash);
+        if file.is_some_and(|f| deep || f.size != image.size as u64) {
+            image_repair::verify(client,token,file_api,upload_api,Some(dir),&image,file,&|f| async move {download_cloud(client,token,&f,None).await}).await?;
+            continue;
+        }
+        if file.is_some() {continue;}
+        report_optional(app, "正在上传缺少的图片", Some((100 * index / count) as u8));
+        let bytes = image.bytes(dir).await?;
+        let fs_id = upload_bytes(None,client,token,&format!("{IMAGE_DIR}/{}",image.hash),&bytes,None,file_api,upload_api).await?;
+        if deep {
+            // Read by the ID returned for the exact requested path. Avoid
+            // scanning a large directory separately for each new image.
+            let uploaded = CloudFile { fs_id, size: bytes.len() as u64, server_mtime: 0, md5: None };
+            image.verify(&download_cloud(client,token,&uploaded,None).await?)?;
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_assets(client:&reqwest::Client,token:&str,file_api:&str)->Result<(),String>{
     let res = client
         .post(file_api)
         .query(&[("method", "create"), ("access_token", token)])
@@ -563,53 +590,6 @@ async fn upload_images(
     let value: serde_json::Value = res.json().await.map_err(|_| "网盘目录响应无效")?;
     if !status.is_success() || !matches!(value["errno"].as_i64(), Some(0 | -8)) {
         return Err(format!("无法创建网盘图片目录，错误码 {}", value["errno"]));
-    }
-    let count = images.len();
-    let mut existing = std::collections::HashMap::new();
-    let mut start = 0;
-    loop {
-        let page = api_json(
-            client
-                .get(file_api)
-                .query(&[
-                    ("method", "list"),
-                    ("access_token", token),
-                    ("dir", IMAGE_DIR),
-                    ("limit", "1000"),
-                    ("start", &start.to_string()),
-                ])
-                .send()
-                .await
-                .map_err(|_| "读取网盘图片目录失败")?,
-        )
-        .await?;
-        let list = page["list"].as_array().ok_or("网盘目录响应无效")?;
-        for item in list {
-            if item["isdir"].as_i64() == Some(0) {
-                if let (Some(path), Some(size)) = (item["path"].as_str(), item["size"].as_u64()) {
-                    existing.insert(path.to_string(), size);
-                }
-            }
-        }
-        if list.len() < 1000 {
-            break;
-        }
-        start += list.len();
-    }
-    for (index, image) in images.into_iter().enumerate() {
-        let path = format!("{IMAGE_DIR}/{}", image.hash);
-        if let Some(size) = existing.get(&path) {
-            if *size != image.size as u64 {
-                return Err(format!("网盘图片大小不匹配：{}", image.hash));
-            }
-            continue;
-        }
-        report_optional(app, "正在上传缺少的图片", Some((100 * index / count) as u8));
-        let bytes = image.bytes(dir).await?;
-        upload_bytes(
-            None, client, token, &path, &bytes, None, file_api, upload_api,
-        )
-        .await?;
     }
     Ok(())
 }
@@ -637,7 +617,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
     crate::local_backup::snapshot(&observer, &temp)?;
     let timestamp = snapshot_time(&temp)?;
     crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
-    upload_images(Some(&app), &dir, &client, token, &temp, FILE_API, UPLOAD_API).await?;
+    upload_images(Some(&app), &dir, &client, token, &temp, true, FILE_API, UPLOAD_API).await?;
     crate::sync_decision::check_restore(&observer, version)?;
     let bytes = std::fs::read(&temp).map_err(|_| "无法读取恢复快照")?;
     let old_time = old_db.as_ref().map(|f| f.server_mtime.saturating_mul(1000));
@@ -707,10 +687,10 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
         match decision {
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
-                if plan.replica.is_some() {
+                if mode!="pull" && (plan.replica.is_some() || !plan.automatic) {
                     crate::local_backup::snapshot(&observer, &local)?;
                     if snapshot_time(&local)? != local_time {return Err(crate::sync_decision::LOCAL_CHANGED.into());}
-                    upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
+                    upload_images(Some(&app),&dir,&client,&token,&local,!plan.automatic,FILE_API,UPLOAD_API).await?;
                 }
                 if !plan.automatic && mode!="pull" && metadata["version"]==2 {
                     if let Some(hash)=remote_hash.as_deref() {
@@ -735,7 +715,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 if plan.replica.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
-                upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
+                upload_images(Some(&app),&dir,&client,&token,&local,!plan.automatic,FILE_API,UPLOAD_API).await?;
                 if !source.old_name && crate::sync_batch::candidate(plan,&mode,local_time,&metadata,batch.as_ref()) {
                     if let Some(next)=crate::sync_batch::prepare(&observer,plan,&local,&metadata) {
                         plan.accepted=crate::sync_pair::state(&next).map(str::to_owned);
@@ -880,7 +860,7 @@ mod cloud_publication_tests {
                         assert_eq!(form.get("ondup").map(String::as_str), Some("fail"));
                         let source = list[0]["path"].as_str().unwrap();
                         let name = list[0]["newname"].as_str().unwrap();
-                        let target = format!("/apps/PageHub/{name}");
+                        let target = format!("{}/{name}",source.rsplit_once('/').unwrap().0);
                         if cloud.fail_clock_promotion && target == CLOCK_PATH && source.contains("pending-") {
                             cloud.fail_clock_promotion = false;
                             return Json(serde_json::json!({"errno": -8}));
@@ -946,12 +926,23 @@ mod cloud_publication_tests {
             crate::image_store::insert(&db,crate::identity::ID2,&image).unwrap();
             drop(db);
             let client = reqwest::Client::new();
-            upload_images(None,&dir,&client,"test",&path,&file_api,&upload_api).await.unwrap();
+            upload_images(None,&dir,&client,"test",&path,false,&file_api,&upload_api).await.unwrap();
             let id = state.lock().unwrap().next_id;
-            upload_images(None,&dir,&client,"test",&path,&file_api,&upload_api).await.unwrap();
-            let remote = state.lock().unwrap();
-            assert_eq!(remote.next_id,id);
-            assert_eq!(remote.files.len(),1);
+            upload_images(None,&dir,&client,"test",&path,false,&file_api,&upload_api).await.unwrap();
+            let asset=format!("{IMAGE_DIR}/{}",image.hash);
+            let old={
+                let mut remote=state.lock().unwrap();
+                assert_eq!(remote.next_id,id);
+                assert_eq!(remote.files.len(),1);
+                let entry=remote.files.get_mut(&asset).unwrap();
+                entry.bytes[5]^=1;
+                entry.file.clone()
+            };
+            let download=|file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".to_string()));
+            image_repair::verify(&client,"test",&file_api,&upload_api,Some(&dir),&image,Some(&old),&download).await.unwrap();
+            let remote=state.lock().unwrap();
+            assert!(remote.files.keys().any(|path| path.contains("/damaged-")));
+            assert_eq!(remote.files.len(),2);
             assert_eq!(remote.files[&format!("{IMAGE_DIR}/{}",image.hash)].bytes,bytes);
             server.abort();
             std::fs::remove_dir_all(dir).unwrap();
@@ -994,14 +985,18 @@ mod cloud_publication_tests {
             let failed="/apps/PageHub/pagehub_20190101_000000_未完成_505aea6e.db";
             cloud.files.insert(failed.into(),entry(20,&[1;4096]));
             let state=Arc::new(Mutex::new(cloud));
-            let (api,_,server)=fake_server(state.clone()).await;
+            let (api,upload,server)=fake_server(state.clone()).await;
             let client=reqwest::Client::new();
             let source=source_snapshot(&client,"test",&api).await.unwrap();
-            let job=Job{location:"baidu",policy:Policy::default(),action:Action::Preview};
-            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job,
+            let job=Job{repair_dir:None,location:"baidu",policy:Policy::default(),action:Action::Preview};
+            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&upload,&source,clock.as_bytes(),job,
                 |file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".into()))).await;
             assert!(run(&job).await.err().unwrap().contains("图片"));
-            state.lock().unwrap().files.insert(asset.clone(),entry(30,bytes));
+            let dir = tempfile::tempdir().unwrap();
+            crate::image_store::save(dir.path(),"pic".into(),"image/png".into(),bytes).unwrap();
+            let repaired = run(&Job{repair_dir:Some(dir.path()),action:Action::Preview,..job}).await.unwrap();
+            assert_eq!(repaired.verified_images,1);
+            assert_eq!(state.lock().unwrap().files[&asset].bytes,bytes);
             let first=run(&job).await.unwrap();
             assert_eq!(first.verified_images,1);
             state.lock().unwrap().files.get_mut(&asset).unwrap().bytes[9]^=1;

@@ -335,6 +335,7 @@ async fn manage_location(
     action: Action<'_>,
 ) -> Result<Preview, String> {
     let job = Job {
+        repair_dir: Some(&crate::data_dir(app)?),
         location: &item.id,
         policy: item.retention,
         action,

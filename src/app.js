@@ -10,7 +10,7 @@ import { createCloudScheduler, createReplicaScheduler } from './cloud-scheduler.
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { initImageArchive, repairReaderImage, retryOnOpen } from './image-archive.mjs';
+import { readerNotice as filterReaderNotice, repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -1507,22 +1507,12 @@ document.querySelector('#reader-notice-ai').addEventListener('click', () => docu
 document.querySelector('#reader-notice-edit').addEventListener('click', () => { if (currentItem) openTagEditor(currentItem); });
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
-const watchReaderImages = initImageArchive(invoke, async id => {
-  const version = readerVersion;
-  try {
-    const updated = await invoke('get_reader_item', { id });
-    if (version !== readerVersion || currentItem?.id !== id || currentReaderData?.body !== updated.body) return;
-    if (readerEditing) { currentReaderData.images = updated.images; return; }
-    saveReaderPosition();
-    await showReaderContent(updated, currentItem, ++readerVersion);
-  } catch (error) {
-    if (currentItem?.id === id) setReaderStatus(error);
-  }
-});
 let readerImageObserver;
 function renderReaderImages(html, itemId, version, retryMissing) {
   readerImageObserver?.disconnect();
-  const { ready, markLoaded } = watchReaderImages(itemId);
+  const ready = retryMissing
+    ? invoke('scan_image_archive', { id: itemId }).then(rows => rows[0]?.pending_hashes).catch(() => null)
+    : Promise.resolve(null);
   const data = currentReaderData;
   const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
@@ -1534,38 +1524,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
   const images = template.content.querySelectorAll('img[src^="pagehub-image:"]');
   const groups = new Map();
   const pending = new Map();
-  const placeholders = new WeakMap();
-  function placeholder(image, busy, error = '') {
-    let button = placeholders.get(image);
-    if (!button) {
-      button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'reader-image-retry';
-      // Keep placeholder labels out of text offsets used by saved annotations.
-      button.append(document.querySelector('#image-retry-icon').content.firstElementChild.cloneNode(true));
-      if (image.parentElement.matches('p, figure, div') && image.parentElement.childElementCount === 1 && !image.parentElement.textContent.trim()) {
-        button.classList.add('standalone');
-      }
-      button.addEventListener('click', event => {
-        // An image inside a link must retry here instead of opening the link.
-        event.preventDefault();
-        event.stopPropagation();
-        repair(image.dataset.imageKey);
-      });
-      image.before(button);
-      placeholders.set(image, button);
-    }
-    image.hidden = true;
-    button.disabled = busy;
-    const alt = image.alt === '文章图片' ? '' : image.alt;
-    const action = busy ? '正在加载' : '点击加载';
-    button.dataset.label = alt ? `${alt} · ${action}` : `${action}图片`;
-    button.setAttribute('aria-label', alt ? `${action}图片，${alt}` : `${action}图片`);
-    button.title = [alt, error].filter(Boolean).join(' · ');
-  }
   function observe(image, hash) {
-    placeholders.get(image)?.remove();
-    placeholders.delete(image);
     image.dataset.assetHash = hash;
     image.hidden = false;
     image.classList.add('reader-image-placeholder');
@@ -1573,21 +1532,13 @@ function renderReaderImages(html, itemId, version, retryMissing) {
   }
   async function repair(key) {
     const group = groups.get(key);
-    if (!isCurrent() || group.busy || group.saved) return;
-    group.busy = true;
-    for (const image of group.images) placeholder(image, true);
-    try {
-      const ref = await repairReaderImage(invoke, itemId, key);
-      if (!isCurrent()) return;
-      if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
-      group.saved = true;
-      markLoaded(key);
-      for (const image of group.images) observe(image, ref.hash);
-    } catch (error) {
-      if (isCurrent()) for (const image of group.images) placeholder(image, false, String(error));
-    } finally {
-      group.busy = false;
-    }
+    if (!isCurrent() || group.attempted) return;
+    group.attempted = true;
+    const ref = await repairReaderImage(invoke, itemId, key);
+    if (!isCurrent()) return;
+    data.images ??= [];
+    if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
+    for (const image of group.images) observe(image, ref.hash);
   }
   async function load(image) {
     if (!image.isConnected || !isCurrent()) return;
@@ -1597,13 +1548,12 @@ function renderReaderImages(html, itemId, version, retryMissing) {
       const src = await pending.get(hash);
       if (image.isConnected && isCurrent()) {
         image.src = src;
-        markLoaded(image.dataset.imageKey);
         image.classList.remove('reader-image-placeholder');
       }
-    } catch (error) {
+    } catch {
       if (!image.isConnected || !isCurrent()) return;
-      groups.get(image.dataset.imageKey).saved = false;
-      placeholder(image, false, String(error));
+      image.hidden = true;
+      if (retryMissing && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
     } finally {
       pending.delete(hash);
     }
@@ -1626,8 +1576,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     image.hidden = true;
     image.addEventListener('error', () => {
       if (!image.isConnected || !isCurrent()) return;
-      groups.get(key).saved = false;
-      placeholder(image, false, '无法显示图片');
+      image.hidden = true;
     });
   }
   readerBody.replaceChildren(template.content);
@@ -1637,12 +1586,11 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     for (const [key, group] of groups) {
       if (key.startsWith('missing-') || missing?.[key]) {
         keys.push(key);
-        for (const image of group.images) placeholder(image, false);
       } else {
         for (const image of group.images) observe(image, key);
       }
     }
-    if (retryMissing) return retryOnOpen(keys.slice(0, 128), () => isCurrent() && !readerEditing, repair);
+    if (retryMissing) return retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
   });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
@@ -2014,7 +1962,6 @@ async function openReader(item, annotation = null) {
   restoringPosition = false;
   const version = ++readerVersion;
   currentItem = item;
-  watchReaderImages(null);
   showReaderItemActions(item);
   resolvedAnnotations = [];
   currentReaderData = null;
@@ -2076,7 +2023,6 @@ async function refreshPendingCapture(item, version) {
 }
 
 async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
-  watchReaderImages(null);
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -2090,7 +2036,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
   readerTitle.hidden = !!item.inspiration;
   item.summary = result.summary;
   showReaderKind(item);
-  setReaderStatus(isLinkOnly(item) ? '' : result.source_note || '', 'warning', true);
+  setReaderStatus(isLinkOnly(item) ? '' : filterReaderNotice(result.source_note), 'warning', true);
   showReaderFetchStatus(item);
   if (result.capture_pending) {
     setReaderStatus('网页已保存，正在后台整理正文和简介…', 'info');
@@ -2236,7 +2182,6 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
-  watchReaderImages(null);
   readerVersion++;
   readerReady = false;
   restoringPosition = false;
