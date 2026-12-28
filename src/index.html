@@ -304,7 +304,7 @@
             </div>
             <p class="hint">每天、每周、每月各保留最后一份，与最近几份合并去重。填 0 可关闭对应周期。周一为每周第一天。</p>
             <label class="mcp-switch"><input id="archive-auto" type="checkbox">写入新完整快照后自动清理此位置</label>
-            <p class="hint">预览会下载并试还原当前数据库和拟保留的快照。清理前还会核验待删除的文件，校验失败时停止清理。自动清理每次最多删除 12 份，不删除图片或本地备份。</p>
+            <p class="hint">预览和清理前会试还原当前数据库与拟保留的快照，并从此网盘下载校验它们引用的图片。相同图片每轮只下载一次，可能消耗较多流量。删除前还会核验待删除的文件，校验失败时停止清理。自动清理每次最多删除 12 份，不删除图片或本地备份。</p>
             <div class="backup-buttons">
               <button class="backup-secondary" type="submit" id="archive-save">保存策略</button>
               <button class="backup-secondary" type="button" id="archive-preview">预览清理</button>

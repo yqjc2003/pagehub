@@ -77,11 +77,11 @@ export function archiveSettings({ invoke, blocked, setBusy }) {
       clear('请先保存修改后的策略，再预览清理结果。');
       return;
     }
-    return perform('正在核对云端快照…', async () => {
+    return perform('正在核对云端快照和图片…', async () => {
       preview = await invoke('manage_archives', { id: item.id, confirm: null });
       const { files, kept } = preview;
       const bytes = files.reduce((sum, f) => sum + f.size, 0);
-      status.textContent = '保留 ' + kept + ' 份历史快照，' + (files.length
+      status.textContent = '已校验 ' + preview.verified_images + ' 张云端图片。保留 ' + kept + ' 份历史快照，' + (files.length
         ? '将删除 ' + files.length + ' 份，共 ' + size(bytes) + '。' : '没有需要删除的文件。');
       const list = el('files');
       for (const file of files) {

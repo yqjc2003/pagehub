@@ -884,6 +884,79 @@ fn cleanup_checks_current_graph_version_and_skips_live_accelerator() {
 }
 
 #[test]
+fn retention_verifies_remote_assets_again_on_confirmation() {
+    use crate::retention::{Action, Job, Policy};
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let job = Job {
+            location: "drive",
+            policy: Policy::default(),
+            action: Action::Preview,
+        };
+        let bytes = b"\x89PNG\r\n\x1a\nimage";
+        let asset = format!("assets/{}", image_store::content_hash(bytes));
+        let snapshot = crate::retention::fixture_with_image(Some(bytes));
+        {
+            let mut cloud = state.lock().unwrap();
+            cloud.files.insert(DB.into(), snapshot.clone());
+            let db = serde_json::from_value(cloud.item(DB)).unwrap();
+            let value = clock(&db, 1735689600000, &cloud.files[DB]);
+            cloud
+                .files
+                .insert(CLOCK.into(), value.to_string().into_bytes());
+        }
+        assert!(drive
+            .retain_archives(&job)
+            .await
+            .err()
+            .unwrap()
+            .contains("图片"));
+        {
+            let mut cloud = state.lock().unwrap();
+            cloud.files.insert(asset.clone(), bytes.to_vec());
+            for n in 1..=6 {
+                cloud
+                    .files
+                    .insert(format!("pagehub_20200101_00000{n}.db"), snapshot.clone());
+            }
+        }
+        let preview = drive.retain_archives(&job).await.unwrap();
+        assert_eq!(preview.verified_images, 1);
+        assert_eq!(preview.files.len(), 1);
+        let confirm = Job {
+            action: Action::Confirm(&preview.token),
+            ..job
+        };
+        state.lock().unwrap().files.get_mut(&asset).unwrap()[9] ^= 1;
+        assert!(drive
+            .retain_archives(&confirm)
+            .await
+            .err()
+            .unwrap()
+            .contains("图片校验失败"));
+        let hash = crate::sync_delta::hash(&snapshot);
+        let mut automatic = Job {
+            action: Action::Automatic(&hash),
+            ..job
+        };
+        automatic.policy.automatic = true;
+        state.lock().unwrap().files.get_mut(&asset).unwrap().pop();
+        assert!(drive
+            .retain_archives(&automatic)
+            .await
+            .err()
+            .unwrap()
+            .contains("图片大小不匹配"));
+        assert!(state
+            .lock()
+            .unwrap()
+            .files
+            .contains_key(&preview.files[0].name));
+        server.abort();
+    });
+}
+
+#[test]
 fn retention_previews_and_revalidates_before_conditional_deletion() {
     use crate::retention::{Action, Job, Policy};
     tauri::async_runtime::block_on(async {

@@ -1,9 +1,10 @@
 //! Retention only applies to dated archives created by PageHub. The current
 //! checkpoint, inline updates and files used for recovery never enter a plan.
+use crate::image_store::ImageRef;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const CHANGED: &str = "云端快照或保留规则已变化，请重新预览";
 pub const INVALID: &str = "无法确认云端数据库和同步记录完整，已停止清理";
@@ -62,6 +63,7 @@ pub struct Preview {
     pub files: Vec<File>,
     pub token: String,
     pub deleted: usize,
+    pub verified_images: usize,
 }
 
 pub struct Job<'a> {
@@ -206,6 +208,7 @@ impl Job<'_> {
             files,
             token,
             deleted: 0,
+            verified_images: 0,
         })
     }
 
@@ -218,9 +221,60 @@ impl Job<'_> {
     }
 }
 
+// Collect references from the restored head and retained archives. Only the
+// selected provider may satisfy them. A cached copy can hide a missing asset.
+#[derive(Default)]
+pub struct Images(HashMap<String, ImageRef>);
+
+impl Images {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, hash: &str) -> bool {
+        self.0.contains_key(hash)
+    }
+
+    pub fn add(&mut self, refs: Vec<ImageRef>) -> Result<(), String> {
+        for image in refs {
+            if let Some(prev) = self.0.get(&image.hash) {
+                if prev.mime != image.mime || prev.size != image.size {
+                    return Err(format!("快照中的图片索引不一致：{}", image.hash));
+                }
+            } else {
+                self.0.insert(image.hash.clone(), image);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn verify<F, Fut>(self, fetch: F) -> Result<usize, String>
+    where
+        F: Fn(String, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
+    {
+        use futures_util::{stream, TryStreamExt};
+        let count = self.0.len();
+        stream::iter(self.0.into_values().map(Ok::<_, String>))
+            .try_for_each_concurrent(4, |image| {
+                let download = fetch(image.hash.clone(), image.size);
+                async move {
+                    let data = download
+                        .await
+                        .map_err(|e| format!("无法读取云端图片 {}，已停止清理：{e}", image.hash))?;
+                    image
+                        .verify(&data)
+                        .map_err(|e| format!("已停止清理，云端{e}"))
+                }
+            })
+            .await?;
+        Ok(count)
+    }
+}
+
 // Exercise the same offline restore path as a manual recovery. Nothing is
 // opened in the user's library, including embedded legacy image extraction.
-pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<(), String> {
+pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<Vec<ImageRef>, String> {
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = work.path().join("source.db");
     if let Some(record) = clock {
@@ -248,16 +302,38 @@ pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<(), Strin
     if orphan {
         return Err("批注或图片引用缺少所属文章".into());
     }
-    Ok(())
+    let mut refs = crate::image_store::refs(&db, None)?;
+    // Embedded legacy images were already extracted and verified in this
+    // isolated directory and do not depend on any external copy.
+    if work.path().join("assets").is_dir() {
+        refs.retain(|image| image.cached(work.path()).is_err());
+    }
+    Ok(refs)
 }
 
 #[cfg(test)]
 pub fn fixture() -> Vec<u8> {
+    fixture_with_image(None)
+}
+
+#[cfg(test)]
+pub fn fixture_with_image(bytes: Option<&[u8]>) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("snapshot.db");
     let db = rusqlite::Connection::open(&path).unwrap();
     crate::initialize_database(&db).unwrap();
     db.execute_batch("INSERT INTO items(title) VALUES('retained'); UPDATE sync_clock SET updated_ms=1735689600000").unwrap();
+    if let Some(bytes) = bytes {
+        let image =
+            crate::image_store::save(dir.path(), "source".into(), "image/png".into(), bytes)
+                .unwrap();
+        let id: String = db
+            .query_row("SELECT id FROM items LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        crate::image_store::insert(&db, &id, &image).unwrap();
+        db.execute_batch("UPDATE sync_clock SET updated_ms=1735689600000")
+            .unwrap();
+    }
     drop(db);
     std::fs::read(path).unwrap()
 }
@@ -271,6 +347,23 @@ mod tests {
             name: format!("pagehub_{name}.db"),
             size: 4096,
         }
+    }
+
+    #[test]
+    fn images_reject_conflicting_metadata_for_a_shared_hash() {
+        let mut images = Images::default();
+        let mut image = ImageRef {
+            source: String::new(),
+            hash: "a".repeat(64),
+            mime: "image/png".into(),
+            size: 100,
+        };
+        images.add(vec![image.clone()]).unwrap();
+        image.size += 1;
+        assert!(images.add(vec![image.clone()]).is_err());
+        image.size -= 1;
+        image.mime = "image/jpeg".into();
+        assert!(images.add(vec![image]).is_err());
     }
 
     #[test]

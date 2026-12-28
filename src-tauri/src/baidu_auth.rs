@@ -981,12 +981,15 @@ mod cloud_publication_tests {
         tauri::async_runtime::block_on(async{
             let mut cloud=FakeCloud::default();
             let data=crate::retention::fixture();
+            let bytes=b"\x89PNG\r\n\x1a\nimage";
+            let asset=format!("{IMAGE_DIR}/{}",crate::image_store::content_hash(bytes));
+            let history=crate::retention::fixture_with_image(Some(bytes));
             let clock=serde_json::json!({"version":2,"database_sha256":crate::sync_delta::hash(&data),"updated_ms":1735689600000i64,
                 "database_fs_id":1,"database_size":data.len()}).to_string();
             cloud.files.insert(CLOUD_PATH.into(),entry(1,&data));
             cloud.files.insert(CLOCK_PATH.into(),entry(2,clock.as_bytes()));
             for i in 1..=6 {
-                cloud.files.insert(format!("/apps/PageHub/pagehub_20190101_00000{i}.db"),entry(10+i,&data));
+                cloud.files.insert(format!("/apps/PageHub/pagehub_20190101_00000{i}.db"),entry(10+i,&history));
             }
             let failed="/apps/PageHub/pagehub_20190101_000000_未完成_505aea6e.db";
             cloud.files.insert(failed.into(),entry(20,&[1;4096]));
@@ -997,16 +1000,22 @@ mod cloud_publication_tests {
             let job=Job{location:"baidu",policy:Policy::default(),action:Action::Preview};
             let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job,
                 |file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".into()))).await;
+            assert!(run(&job).await.err().unwrap().contains("图片"));
+            state.lock().unwrap().files.insert(asset.clone(),entry(30,bytes));
             let first=run(&job).await.unwrap();
+            assert_eq!(first.verified_images,1);
+            state.lock().unwrap().files.get_mut(&asset).unwrap().bytes[9]^=1;
+            assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.err().unwrap().contains("图片校验失败"));
+            state.lock().unwrap().files.insert(asset,entry(30,bytes));
             assert_eq!(first.files.len(),1);
             let path=format!("/apps/PageHub/{}",first.files[0].name);
             state.lock().unwrap().files.insert(path.clone(),entry(22,&data));
             assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.is_err());
-            assert_eq!(state.lock().unwrap().files.len(),9);
+            assert_eq!(state.lock().unwrap().files.len(),10);
             let second=run(&job).await.unwrap();
             assert_eq!(run(&Job{action:Action::Confirm(&second.token),..job}).await.unwrap().deleted,1);
             let files=&state.lock().unwrap().files;
-            assert_eq!(files.len(),8);
+            assert_eq!(files.len(),9);
             assert!(files.contains_key(failed) && !files.contains_key(&path));
             server.abort();
         });
