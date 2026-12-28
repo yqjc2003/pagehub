@@ -433,7 +433,7 @@ fn graph_backup_repair_restore_and_conflicts() {
             Some(100)
         );
         set_time(1);
-        assert_eq!(sync("push", SyncPlan::replica(1)).await.unwrap().1, None);
+        assert_eq!(sync("push", SyncPlan::default()).await.unwrap().1, None);
         assert!(sync("push", SyncPlan::replica(2)).await.is_err());
         let mut backed_up = false;
         sync_location(

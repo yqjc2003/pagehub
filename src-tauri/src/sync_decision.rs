@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const LOCAL_CHANGED: &str = "同步期间本地数据发生变化，请重试";
-pub const REPLICA_UNCONFIRMED: &str = "从库未经确认或已被其他设备修改，已停止覆盖及自动重试。请点「立即备份」核对旧快照，或设为主库核对并合并数据。";
 static EDITING: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
@@ -45,9 +44,7 @@ pub struct Resolution {
 #[derive(Default)]
 pub struct SyncPlan {
     pub replica_state: Option<String>,
-    pub replica_can_confirm: bool,
-    pub replica_confirmation: Option<Conflict>,
-    pub replica_conflict: Option<Conflict>,
+    pub replica_diverged: bool,
     pub same_content: bool,
     pub authorization_recheck: bool,
     pub base_state: Option<String>,
@@ -83,6 +80,9 @@ impl SyncPlan {
 
     pub fn inspect(&mut self, db:&rusqlite::Connection, local:i64, remote:i64, state:String) -> Result<(),String> {
         let ours=crate::sync_delta::fingerprint(db).map_err(|e|e.to_string())?;
+        if self.replica_state.as_ref().is_some_and(|expected| *expected != ours) {
+            return Err(LOCAL_CHANGED.into());
+        }
         let proof=ring::digest::digest(&ring::digest::SHA256,format!("{ours}:{state}").as_bytes());
         self.proof=Some(proof.as_ref().try_into().unwrap());
         if self.resolution.as_ref().is_some_and(|r| r.versions.proof!=self.proof) {
@@ -164,8 +164,23 @@ impl SyncPlan {
         if self.authorization_recheck && remote.is_none() {
             return Err("重新授权后未找到原网盘备份，请确认原账号或添加新的备份位置".into());
         }
-        if self.authorization_recheck && self.replica.is_none() && !self.same_content &&
-            !(self.base == remote && self.base_state.is_some() && self.base_state == self.accepted) {
+        let known = self.base == remote && self.base_state.is_some() && self.base_state == self.accepted;
+        // Replicas always mirror the primary's accepted snapshot. An unexpected
+        // version needs archiving, never a restore or a user choice.
+        if self.replica.is_some() {
+            if mode != "push" {
+                return Err("从库仅支持单向备份".into());
+            }
+            self.replica_diverged = remote.is_some_and(|time| {
+                !self.same_content && (time >= local || !known)
+            });
+            return Ok(Some(if remote == Some(local) && self.same_content && !legacy {
+                SyncDecision::Unchanged
+            } else {
+                SyncDecision::Upload
+            }));
+        }
+        if self.authorization_recheck && !self.same_content && !known {
             let versions = Conflict { proof: self.proof, local, remote: remote.unwrap(), base: self.base };
             if !self.resolution.as_ref().is_some_and(|r| r.versions == versions && self.proof.is_some()) {
                 self.conflict = Some(versions);
@@ -174,31 +189,8 @@ impl SyncPlan {
             }
             action = if self.resolution.as_ref().unwrap().keep_local { SyncDecision::Upload } else { SyncDecision::Download };
         }
-        if let Some(choice) = self.replica_confirmation {
-            // Only a fresh, user-confirmed Baidu replica check may archive and
-            // replace an unconfirmed older/equal cloud backup. Never restore it.
-            if self.replica.is_none() || !self.replica_can_confirm || self.automatic || mode != "push"
-                || remote != Some(choice.remote) || choice.local != local || choice.base != self.base
-                || choice.remote > local || self.proof.is_none() || choice.proof != self.proof {
-                return Err("从库内容或本机版本已变化，请重新核对后再确认".into());
-            }
-            return Ok(Some(SyncDecision::Upload));
-        }
-        if let Some(remote_time) = remote.filter(|&t| self.replica.is_some() && t <= local) {
-            // Timestamp alone is not proof. Identical logical content or the
-            // exact last acknowledged remote version is sufficient.
-            let known = self.base==remote && self.base_state.is_some() && self.base_state==self.accepted;
-            let identical = self.proof.is_some() && self.same_content;
-            if !identical && (self.mismatch || (remote_time != local && !known)) {
-                if self.replica_can_confirm && self.proof.is_some() {
-                    self.replica_conflict = Some(Conflict { proof: self.proof, local, remote: remote_time, base: self.base });
-                }
-                return Err(REPLICA_UNCONFIRMED.into());
-            }
-        }
         // A first sync between two populated libraries has no common ancestor.
-        // A replica, by contrast, is a one-way backup and never restores locally.
-        if let Some(remote) = remote.filter(|&t| self.replica.is_none() && (t != local || self.mismatch || self.both_changed(local,t,mode))) {
+        if let Some(remote) = remote.filter(|&t| t != local || self.mismatch || self.both_changed(local,t,mode)) {
             let versions = Conflict {
                 proof:self.proof,
                 local,
@@ -381,63 +373,51 @@ mod tests {
             plan.decision(21, Some(22), "bidirectional", false),
             Err(LOCAL_CHANGED.into())
         );
-        let mut replica=SyncPlan::replica(21);
-        assert!(replica.decision(21, Some(20), "push", false).is_err());
-        replica.base=Some(20);
-        replica.base_state=Some("confirmed".into());
-        replica.accepted=Some("other".into());
-        assert!(replica.decision(21, Some(20), "push", false).is_err());
-        replica.accepted=replica.base_state.clone();
-        assert!(replica.decision(21, Some(19), "push", false).is_err());
-        assert_eq!(replica.decision(21, Some(20), "push", false),Ok(Some(SyncDecision::Upload)));
-        assert_eq!(
-            SyncPlan::replica(21).decision(21, Some(22), "push", false),
-            Ok(None)
-        );
         assert_eq!(
             SyncPlan::replica(21).decision(22, Some(20), "push", false),
             Err(LOCAL_CHANGED.into())
         );
+        assert!(SyncPlan::replica(21).decision(21, Some(22), "pull", false).is_err());
     }
+
     #[test]
-    fn unconfirmed_baidu_replica_requires_fresh_manual_proof_and_never_downloads() {
+    fn replicas_overwrite_conflicts_without_restoring_or_prompting() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         crate::initialize_database(&db).unwrap();
-        let local_state = crate::sync_delta::fingerprint(&db).unwrap();
-        let setup = |remote: i64, state: String| {
-            let mut plan=SyncPlan::replica(20);
-            plan.replica_can_confirm=true;
-            plan.inspect(&db, 20, remote, state).unwrap();
-            plan
-        };
-        let mut same = setup(10, local_state.clone());
-        assert_eq!(same.decision(20,Some(10),"push",false),Ok(Some(SyncDecision::Upload)));
-        let mut unknown = setup(10, "other-state".into());
-        assert_eq!(unknown.decision(20,Some(10),"push",false),Err(REPLICA_UNCONFIRMED.into()));
-        let choice=unknown.replica_conflict.unwrap();
-        assert!(choice.proof.is_some());
-        for remote in [11, 30] {
-            let mut changed=setup(remote,"other-state".into());
-            changed.replica_confirmation=Some(choice);
-            assert!(changed.decision(20,Some(remote),"push",false).is_err());
+        let local = crate::sync_delta::fingerprint(&db).unwrap();
+        for automatic in [false, true] {
+            for remote in [10, 20, 30] {
+                for base_state in [None, Some("previous".to_owned())] {
+                    let mut plan = SyncPlan {
+                        automatic,
+                        base: Some(10),
+                        base_state,
+                        replica_state: Some(local.clone()),
+                        ..SyncPlan::replica(20)
+                    };
+                    plan.inspect(&db, 20, remote, "other".into()).unwrap();
+                    assert_eq!(plan.decision(20, Some(remote), "push", false), Ok(Some(SyncDecision::Upload)));
+                    assert!(plan.replica_diverged);
+                    assert!(plan.conflict.is_none());
+                }
+            }
         }
-        let mut changed=setup(10,"new-state".into());
-        changed.replica_confirmation=Some(choice);
-        assert!(changed.decision(20,Some(10),"push",false).is_err());
-        let mut automatic=setup(10,"other-state".into());
-        automatic.replica_confirmation=Some(choice);
-        automatic.automatic=true;
-        assert!(automatic.decision(20,Some(10),"push",false).is_err());
-        let mut non_baidu=setup(10,"other-state".into());
-        non_baidu.replica_confirmation=Some(choice);
-        non_baidu.replica_can_confirm=false;
-        assert!(non_baidu.decision(20,Some(10),"push",false).is_err());
-        unknown.replica_confirmation=Some(choice);
-        assert_eq!(unknown.decision(20,Some(10),"push",false),Ok(Some(SyncDecision::Upload)));
-        let mut newer=setup(30,"other-state".into());
-        assert_eq!(newer.decision(20,Some(30),"push",false),Ok(None));
-        assert!(newer.replica_conflict.is_none());
+        let mut same = SyncPlan::replica(20);
+        same.inspect(&db, 20, 20, local).unwrap();
+        assert_eq!(same.decision(20, Some(20), "push", false), Ok(Some(SyncDecision::Unchanged)));
+        assert!(!same.replica_diverged);
+        let mut known = SyncPlan {
+            base: Some(10),
+            base_state: Some("previous".into()),
+            ..SyncPlan::replica(20)
+        };
+        known.inspect(&db, 20, 10, "previous".into()).unwrap();
+        assert_eq!(known.decision(20, Some(10), "push", false), Ok(Some(SyncDecision::Upload)));
+        assert!(!known.replica_diverged);
+        known.replica_state = Some("changed".into());
+        assert_eq!(known.inspect(&db, 20, 10, "previous".into()), Err(LOCAL_CHANGED.into()));
     }
+
     #[test]
     fn token_rotation_never_restores_an_unverified_new_account() {
         let db=rusqlite::Connection::open_in_memory().unwrap();

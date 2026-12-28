@@ -249,7 +249,7 @@ const replicaScheduler = createReplicaScheduler({
   run: () => runReplicas(null),
   blocked: syncBlocked,
 });
-async function runReplicas(target, confirmation = null) {
+async function runReplicas(target) {
   if (!locations.length) return;
   if (syncBlocked()) {
     if (!target) replicaScheduler.schedule(Date.now() + 5000);
@@ -266,10 +266,8 @@ async function runReplicas(target, confirmation = null) {
   updateBackupProvider();
   syncResult.textContent = '正在备份到从库…';
   cloudEl('cloud-progress-text').textContent = '';
-  let confirmReplica = null;
   try {
-    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target, confirmation });
-    if (target && !confirmation && report.replica_conflict?.id === target) confirmReplica = report.replica_conflict;
+    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
     updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
     if (report.pending) scheduler.retry();
@@ -282,13 +280,6 @@ async function runReplicas(target, confirmation = null) {
     cloudSyncRunning = false;
     cloudEl('cloud-progress-container').hidden = true;
     updateBackupProvider();
-  }
-  if (confirmReplica && backupDialog.open && !syncBlocked()) {
-    const date = ms => new Date(ms).toLocaleString();
-    const { local, remote } = confirmReplica.versions;
-    if (window.confirm(confirmReplica.name + ' 的旧备份未获确认。\n本机及主库版本：' + date(local) + '；从库版本：' + date(remote) + '。\n确认本机及主库的数据完整且不需要合并从库后，可保留旧从库快照并重新备份本机版本。此操作不会还原本机或切换主库。是否继续？')) {
-      return runReplicas(target, confirmReplica.versions);
-    }
   }
 }
 function notifyEditing() {

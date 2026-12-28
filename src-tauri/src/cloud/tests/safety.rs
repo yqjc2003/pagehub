@@ -44,6 +44,38 @@ fn titles(db: &Connection) -> String {
 }
 
 #[test]
+fn replica_replaces_a_newer_or_same_time_remote_and_keeps_the_local_library() {
+    tauri::async_runtime::block_on(async {
+        for time in [100, 200] {
+            let (files, mut config, server) = fixture().await;
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            seed(a.path(), "remote", time);
+            sync(a.path(), &config, &mut SyncPlan::default()).await.unwrap();
+            let old = files.lock().unwrap()[DB].clone();
+            let db = seed(b.path(), "primary", 100);
+            let state = crate::sync_delta::fingerprint(&db).unwrap();
+            config.mode = "push".into();
+            let mut plan = SyncPlan {
+                replica_state: Some(state.clone()),
+                automatic: true,
+                ..SyncPlan::replica(100)
+            };
+            assert_eq!(sync(b.path(), &config, &mut plan).await.unwrap().1, Some(100));
+            assert_eq!(titles(&db), "primary");
+            let remote = files.lock().unwrap();
+            let record: serde_json::Value = serde_json::from_slice(&remote[CLOCK]).unwrap();
+            assert_eq!(record["updated_ms"], 100);
+            assert_eq!(record["state_sha256"], state);
+            assert_eq!(record["database_sha256"], crate::sync_delta::hash(&remote[DB]));
+            let archive = fs::read_dir(b.path().join("backups")).unwrap().next().unwrap().unwrap();
+            assert_eq!(fs::read(archive.path()).unwrap(), old);
+            server.abort();
+        }
+    });
+}
+
+#[test]
 fn parallel_webdav_edits_only_acknowledge_one_writer() {
     tauri::async_runtime::block_on(async {
         let (files, config, server) = fixture().await;

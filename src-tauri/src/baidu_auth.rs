@@ -691,9 +691,6 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             };
             plan.inspect(&observer,local_time,time,state)?;
         }
-        // Only a normal current-path backup can be confirmed for replacement;
-        // do not treat an incomplete or legacy pair as a rebind candidate.
-        plan.replica_can_confirm &= !source.old_name && remote.is_some() && remote_clock.is_some();
         let compact=remote_time==Some(local_time) && !plan.both_changed(local_time,local_time,&mode) && plan.compact(batch.as_ref());
         let decision=plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name || compact)?;
         match decision {
@@ -712,10 +709,8 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 Ok(("本地与云端已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
-                // The explicit rebind is bound to a freshly verified old snapshot.
-                // Archive its complete logical contents, including active deltas,
-                // before changing the fixed files; a failed verification stops.
-                if plan.replica_confirmation.is_some() {
+                // Verify an unexpected backup before archiving and replacing it.
+                if plan.replica_diverged {
                     if !temp.exists() {
                         let prior = download_cloud(&download_client, &token, remote.as_ref().ok_or(crate::sync_pair::MISSING)?, Some((&app,"正在校验并保留百度从库旧快照"))).await?;
                         if remote_hash.as_ref().is_some_and(|hash| *hash != crate::sync_delta::hash(&prior)) { return Err(crate::sync_pair::INVALID.into()); }
@@ -747,7 +742,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                         return Ok(("已增量上传到百度网盘".into(),Some(local_time)))
                     }
                 }
-                if let Some(active)=batch.as_ref().filter(|b|b.time!=local_time || plan.replica_confirmation.is_some()) {
+                if let Some(active)=batch.as_ref().filter(|b|b.time!=local_time || !plan.same_content) {
                     if !temp.exists() {
                         let file=remote.as_ref().ok_or(crate::sync_batch::INVALID)?;
                         let original=download_cloud(&download_client,&token,file,None).await?;
@@ -1110,6 +1105,52 @@ mod cloud_publication_tests {
                 assert_eq!(cloud.files[CLOCK_PATH].bytes, if fail { b"old".as_slice() } else { b"batch" });
                 server.abort();
             }
+        });
+    }
+
+    #[test]
+    fn automatic_replica_archives_a_newer_baidu_snapshot_without_a_prior_fingerprint() {
+        use crate::sync_decision::{SyncDecision, SyncPlan};
+        tauri::async_runtime::block_on(async {
+            let state = Arc::new(Mutex::new(FakeCloud::default()));
+            let (api, uploads, server) = fake_server(state.clone()).await;
+            let client = reqwest::Client::new();
+            let dir = tempfile::tempdir().unwrap();
+            let db = rusqlite::Connection::open_in_memory().unwrap();
+            crate::initialize_database(&db).unwrap();
+            let old = crate::retention::fixture();
+            let prior = dir.path().join("prior.db");
+            std::fs::write(&prior, &old).unwrap();
+            let remote = snapshot_time(&prior).unwrap();
+            let previous = crate::sync_pair::file_state(&prior).unwrap();
+            publish_cloud_snapshot_at(Some(&previous), None, &client, "test", &old, remote,
+                None, None, None, &api, &uploads).await.unwrap();
+            let source = source_snapshot(&client, "test", &api).await.unwrap();
+
+            let local = remote - 1000;
+            db.execute("INSERT INTO items(title) VALUES('primary')", []).unwrap();
+            db.execute("UPDATE sync_clock SET updated_ms=?1", [local]).unwrap();
+            let mut plan = SyncPlan {
+                automatic: true,
+                replica_state: Some(crate::sync_delta::fingerprint(&db).unwrap()),
+                ..SyncPlan::replica(local)
+            };
+            plan.inspect(&db, local, remote, previous).unwrap();
+            assert_eq!(plan.decision(local, Some(remote), "push", false), Ok(Some(SyncDecision::Upload)));
+            assert!(plan.replica_diverged);
+            let path = dir.path().join("new.db");
+            crate::local_backup::snapshot(&db, &path).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            let digest = plan.upload_state(&path).unwrap();
+            publish_cloud_snapshot_at(Some(&digest), None, &client, "test", &bytes, local,
+                Some(remote), source.db.as_ref(), source.clock.as_ref(), &api, &uploads).await.unwrap();
+
+            let cloud = state.lock().unwrap();
+            let archive = dated_archive_path(CLOUD_PATH, remote, "").unwrap();
+            assert_eq!(cloud.files[&archive].bytes, old);
+            assert_eq!(cloud.files[CLOUD_PATH].bytes, bytes);
+            assert_eq!(parse_remote_clock(&cloud.files[CLOCK_PATH].bytes, &cloud.files[CLOUD_PATH].file).unwrap(), local);
+            server.abort();
         });
     }
 

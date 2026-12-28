@@ -1,6 +1,6 @@
 use crate::onedrive::auth::Account;
 use crate::retention::{Action, Job, Policy, Preview};
-use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED, REPLICA_UNCONFIRMED};
+use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
@@ -455,7 +455,7 @@ async fn sync(
             }
         }
     }
-    if plan.archived && plan.replica_confirmation.is_none() && item.retention.automatic && mode != "pull" {
+    if plan.archived && !plan.replica_diverged && item.retention.automatic && mode != "pull" {
         if let (Ok((msg, Some(_))), Some(hash)) = (&mut result, plan.checkpoint.as_deref()) {
             let cleanup = manage_location(app, item, Action::Automatic(hash));
             match tokio::time::timeout(std::time::Duration::from_secs(10), cleanup).await {
@@ -507,24 +507,27 @@ struct BackupSchedule {
     last_ms: Option<i64>,
     #[serde(default)]
     retry_ms: Option<i64>,
-    #[serde(default)]
+    // Old "paused" flags also covered version conflicts. Let pending backups
+    // recheck once after upgrade and persist only authorization/integrity stops.
+    #[serde(default, rename = "paused_for_error")]
     paused: bool,
 }
 
-impl BackupSchedule {
-    fn due(self, synced: Option<i64>, time: i64, now: i64) -> Option<i64> {
-        if self.paused { return None; }
-        if let Some(retry) = self.retry_ms {
+impl Location {
+    fn backup_due(&self, time: i64, state: &str, now: i64) -> Option<i64> {
+        let schedule = self.backup;
+        if schedule.paused { return None; }
+        if let Some(retry) = schedule.retry_ms {
             return Some(retry.min(now.saturating_add(RETRY)));
         }
-        if synced == Some(time) {
+        if self.synced_ms == Some(time) && self.synced_state.as_deref() == Some(state) {
             return None;
         }
-        Some(
-            self.last_ms
-                .map_or(now, |last| last.min(now).saturating_add(HOUR)),
-        )
+        Some(schedule.last_ms.map_or(now, |last| last.min(now).saturating_add(HOUR)))
     }
+}
+
+impl BackupSchedule {
     fn finish(&mut self, now: i64, failed: bool) {
         self.paused = false;
         if failed {
@@ -545,16 +548,14 @@ enum BackupRequest<'a> {
 }
 
 impl BackupRequest<'_> {
-    fn runs(self, item: &Location, time: i64, now: i64) -> bool {
+    fn runs(self, item: &Location, time: i64, state: &str, now: i64) -> bool {
         match self {
             Self::Startup => false,
             Self::All => true,
             Self::One(id) => item.id == id,
             Self::Due => {
                 item.enabled
-                    && item
-                        .backup
-                        .due(item.synced_ms, time, now)
+                    && item.backup_due(time, state, now)
                         .is_some_and(|due| due <= now)
             }
         }
@@ -582,33 +583,30 @@ async fn backup_replicas(
     storage: &HashMap<String, String>,
     replicas: &[Location],
     time: i64,
-    state: Option<&str>,
+    state: &str,
     request: BackupRequest<'_>,
-    confirmation: Option<Conflict>,
     enabled: bool,
     report: &mut Report,
 ) -> Result<(), String> {
     for original in replicas {
         let mut item = original.clone();
-        if request.runs(&item, time, chrono::Utc::now().timestamp_millis()) {
+        if request.runs(&item, time, state, chrono::Utc::now().timestamp_millis()) {
             if crate::collection_clock(&crate::database(app)?)? != time {
                 report.pending = true;
                 break;
             }
             let mut plan = SyncPlan::replica(time);
-            plan.replica_state = state.map(str::to_owned);
+            plan.replica_state = Some(state.to_owned());
             plan.base = item.synced_ms;
             plan.automatic = matches!(request, BackupRequest::Due);
-            plan.replica_can_confirm = item.provider() == "baidu" && state.is_some();
-            plan.replica_confirmation = confirmation;
             let result = sync(app, &item, storage, &mut plan).await;
             let failed = result.is_err();
-            let pause = result.as_ref().is_err_and(|e| crate::sync_pair::blocks_replication(e) || e == REPLICA_UNCONFIRMED || e == "请重新授权百度网盘" || e == "百度网盘授权或接口调用失败，请重新授权" || e.starts_with("重新授权后未找到原网盘备份") || e.starts_with("从库内容或本机版本已变化"));
-            if let Some(versions) = plan.replica_conflict {
-                if matches!(request, BackupRequest::One(_)) && confirmation.is_none() {
-                    report.replica_conflict = Some(ReplicaConflict { id: item.id.clone(), name: item.name.clone(), versions });
-                }
-            }
+            let pause = result.as_ref().is_err_and(|e| {
+                crate::sync_pair::blocks_replication(e)
+                    || e == "请重新授权百度网盘"
+                    || e == "百度网盘授权或接口调用失败，请重新授权"
+                    || e.starts_with("重新授权后未找到原网盘备份")
+            });
             let msg = match result {
                 Ok((msg, Some(t))) => {
                     item.synced_ms = Some(t);
@@ -616,7 +614,7 @@ async fn backup_replicas(
                     item.needs_verification = false;
                     msg
                 }
-                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
+                Ok((msg, None)) => msg,
                 Err(e) if e == LOCAL_CHANGED => {
                     report.pending = true;
                     break;
@@ -632,7 +630,7 @@ async fn backup_replicas(
         }
         if enabled && item.enabled {
             let now = chrono::Utc::now().timestamp_millis();
-            if let Some(due) = item.backup.due(item.synced_ms, time, now) {
+            if let Some(due) = item.backup_due(time, state, now) {
                 let next = if matches!(request, BackupRequest::Startup) {
                     due.max(now + 60_000)
                 } else {
@@ -654,7 +652,6 @@ pub async fn cloud_replicas(
     local_storage: HashMap<String, String>,
     primary_id: String,
     target: Option<String>,
-    confirmation: Option<Conflict>,
 ) -> Result<Report, String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
     let dir = crate::data_dir(&app)?;
@@ -673,22 +670,16 @@ pub async fn cloud_replicas(
     {
         return Err("从库已变化，请重试".into());
     }
-    if confirmation.is_some() && (primary.synced_state.is_none() || target.as_ref().is_none_or(|id| !replicas.iter().any(|i| &i.id == id && i.provider() == "baidu"))) {
-        return Err("只能在已验证的主库上手动确认百度从库".into());
-    }
     let time = crate::collection_clock(&crate::database(&app)?)?;
-    if primary.synced_ms != Some(time) {
+    let Some(expected) = primary.synced_state.as_deref().filter(|_| primary.synced_ms == Some(time)) else {
         if target.is_some() {
-            return Err("本机有尚未同步到主库的修改，请先点「同步全部」".into());
+            return Err("请先点「同步全部」确认本机和主库版本一致".into());
         }
         report.pending = true;
         return Ok(report);
-    }
-    if let Some(expected) = primary.synced_state.as_ref() {
-        let db = crate::database(&app)?;
-        if crate::sync_delta::fingerprint(&db).map_err(|e| e.to_string())? != *expected {
-            return Err("本机内容与主库上次确认的版本不一致，请先同步主库".into());
-        }
+    };
+    if crate::sync_delta::fingerprint(&crate::database(&app)?).map_err(|e| e.to_string())? != expected {
+        return Err("本机内容与主库上次确认的版本不一致，请先同步主库".into());
     }
     let request = target
         .as_deref()
@@ -699,9 +690,8 @@ pub async fn cloud_replicas(
         &local_storage,
         replicas,
         time,
-        primary.synced_state.as_deref(),
+        expected,
         request,
-        confirmation,
         primary.enabled,
         &mut report,
     )
@@ -710,8 +700,6 @@ pub async fn cloud_replicas(
     Ok(report)
 }
 
-#[derive(Serialize)]
-struct ReplicaConflict { id: String, name: String, versions: Conflict }
 #[derive(Serialize)]
 struct ReplicaStatus { id: String, paused: bool, synced: Option<i64> }
 
@@ -724,7 +712,6 @@ pub struct Report {
     next_replica_ms: Option<i64>,
     conflict: Option<Conflict>,
     conflict_reason: Option<String>,
-    replica_conflict: Option<ReplicaConflict>,
     replica_status: Vec<ReplicaStatus>,
 }
 
@@ -828,7 +815,7 @@ pub async fn cloud_sync(
             &local_storage,
             replicas,
             time,
-            plan.accepted.as_deref(),
+            plan.accepted.as_deref().ok_or("主库缺少已确认的内容指纹")?,
             if !automatic {
                 BackupRequest::All
             } else if startup {
@@ -836,7 +823,6 @@ pub async fn cloud_sync(
             } else {
                 BackupRequest::Due
             },
-            None,
             primary.enabled,
             &mut report,
         )
@@ -889,21 +875,24 @@ mod tests {
         ]))
         .unwrap();
         let now = 10 * HOUR;
-        assert!(!BackupRequest::Startup.runs(&items[0], 1, now));
-        assert!(BackupRequest::Due.runs(&items[0], 1, now));
+        assert!(!BackupRequest::Startup.runs(&items[0], 1, "verified", now));
+        assert!(BackupRequest::Due.runs(&items[0], 1, "verified", now));
         items[0].backup.finish(now, false);
         items[0].synced_ms = Some(1);
+        assert!(BackupRequest::Due.runs(&items[0], 1, "verified", now + HOUR));
+        items[0].synced_state = Some("verified".into());
+        assert!(BackupRequest::Due.runs(&items[0], 1, "changed", now + HOUR));
         items[1].backup.finish(now, true);
-        assert!(!BackupRequest::Due.runs(&items[0], 2, now + RETRY));
-        assert!(!BackupRequest::Due.runs(&items[1], 2, now + RETRY - 1));
-        assert!(BackupRequest::Due.runs(&items[1], 2, now + RETRY));
-        assert!(!BackupRequest::Due.runs(&items[0], 1, now + HOUR));
-        assert!(BackupRequest::Due.runs(&items[0], 2, now + HOUR));
-        assert!(BackupRequest::One("one").runs(&items[0], 1, now));
-        assert!(!BackupRequest::One("one").runs(&items[1], 1, now));
+        assert!(!BackupRequest::Due.runs(&items[0], 2, "verified", now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, "verified", now + RETRY - 1));
+        assert!(BackupRequest::Due.runs(&items[1], 2, "verified", now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[0], 1, "verified", now + HOUR));
+        assert!(BackupRequest::Due.runs(&items[0], 2, "verified", now + HOUR));
+        assert!(BackupRequest::One("one").runs(&items[0], 1, "verified", now));
+        assert!(!BackupRequest::One("one").runs(&items[1], 1, "verified", now));
         items[1].enabled = false;
-        assert!(!BackupRequest::Due.runs(&items[1], 2, now + HOUR));
-        assert!(BackupRequest::All.runs(&items[1], 2, now));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, "verified", now + HOUR));
+        assert!(BackupRequest::All.runs(&items[1], 2, "verified", now));
         let dir = tempfile::tempdir().unwrap();
         save(dir.path(), &items).unwrap();
         assert_eq!(
@@ -931,14 +920,18 @@ mod tests {
     fn paused_replica_does_not_retry_on_primary_changes_but_allows_manual_check() {
         let items: Vec<Location> = serde_json::from_value(serde_json::json!([{
             "id":"b","name":"Baidu","enabled":true,"mode":"push","expires_at":0,
-            "backup":{"paused":true,"retry_ms":100}
+            "backup":{"paused":true}
         }])).unwrap();
         let mut item = items[0].clone();
-        for time in [10, 20, 30] { assert!(!BackupRequest::Due.runs(&item, time, 100 + HOUR)); }
-        assert!(BackupRequest::One("b").runs(&item, 30, 100 + HOUR));
+        // A legacy conflict pause gets one new check. A fresh failure stays paused.
+        assert!(BackupRequest::Due.runs(&item, 10, "verified", 100 + HOUR));
+        item.backup.paused = true;
+        let mut item: Location = serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
+        for time in [10, 20, 30] { assert!(!BackupRequest::Due.runs(&item, time, "verified", 100 + HOUR)); }
+        assert!(BackupRequest::One("b").runs(&item, 30, "verified", 100 + HOUR));
         item.backup.finish(100 + HOUR, false);
         assert!(!item.backup.paused);
-        assert!(BackupRequest::Due.runs(&item, 40, 100 + 2 * HOUR));
+        assert!(BackupRequest::Due.runs(&item, 40, "verified", 100 + 2 * HOUR));
     }
     #[test]
     fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {

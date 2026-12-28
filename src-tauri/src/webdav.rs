@@ -419,7 +419,7 @@ pub(super) async fn sync_location(
                 if plan.replica.is_none() { backup_local(Some(&local_path))?; }
                 ensure_directories(&client,&config).await?;
                 upload_images(&dir,&client,&config,&local_path,!plan.automatic).await?;
-                if plan.resolution.is_some() && remote_path.exists() {
+                if (plan.resolution.is_some() || plan.replica_diverged) && remote_path.exists() {
                     let backups = dir.join("backups");
                     std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
                     std::fs::copy(&remote_path, backups.join(format!("webdav-conflict-{}.db", uuid::Uuid::new_v4())))
