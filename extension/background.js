@@ -2,6 +2,36 @@
 const api = globalThis.browser ?? chrome;
 const message = (key) => api.i18n.getMessage(key);
 
+// X can lose or withhold its temporary activeTab grant. Request only its
+// current HTTPS origin, from the user's explicit capture gesture, so updates
+// do not require a new mandatory permission for all sites. A refusal can
+// still use activeTab when the browser granted it.
+function xOrigin(url) {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'https:' && !parsed.port && /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(parsed.hostname)
+      ? parsed.origin + '/*' : null;
+  } catch { return null; }
+}
+
+async function requestXAccess(url) {
+  const origin = xOrigin(url);
+  if (!origin || !api.permissions?.request) return;
+  try { await api.permissions.request({ origins: [origin] }); }
+  catch { /* The user or browser may decline; still try activeTab. */ }
+}
+
+async function executeCaptureScript(url, options) {
+  try { return await api.scripting.executeScript(options); }
+  catch (error) {
+    const detail = error?.message || String(error);
+    if (/cannot access contents of|must request permission to access|missing host permission|permission denied to access|does not have (?:host )?permission to access/i.test(detail)) {
+      throw Error(message(xOrigin(url) ? 'xAccessDenied' : 'siteAccessDenied'));
+    }
+    throw error;
+  }
+}
+
 function projectFor(url) {
   const host = url.hostname.replace(/^www\./, '');
   const path = url.pathname.slice(1).replace(/\/$/, '');
@@ -76,10 +106,11 @@ async function readProject(project, url) {
 async function capture(tab) {
   if (!/^https?:\/\//i.test(tab?.url || '')) throw Error(message('unsupported'));
   const url = new URL(tab.url);
+  await requestXAccess(url.href);
   const project = projectFor(url);
   let page;
   if (project) {
-    const [capture] = await api.scripting.executeScript({
+    const [capture] = await executeCaptureScript(url.href, {
       target: { tabId: tab.id }, func: readProject, args: [project, url.href],
     });
     page = capture?.result;
@@ -88,7 +119,7 @@ async function capture(tab) {
     if (new TextEncoder().encode(page.readme || page.html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
   }
   if (!project || page.ordinary) {
-    const readPage = async () => (await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['capture-page.js'] }))[0].result;
+    const readPage = async () => (await executeCaptureScript(url.href, { target: { tabId: tab.id }, files: ['capture-page.js'] }))[0]?.result;
     page = await readPage();
     if (!page || page.state === 'loading' || page.state === 'waiting') throw Error(message('loading'));
     if (page.state === 'verification') throw Error(message('verification'));
@@ -96,7 +127,7 @@ async function capture(tab) {
     if (page.error) throw Error(page.error);
     if (page.url !== url.href) throw Error(message('urlChanged'));
     if (!page.readyToSave) {
-      const [prepared] = await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
+      const [prepared] = await executeCaptureScript(url.href, { target: { tabId: tab.id }, files: ['prepare-page.js'] });
       const preparation = prepared?.result;
       if (!preparation || preparation.changed) throw Error(message('urlChanged'));
       page = await readPage();
@@ -178,7 +209,8 @@ async function captureAndReport(tab, operation = capture) {
 async function startPicker(tab, frameId) {
   try {
     if (frameId || !/^https?:\/\//i.test(tab?.url || '')) throw Error(message('pickerUnsupported'));
-    await api.scripting.executeScript({
+    await requestXAccess(tab.url);
+    await executeCaptureScript(tab.url, {
       target: { tabId: tab.id }, files: ['capture-element.js', 'pick-element.js'],
     });
   } catch (error) {

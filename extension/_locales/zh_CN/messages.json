@@ -17,6 +17,8 @@
   "pickerUnsupported": { "message": "请在 HTTP(S) 网页的主页面上选择元素。" },
   "capturing": { "message": "正在收录…" },
   "unsupported": { "message": "仅支持收录 HTTP(S) 网页。" },
+  "xAccessDenied": { "message": "无法访问当前 X 网页。请允许 PageHub 访问该网站后重新收录。" },
+  "siteAccessDenied": { "message": "无法访问当前网页。请在浏览器扩展的站点访问设置中允许 PageHub 访问该网站后重试。" },
   "readmeUnavailable": { "message": "无法读取项目 README.md，请确认文件存在且可访问。" },
   "loading": { "message": "页面尚未加载完成，请稍后重试。" },
   "verification": { "message": "请先完成登录或验证，返回目标页面后重试。" },

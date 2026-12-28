@@ -287,3 +287,81 @@ describe('Project README capture', () => {
     expect(task.sendNativeMessage.mock.calls[0][1].page).toMatchObject({ html, readme: '' });
   });
 });
+
+
+describe('X capture host permission', () => {
+  const denial = 'Cannot access contents of the page. Extension manifest must request permission to access the respective host.';
+  function setup(url: string, grant = true, activeTab = false) {
+    let allowed = activeTab;
+    const tab = { id: 5, url, title: 'Test article' };
+    const callbacks = { action: { addListener: vi.fn() }, menu: { addListener: vi.fn() } };
+    const request = vi.fn(async () => { allowed ||= grant; return grant; });
+    const executeScript = vi.fn(async () => {
+      if (!allowed) throw new Error(denial);
+      return [{ result: { url } }];
+    });
+    const sendNativeMessage = vi.fn().mockResolvedValue({ ok: true, data: { status: 'created' } });
+    const setTitle = vi.fn();
+    const chrome = {
+      i18n: { getMessage: (key: string) => key },
+      permissions: { request },
+      runtime: { onInstalled: { addListener: vi.fn() }, onMessage: { addListener: vi.fn() }, ...nativeApi(sendNativeMessage) },
+      action: { onClicked: callbacks.action, setTitle, setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn() },
+      contextMenus: { onClicked: callbacks.menu }, scripting: { executeScript },
+    };
+    runInNewContext(script, { chrome, URL, TextEncoder });
+    return { tab, request, executeScript, sendNativeMessage, setTitle,
+      click: () => callbacks.action.addListener.mock.calls[0][0](tab),
+      menu: (menuItemId: string, info = {}) => callbacks.menu.addListener.mock.calls[0][0]({ menuItemId, ...info }, tab) };
+  }
+
+  it.each(['x.com', 'www.x.com', 'mobile.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'])('requests only the current X origin before reading %s', async host => {
+    const origin = 'https://' + host + '/*';
+    const task = setup('https://' + host + '/i/article/123');
+    expect(manifest.optional_host_permissions).toContain(origin);
+    expect(manifest.host_permissions ?? []).toEqual([]);
+    await expect(task.click()).resolves.toMatchObject({ ok: true });
+    expect(task.request).toHaveBeenCalledExactlyOnceWith({ origins: [origin] });
+    expect(task.request.mock.invocationCallOrder[0]).toBeLessThan(task.executeScript.mock.invocationCallOrder[0]);
+    expect(task.sendNativeMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses activeTab after permission refusal, but never saves a denied page', async () => {
+    const fallback = setup('https://x.com/user/status/123', false, true);
+    await expect(fallback.click()).resolves.toMatchObject({ ok: true });
+    const denied = setup('https://x.com/i/article/123', false);
+    await expect(denied.menu('capture')).resolves.toEqual({ ok: false, title: 'xAccessDenied' });
+    expect(denied.sendNativeMessage).not.toHaveBeenCalled();
+  });
+
+  it('handles an unavailable permission dialog and guards against navigation during permission consent', async () => {
+    const fallback = setup('https://x.com/i/article/123', false, true);
+    fallback.request.mockRejectedValueOnce(new Error('Permission request must be called during a user gesture'));
+    await expect(fallback.click()).resolves.toMatchObject({ ok: true });
+    const navigated = setup('https://x.com/i/article/123');
+    navigated.executeScript.mockResolvedValueOnce([{ result: { url: 'https://x.com/i/article/456' } }]);
+    await expect(navigated.click()).resolves.toEqual({ ok: false, title: 'urlChanged' });
+    expect(navigated.sendNativeMessage).not.toHaveBeenCalled();
+  });
+
+  it('requests access for a specific element but not for an inspiration or other site', async () => {
+    const task = setup('https://x.com/i/article/123');
+    await task.menu('capture-element', { frameId: 0 });
+    expect(task.request).toHaveBeenCalledExactlyOnceWith({ origins: ['https://x.com/*'] });
+    expect(task.executeScript).toHaveBeenCalledTimes(1);
+    await task.menu('capture-inspiration', { pageUrl: task.tab.url, selectionText: 'idea' });
+    expect(task.request).toHaveBeenCalledTimes(1);
+    for (const host of ['example.com', 'x.com.evil.test', 'evilx.com']) {
+      const other = setup('https://' + host + '/', false, true);
+      await expect(other.click()).resolves.toMatchObject({ ok: true });
+      expect(other.request).not.toHaveBeenCalled();
+    }
+  });
+
+  it('localizes permission denials on other sites without widening access', async () => {
+    const other = setup('https://example.com/', false);
+    await expect(other.click()).resolves.toEqual({ ok: false, title: 'siteAccessDenied' });
+    expect(other.request).not.toHaveBeenCalled();
+    expect(other.sendNativeMessage).not.toHaveBeenCalled();
+  });
+});

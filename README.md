@@ -109,7 +109,7 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 - 用 Microsoft Edge 打开 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk)，点击「获取」。
 - 用 Mozilla Firefox 打开 [Firefox 附加组件页面](https://addons.mozilla.org/firefox/addon/pagehub/)，点击「添加到 Firefox」。
 
-无法访问商店时，可在「设置 → 浏览器插件 → 手动安装」中导出 ZIP，按提示在 Chrome 或 Edge 中加载。安装后，点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
+无法访问商店时，可在「设置 → 浏览器插件 → 手动安装」中导出 ZIP，按提示在 Chrome 或 Edge 中加载。安装后，点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。首次主动收录 X（原 Twitter）网页或指定元素时，扩展可能请求访问当前 X 网站的可选权限，请按需允许；其他网站仍使用当前标签页的临时权限。你可以在浏览器的扩展设置中撤销此权限。
 
 配套使用新版客户端和 0.5.0 及以上扩展时，网页链接、标题和抓取内容在本机保存后，扩展就会显示 ✓。正文整理、离线图片下载和已配置的 AI 简介及标签生成在后台依次完成。此时可以关闭网页。若退出浏览器导致处理暂停，下次打开客户端或再次收录网页时会继续。重复收录同一网址不会覆盖已有收藏。
 
