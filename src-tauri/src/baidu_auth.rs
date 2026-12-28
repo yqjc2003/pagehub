@@ -180,7 +180,7 @@ fn parse_remote_clock(bytes: &[u8], file: &CloudFile) -> Result<i64, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "云端时间文件无效")?;
     // Renaming a file may change its server timestamp without changing its
     // identity or contents; bind the clock to ID, size, and available MD5.
-    if !matches!(value.get("version").and_then(|v| v.as_u64()),Some(1 | 2 | 3)) || value.get("database_fs_id").and_then(|v| v.as_u64()) != Some(file.fs_id) || value.get("database_size").and_then(|v| v.as_u64()) != Some(file.size) || value.get("database_server_md5").and_then(|v| v.as_str()) != file.md5.as_deref() { return Err("云端时间文件与数据库不匹配，已停止同步".into()); }
+    if !matches!(value.get("version").and_then(|v| v.as_u64()),Some(1 | 2 | 3)) || value.get("database_fs_id").and_then(|v| v.as_u64()) != Some(file.fs_id) || value.get("database_size").and_then(|v| v.as_u64()) != Some(file.size) || value.get("database_server_md5").and_then(|v| v.as_str()) != file.md5.as_deref() { return Err(crate::sync_pair::INVALID.into()); }
     let time = value.get("updated_ms").and_then(|v| v.as_i64()).ok_or("云端时间文件缺少更新时间")?;
     if time < 0 { return Err("云端更新时间无效".into()); }
     Ok(time)
@@ -230,7 +230,10 @@ async fn source_snapshot(client: &reqwest::Client, token: &str, api: &str) -> Re
     ] {
         let db = find_cloud_file_at(client, token, db_path, api).await?;
         let clock = find_cloud_file_at(client, token, clock_path, api).await?;
-        if db.is_some() != clock.is_some() { return Err("云端数据库和时间文件不完整，已停止同步".into()); }
+        if db.is_some() != clock.is_some() {
+            if old_name { return Err("旧版云端文件不完整，请先找回匹配的备份文件".into()); }
+            return Err(crate::sync_pair::BAIDU_INCOMPLETE.into());
+        }
         if db.is_some() { return Ok(SourceSnapshot { db, clock, old_name }); }
     }
     Ok(SourceSnapshot { db: None, clock: None, old_name: false })
@@ -377,7 +380,11 @@ async fn publish_cloud_snapshot_at(
     let short = &suffix[..8];
     let pending_db = format!("/apps/PageHub/pagehub-pending-{suffix}.db");
     let pending_clock = format!("/apps/PageHub/pagehub.sync-pending-{suffix}.tmp");
-    let old_clock_path = old_clock.map(|_| format!("/apps/PageHub/pagehub.sync-previous-{suffix}.tmp"));
+    let old_clock_path = old_clock.map(|_| if old_db.is_some() {
+        format!("/apps/PageHub/pagehub.sync-previous-{suffix}.tmp")
+    } else {
+        format!("/apps/PageHub/pagehub.sync-orphan-{suffix}.json")
+    });
     let old_db_path = if old_db.is_some() {
         let timestamp = old_updated_ms.ok_or("原有备份缺少更新时间")?;
         let mut number = 1u32;
@@ -430,8 +437,12 @@ async fn publish_cloud_snapshot_at(
         }
         return Err(format!("同步失败：{error}；原有云端备份已恢复，请重试"));
     }
-    if let (Some(path), Some(file)) = (old_clock_path.as_deref(), previous_clock.as_ref()) {
-        crate::sync_cleanup::sweep(delete_cloud_file_at(client,token,path,file,file_api)).await;
+    // An orphaned record may be the only copy of a live batch. Preserve
+    // it outside the temporary-file cleanup namespace after a manual rebuild.
+    if old_db.is_some() {
+        if let (Some(path), Some(file)) = (old_clock_path.as_deref(), previous_clock.as_ref()) {
+            crate::sync_cleanup::sweep(delete_cloud_file_at(client,token,path,file,file_api)).await;
+        }
     }
     if app.is_some() && old_db.is_some() {
         let confirmed=result?;
@@ -566,57 +577,33 @@ async fn upload_images(
 
 #[tauri::command]
 pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, local_storage: std::collections::HashMap<String, String>, choice: String) -> Result<String, String> {
-    if choice != "local" && choice != "cloud" { return Err("请选择本地或云端数据".into()); }
+    if choice != "local" {
+        return Err("缺少配套的同步记录，无法确认云端增量是否完整。请先找回配套文件。".into());
+    }
     let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
-    let locations = crate::cloud::load(&crate::data_dir(&app)?)?;
-    let token = locations.first().ok_or("没有主库")?.token()?.to_string();
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
-    let download_client = reqwest::Client::new();
-    let old_db = find_cloud_file(&client, &token, CLOUD_PATH).await?;
-    let old_clock = find_cloud_file(&client, &token, CLOCK_PATH).await?;
-    if old_db.is_some() == old_clock.is_some() { return Err("当前 PageHub 云端文件不是缺少一项的状态，请重新同步或检查旧版目录中的文件".into()); }
-    if choice == "cloud" && old_db.is_none() { return Err("云端数据库不存在，无法以云端为准；请使用本地数据或先找回云端数据库".into()); }
     let dir = crate::data_dir(&app)?;
-    let temp = dir.join(format!(".recovery-{}.db", uuid::Uuid::new_v4()));
-    let result = async {
-        let observer = crate::database(&app)?;
-        let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
-        let timestamp;
-        if choice == "local" {
-            report_progress(&app, "正在准备本地快照", None);
-            crate::local_backup::snapshot(&observer, &temp)?;
-            timestamp = snapshot_time(&temp)?;
-            crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
-            upload_images(Some(&app), &dir, &client, &token, &temp, FILE_API, UPLOAD_API).await?;
-        } else {
-            report_progress(&app, "正在下载并校验云端数据库", None);
-            let bytes = download_cloud(&download_client, &token, old_db.as_ref().ok_or("云端数据库不存在")?, Some(&app)).await?;
-            std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
-            timestamp = snapshot_time(&temp)?;
-            crate::local_backup::remove_ai(&rusqlite::Connection::open(&temp).map_err(|e| e.to_string())?)?;
-            crate::save_sync_backup(&app, &local_storage, None)?;
-        }
-        if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("恢复期间本地数据发生变化，请重试".into()); }
-        if find_cloud_file(&client, &token, CLOUD_PATH).await? != old_db || find_cloud_file(&client, &token, CLOCK_PATH).await? != old_clock { return Err("恢复期间云端文件发生变化，请重试".into()); }
-        let bytes = std::fs::read(&temp).map_err(|_| "无法读取恢复快照")?;
-        let old_time = old_db.as_ref().map(|f| f.server_mtime.saturating_mul(1000));
-        publish_cloud_snapshot(&app, &client, &token, &bytes, timestamp, old_time, old_db.as_ref(), old_clock.as_ref()).await?;
-        if choice == "cloud" {
-            if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("云端文件已修复，但本地数据发生变化；未覆盖本地，请重新同步".into()); }
-            let staged = crate::image_store::prepare_restore(&temp, &dir)?;
-            if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err("云端文件已修复，但本地数据发生变化；未覆盖本地，请重新同步".into()); }
-            let mut target = crate::database(&app)?;
-            crate::local_backup::preserve_ai(&staged, &target)?;
-            let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
-            backup.run_to_completion(128, Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
-            drop(backup);
-            let _ = std::fs::write(dir.join("image-provider"), "baidu");
-            let _ = app.emit("collection-changed", ());
-        }
-        Ok(if choice == "local" && old_db.is_some() { "已以本地数据修复云端同步文件，原云端数据库已保留备份。" } else if choice == "local" { "已以本地数据修复云端同步文件。" } else { "已校验并恢复云端数据库，同步文件已修复；恢复前的本地数据已备份。" }.to_string())
-    }.await;
-    let _ = std::fs::remove_file(&temp);
-    result
+    let locations = crate::cloud::load(&dir)?;
+    let primary = locations.first().ok_or("没有主库")?;
+    if primary.mode == "pull" { return Err("当前同步方向不允许覆盖云端".into()); }
+    let token = primary.token()?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
+    let old_db = find_cloud_file(&client, token, CLOUD_PATH).await?;
+    let old_clock = find_cloud_file(&client, token, CLOCK_PATH).await?;
+    if old_db.is_some() == old_clock.is_some() { return Err("云端文件状态已改变，请重新检查".into()); }
+    let work = crate::sync_cleanup::workdir(&dir).map_err(|e|e.to_string())?;
+    let temp = work.path().join("recovery.db");
+    let observer = crate::database(&app)?;
+    let version = crate::database_version(&observer).map_err(|e| e.to_string())?;
+    report_progress(&app, "正在准备本地快照", None);
+    crate::local_backup::snapshot(&observer, &temp)?;
+    let timestamp = snapshot_time(&temp)?;
+    crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
+    upload_images(Some(&app), &dir, &client, token, &temp, FILE_API, UPLOAD_API).await?;
+    crate::sync_decision::check_restore(&observer, version)?;
+    let bytes = std::fs::read(&temp).map_err(|_| "无法读取恢复快照")?;
+    let old_time = old_db.as_ref().map(|f| f.server_mtime.saturating_mul(1000));
+    publish_cloud_snapshot(&app, &client, token, &bytes, timestamp, old_time, old_db.as_ref(), old_clock.as_ref()).await?;
+    Ok("已使用本地快照重建云端同步文件，原有文件已保留。".into())
 }
 
 pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections::HashMap<String, String>, mode: String, token: String, plan: &mut crate::sync_decision::SyncPlan) -> crate::cloud::Outcome {
@@ -625,6 +612,9 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
     // Cloud downloads can take arbitrarily long when the provider throttles transfer speeds.
     let download_client = reqwest::Client::new();
     let source = source_snapshot(&client, &token, FILE_API).await?;
+    if plan.base.is_some() && (source.db.is_none() || source.old_name) {
+        return Err(crate::sync_pair::MISSING.into());
+    }
     let remote = &source.db;
     let remote_clock = &source.clock;
     let dir = crate::data_dir(&app)?;
@@ -644,13 +634,17 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 let time = parse_remote_clock(&bytes, file)?;
                 let record = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| e.to_string())?;
                 legacy_remote = record["version"].as_u64() == Some(1);
-                if !source.old_name && !legacy_remote {
+                if !legacy_remote {
+                    crate::sync_pair::parse(&record)?;
+                    if record.get("checkpoint_pending").is_some() || record.get("initializing").is_some() {
+                        return Err(crate::sync_pair::INVALID.into());
+                    }
                     remote_hash = record["database_sha256"].as_str().map(str::to_owned);
                 }
                 metadata=record;
                 Some(time)
             },
-            _ => return Err("云端数据库和时间文件不完整，已停止同步".into()),
+            _ => return Err(crate::sync_pair::BAIDU_INCOMPLETE.into()),
         };
         let local_time: i64 = observer.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|_| "本地更新时间无效")?;
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
@@ -744,7 +738,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
                     report_progress(&app, "正在校验云端数据库", None);
                     if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&bytes)) {
-                        return Err("百度网盘数据库与同步记录校验不一致".into());
+                        return Err(crate::sync_pair::INVALID.into());
                     }
                     std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
                     if let Some(active)=&batch { active.from_checkpoint(&temp)?; }
@@ -759,12 +753,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 let staged = crate::image_store::prepare_restore(&temp,&dir)?;
                 if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
-                let mut target = crate::database(&app)?;
-                crate::local_backup::preserve_ai(&staged, &target)?;
-                crate::sync_decision::check_restore(&observer,version)?;
-                let backup = rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| format!("无法恢复云端数据库：{e}"))?;
-                backup.run_to_completion(128, std::time::Duration::from_millis(50), None).map_err(|e| format!("恢复云端数据库失败：{e}"))?;
-                drop(backup);
+                crate::sync_restore::cloud(observer, version, &staged)?;
                 let _ = std::fs::write(dir.join("image-provider"), "baidu");
                 let _ = app.emit("collection-changed", ());
                 let message = if incremental { "已从百度网盘增量还原，还原前数据已备份" }
@@ -1064,7 +1053,13 @@ mod cloud_publication_tests {
                 let cloud = state.lock().unwrap();
                 assert_eq!(cloud.files[CLOUD_PATH].bytes, b"recovered database");
                 assert_eq!(parse_remote_clock(&cloud.files[CLOCK_PATH].bytes, &cloud.files[CLOUD_PATH].file).unwrap(), 1_700_000_124_000);
-                if database_exists { assert!(cloud.files.values().any(|entry| entry.bytes == b"old database")); }
+                if database_exists {
+                    assert!(cloud.files.values().any(|entry| entry.bytes == b"old database"));
+                } else {
+                    assert!(cloud.files.iter().any(|(path, entry)|
+                        path.starts_with("/apps/PageHub/pagehub.sync-orphan-")
+                            && path.ends_with(".json") && entry.bytes == b"old clock"));
+                }
                 server.abort();
             }
         });

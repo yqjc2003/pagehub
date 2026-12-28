@@ -395,7 +395,9 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     if (report.messages.some(s=>s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
     syncResult.textContent = libraryMessage.textContent = '同步失败：'+error;
+    replicaScheduler.schedule(null);
     cloudEl('cloud-recovery').hidden = !String(error).includes('云端数据库和时间文件不完整');
+    cloudEl('cloud-recover-local').hidden = locations[0]?.mode === 'pull';
     if (!cloudEl('cloud-recovery').hidden && !editorOpen) backupBody.scrollTop = 0;
   } finally {
     cloudSyncRunning = false;
@@ -412,10 +414,11 @@ for (const choice of ['cloud','local']) {
       runCloudSync(false, null, false, { ...cloudConflict, keep_local: keepLocal });
     }
   };
-  cloudEl('cloud-recover-'+choice).onclick = () => {
-    if (window.confirm(choice === 'cloud' ? '以云端为准还原本地并同步从库？' : '以本地为准修复主库并同步从库？')) runCloudSync(false,choice);
-  };
 }
+cloudEl('cloud-recheck').onclick = () => runCloudSync();
+cloudEl('cloud-recover-local').onclick = () => {
+  if (window.confirm('确认本机资料库完整，并用它重建云端主库及同步从库？云端尚未合并的修改不会自动恢复。')) runCloudSync(false, 'local');
+};
 function editData(k) {
   return {id: editing?.id ?? null,name:cloudEl(k+'-name').value.trim(),mode:cloudEl(k+'-mode').value,enabled:cloudEl(k+'-enabled').checked};
 }

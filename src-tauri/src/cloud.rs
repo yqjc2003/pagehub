@@ -18,6 +18,8 @@ pub struct Location {
     #[serde(default)]
     synced_ms: Option<i64>,
     #[serde(default)]
+    needs_verification: bool,
+    #[serde(default)]
     backup: BackupSchedule,
     #[serde(default)]
     retention: Policy,
@@ -75,6 +77,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            needs_verification: false,
             backup: BackupSchedule::default(),
             retention: Policy::default(),
             token: None,
@@ -94,6 +97,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            needs_verification: false,
             backup: BackupSchedule::default(),
             retention: Policy::default(),
             token: v["token"].as_str().map(String::from),
@@ -163,6 +167,7 @@ fn upsert(
     }
     let mut item = Location {
         synced_ms: None,
+        needs_verification: false,
         backup: BackupSchedule::default(),
         retention: Policy::default(),
         id: edit
@@ -211,6 +216,7 @@ fn upsert(
         };
         if same_target {
             item.synced_ms = old.synced_ms;
+            item.needs_verification = old.needs_verification;
             item.backup = old.backup;
             item.retention = old.retention;
         }
@@ -392,6 +398,15 @@ async fn sync(
         // The remote version was integrated, but a newer local version still needs publishing.
         return result;
     }
+    if plan.replica.is_none()
+        && result
+            .as_ref()
+            .is_err_and(|e| crate::sync_pair::blocks_replication(e))
+    {
+        // Keep the last common version for reconciliation, but don't let a
+        // separate backup timer propagate it until this primary is verified.
+        record_sync(&crate::data_dir(app)?, item, None).await?;
+    }
     if let Ok((_, Some(time))) = &result {
         // Reopen after a restore to let the journal establish the new baseline.
         if let Ok(db) = crate::database(app) {
@@ -423,8 +438,10 @@ async fn sync(
     result
 }
 // Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
-async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), String> {
-    if item.synced_ms == Some(time) {
+async fn record_sync(dir: &Path, item: &Location, time: Option<i64>) -> Result<(), String> {
+    if (time.is_none() && item.needs_verification)
+        || (time.is_some() && item.synced_ms == time && !item.needs_verification)
+    {
         return Ok(());
     }
     let _config = CONFIG_LOCK.lock().await;
@@ -433,7 +450,10 @@ async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), Strin
         .iter_mut()
         .find(|i| i.id == item.id)
         .ok_or("同步位置不存在")?;
-    current.synced_ms = Some(time);
+    current.needs_verification = time.is_none();
+    if time.is_some() {
+        current.synced_ms = time;
+    }
     save(dir, &items)
 }
 
@@ -527,6 +547,7 @@ async fn backup_replicas(
                 break;
             }
             let mut plan = SyncPlan::replica(time);
+            plan.base = item.synced_ms;
             plan.automatic = matches!(request, BackupRequest::Due);
             let result = sync(app, &item, storage, &mut plan).await;
             let failed = result.is_err();
@@ -579,6 +600,9 @@ pub async fn cloud_replicas(
     let mut report = Report::default();
     if primary.id != primary_id || (target.is_none() && !primary.enabled) {
         return Ok(report);
+    }
+    if primary.needs_verification {
+        return Err("主库同步文件尚未通过校验，请先修复并重新同步主库".into());
     }
     if target
         .as_ref()
@@ -703,7 +727,7 @@ pub async fn cloud_sync(
         }
     }
     if let Some(time) = time {
-        record_sync(&dir, primary, time).await?;
+        record_sync(&dir, primary, Some(time)).await?;
         report.synced = Some(time);
         report.restored = time != started;
         if let Ok(db) = crate::database(&app) {
@@ -747,6 +771,7 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    mod safety;
     #[test]
     fn archive_management_requires_a_writable_supported_location() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
@@ -1070,7 +1095,10 @@ mod tests {
                 .unwrap();
             let third = Bytes::from(fs::read(&changed).unwrap());
             files.lock().unwrap().insert(path.into(), third.clone());
-            assert_eq!(sync(b.path(), &mut send).await.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(
+                sync(b.path(), &mut send).await.unwrap_err(),
+                crate::sync_pair::INVALID
+            );
             assert_eq!(files.lock().unwrap()[path], third);
             files.lock().unwrap().insert(path.into(), original);
             assert_eq!(sync(b.path(), &mut send).await.unwrap().1, Some(clock));
@@ -1387,8 +1415,15 @@ mod tests {
             .unwrap();
             assert_eq!(result.1, Some(200));
             assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 201);
-            record_sync(&dir, &items[0], 200).await.unwrap();
-            assert_eq!(load(&dir).unwrap()[0].synced_ms, Some(200));
+            record_sync(&dir, &items[0], Some(200)).await.unwrap();
+            let recorded = load(&dir).unwrap().remove(0);
+            assert_eq!(recorded.synced_ms, Some(200));
+            record_sync(&dir, &recorded, None).await.unwrap();
+            let blocked = load(&dir).unwrap().remove(0);
+            assert_eq!(blocked.synced_ms, Some(200));
+            assert!(blocked.needs_verification);
+            record_sync(&dir, &blocked, Some(200)).await.unwrap();
+            assert!(!load(&dir).unwrap()[0].needs_verification);
             let clock: serde_json::Value = serde_json::from_slice(
                 &files.lock().unwrap()["/second/app/pagehub/pagehub.sync.json"],
             )

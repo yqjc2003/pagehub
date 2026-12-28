@@ -250,6 +250,11 @@ fn sync_archives_multi_chunk_database_after_name_conflict_and_delayed_visibility
         {
             let mut cloud = state.lock().unwrap();
             cloud.files.insert(DB.into(), original.clone());
+            let item: Item = serde_json::from_value(cloud.item(DB)).unwrap();
+            cloud.files.insert(
+                CLOCK.into(),
+                clock(&item, 100, &original).to_string().into_bytes(),
+            );
             cloud.archive_conflicts = 1;
             cloud.archive_hidden_reads = 1;
         }
@@ -291,13 +296,14 @@ fn archive_conflicts_and_wrong_bytes_cannot_replace_the_live_database() {
         let dir = temp.path();
         let db = || rusqlite::Connection::open(dir.join("live.db")).map_err(|e| e.to_string());
         crate::initialize_database(&db().unwrap()).unwrap();
-        let sync = || async {
+        let drive = &drive;
+        let sync = |base| async move {
             sync_location(
-                &drive,
+                drive,
                 dir,
                 "bidirectional",
                 &mut SyncPlan {
-                    base: Some(0),
+                    base,
                     ..Default::default()
                 },
                 db,
@@ -306,7 +312,7 @@ fn archive_conflicts_and_wrong_bytes_cannot_replace_the_live_database() {
             )
             .await
         };
-        sync().await.unwrap();
+        sync(None).await.unwrap();
         let (old_db, old_clock) = {
             let mut remote = state.lock().unwrap();
             remote.archive_conflicts = 3;
@@ -315,13 +321,13 @@ fn archive_conflicts_and_wrong_bytes_cannot_replace_the_live_database() {
         db().unwrap()
             .execute("INSERT INTO items(title) VALUES('new')", [])
             .unwrap();
-        assert!(sync().await.unwrap_err().contains("409"));
+        assert!(sync(Some(0)).await.unwrap_err().contains("409"));
         {
             let mut remote = state.lock().unwrap();
             assert_eq!(remote.archive_puts, 3);
             remote.corrupt_archive = true;
         }
-        assert!(sync().await.unwrap_err().contains("内容"));
+        assert!(sync(Some(0)).await.unwrap_err().contains("内容"));
         let remote = state.lock().unwrap();
         assert_eq!(remote.files[DB], old_db);
         assert_eq!(remote.files[CLOCK], old_clock);
@@ -368,9 +374,7 @@ fn graph_backup_repair_restore_and_conflicts() {
         {
             let mut remote = state.lock().unwrap();
             assert_eq!(remote.files[&image.hash], png);
-            assert!(!remote.files[DB]
-                .windows(15)
-                .any(|w| w == b"private-setting"));
+            assert!(!remote.files.contains_key(DB));
             assert!(!remote.files.contains_key(CLOCK));
             remote.fail_clock = false;
         }
@@ -378,7 +382,19 @@ fn graph_backup_repair_restore_and_conflicts() {
             sync("bidirectional", SyncPlan::default()).await.unwrap().1,
             Some(100)
         );
-        assert_eq!(state.lock().unwrap().uploads, 2);
+        {
+            let remote = state.lock().unwrap();
+            let record: Value = serde_json::from_slice(&remote.files[CLOCK]).unwrap();
+            assert_eq!(
+                record["database_sha256"],
+                crate::sync_delta::hash(&remote.files[DB])
+            );
+            assert_eq!(record["etag"], remote.item(DB)["eTag"]);
+            assert!(record.get("initializing").is_none());
+            assert!(!remote.files[DB]
+                .windows(15)
+                .any(|w| w == b"private-setting"));
+        }
         assert_eq!(
             sync("push", SyncPlan::replica(100)).await.unwrap().1,
             Some(100)
@@ -515,6 +531,63 @@ fn graph_backup_repair_restore_and_conflicts() {
         let data = Bytes::from(vec![7; CHUNK + 123]);
         let file = drive.upload("large.db", data.clone(), None).await.unwrap();
         assert_eq!(drive.download(&file, MAX_DB).await.unwrap(), data);
+        server.abort();
+    });
+}
+
+#[test]
+fn missing_clock_or_unsealed_replacement_never_repairs_onedrive() {
+    use crate::sync_delta::tests::open;
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = open(root);
+        db.execute_batch("INSERT INTO items(title) VALUES('trusted')")
+            .unwrap();
+        let sync = async |plan: &mut SyncPlan| {
+            sync_location(
+                &drive,
+                root,
+                "bidirectional",
+                plan,
+                || Ok(open(root)),
+                |_| Ok(()),
+                |_| {},
+            )
+            .await
+        };
+        let base = sync(&mut SyncPlan::default()).await.unwrap().1;
+        let mut plan = SyncPlan {
+            base,
+            ..Default::default()
+        };
+        let record = state.lock().unwrap().files.remove(CLOCK).unwrap();
+        db.execute_batch("UPDATE items SET title='edit'").unwrap();
+        let uploads = state.lock().unwrap().uploads;
+        assert_eq!(
+            sync(&mut plan).await.unwrap_err(),
+            crate::sync_pair::MISSING
+        );
+        {
+            let mut remote = state.lock().unwrap();
+            assert_eq!(remote.uploads, uploads);
+            assert!(!remote.files.contains_key(CLOCK));
+            remote.files.insert(CLOCK.into(), record);
+            let bytes = remote.files.get_mut(DB).unwrap();
+            let pos = bytes.windows(7).position(|w| w == b"trusted").unwrap();
+            bytes[pos..pos + 7].copy_from_slice(b"changed");
+        }
+        assert_eq!(
+            sync(&mut plan).await.unwrap_err(),
+            crate::sync_pair::INVALID
+        );
+        assert_eq!(state.lock().unwrap().uploads, uploads);
+        assert_eq!(
+            db.query_row("SELECT title FROM items", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "edit"
+        );
         server.abort();
     });
 }

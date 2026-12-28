@@ -12,6 +12,8 @@ mod retention;
 mod sync_delta;
 mod sync_batch;
 mod sync_merge;
+mod sync_restore;
+mod sync_pair;
 mod image_archive;
 mod image_store;
 mod local_backup;
@@ -1946,10 +1948,13 @@ fn apply_local_restore(
     if updated <= previous || database_version(target).map_err(|e| e.to_string())? != version {
         return Err("还原期间本地数据已变化，请重新选择备份".into());
     }
-    let backup = rusqlite::backup::Backup::new(staged, target)
-        .map_err(|e| format!("无法开始还原：{e}"))?;
-    backup.run_to_completion(128, std::time::Duration::from_millis(50), None)
-        .map_err(|e| format!("数据库还原失败：{e}"))
+    sync_restore::replace(target, version, staged).map_err(|e| {
+        if e == sync_decision::LOCAL_CHANGED {
+            "还原期间本地数据已变化或正在写入，请重新选择备份".into()
+        } else {
+            e
+        }
+    })
 }
 
 #[tauri::command]

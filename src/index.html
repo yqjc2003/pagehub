@@ -279,7 +279,14 @@
           <button id="conflict-cloud" class="backup-secondary" type="button">以云端为准</button>
         </div>
       </section>
-      <section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪份更新。选择本地会先备份已有的云端数据库。选择云端会先备份本地并校验云端数据库。缺少云端数据库时只能选择本地。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section>
+      <section id="cloud-recovery" class="cloud-recovery" hidden>
+        <strong>百度网盘同步文件不完整，已暂停同步</strong>
+        <p>最近的修改可能只存在于同步记录中。请先从网盘找回配套的 pagehub.db 和 pagehub.sync.json，再重新检查。仅当确认本机数据完整时，才使用本地资料库重建云端。重建会保留现有文件，但不会合并其他设备的修改。</p>
+        <div class="backup-buttons">
+          <button id="cloud-recheck" class="backup-secondary" type="button">重新检查</button>
+          <button id="cloud-recover-local" class="backup-secondary" type="button">用本地重建云端</button>
+        </div>
+      </section>
       <div><h3 id="location-title">备份位置</h3>
         <p class="hint">双向主库自动同步时优先上传增量，自动合并互不冲突的修改。要生成完整快照，请在资料最新的设备上点「同步全部」。从库有新版本时每小时自动备份一次，失败后 5 分钟重试。可点「立即备份」单独更新从库。开启自动同步后，启动时和每小时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。</p>
       </div>
