@@ -6,7 +6,7 @@ import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
 import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
-import { createCloudScheduler, createReplicaScheduler } from './cloud-scheduler.mjs';
+import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from './cloud-scheduler.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
@@ -111,13 +111,30 @@ const providerOf = item => item.provider;
 const providerLabels = { baidu:'百度网盘', onedrive:'OneDrive', webdav:'WebDAV' };
 let oneDriveClientId = '';
 let oneDriveLogin = null;
+let baiduLogin = null;
+let locationOperations = 0;
+async function locationOperation(work) {
+  locationOperations++;
+  try { return await work(); } finally { locationOperations--; }
+}
+function cancelBaiduLogin() {
+  if (!baiduLogin) return;
+  baiduLogin = null;
+  baiduAuthorizationUrl = '';
+  locationOperation(() => invoke('baidu_cancel_authorization')).catch(() => {});
+}
 function cancelOneDriveLogin() {
   if (!oneDriveLogin) return;
   oneDriveLogin = null;
   invoke('onedrive_cancel').catch(() => {});
   setOneDriveBusy(false);
 }
-backupDialog.addEventListener('close', cancelOneDriveLogin);
+backupDialog.addEventListener('close', () => {
+  cancelOneDriveLogin();
+  cancelBaiduLogin();
+  editorOpen = false;
+  editing = null;
+});
 let provider = initialBackupProvider(savedBackupProvider, false);
 let editorOpen = false;
 const backupBody = backupDialog.querySelector('.backup-body');
@@ -140,6 +157,7 @@ function updateBackupProvider() {
 }
 function showBackupOverview(next = provider) {
   cancelOneDriveLogin();
+  cancelBaiduLogin();
   provider = next;
   editorOpen = false;
   editing = null;
@@ -151,6 +169,7 @@ function showBackupOverview(next = provider) {
 }
 function editLocation(item = null, selected = provider) {
   cancelOneDriveLogin();
+  cancelBaiduLogin();
   editing = item;
   const k = item ? providerOf(item) : selected;
   provider = k;
@@ -214,19 +233,29 @@ const archives = archiveSettings({
 });
 const contentDialog = document.querySelector('#add-dialog');
 const editingLibrary = () => contentDialog.open || readerEditing || readerSaving;
+const syncBlocked = () => cloudSyncBlocked({
+  syncing: cloudSyncRunning, restoring: restoreRunning, libraryEditing: editingLibrary(),
+  locationEditing: backupDialog.open && editorOpen, locationOperations,
+  authorizing: !!oneDriveLogin || !!baiduLogin,
+});
 const scheduler = createCloudScheduler({
   run: () => runCloudSync(true),
-  blocked: () => cloudSyncRunning || restoreRunning || editingLibrary(),
+  blocked: syncBlocked,
   onPending: () => {
     if (!cloudSyncRunning && !cloudConflict) syncResult.textContent = '有待同步的修改。';
   },
 });
 const replicaScheduler = createReplicaScheduler({
   run: () => runReplicas(null),
-  blocked: () => cloudSyncRunning || restoreRunning || editingLibrary(),
+  blocked: syncBlocked,
 });
-async function runReplicas(target) {
-  if (!locations.length || cloudSyncRunning || restoreRunning) return;
+async function runReplicas(target, confirmation = null) {
+  if (!locations.length) return;
+  if (syncBlocked()) {
+    if (!target) replicaScheduler.schedule(Date.now() + 5000);
+    else syncResult.textContent = '正在编辑或同步，请完成当前操作后再备份。';
+    return;
+  }
   if (cloudConflict || editingLibrary()) {
     if (target) syncResult.textContent = cloudConflict ? '请先解决主库同步冲突。' : '请先保存或关闭编辑器。';
     return;
@@ -237,19 +266,29 @@ async function runReplicas(target) {
   updateBackupProvider();
   syncResult.textContent = '正在备份到从库…';
   cloudEl('cloud-progress-text').textContent = '';
+  let confirmReplica = null;
   try {
-    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
+    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target, confirmation });
+    if (target && !confirmation && report.replica_conflict?.id === target) confirmReplica = report.replica_conflict;
+    updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
     if (report.pending) scheduler.retry();
     syncResult.textContent = report.messages.join('\n') || (report.pending ? '本地有修改，请先同步主库。' : '从库暂无待备份的修改。');
     if (report.messages.some(s => s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
     syncResult.textContent = libraryMessage.textContent = '从库备份失败：' + error;
-    if (!target) replicaScheduler.schedule(Date.now() + 300_000);
+    if (!target) replicaScheduler.schedule(/主库同步文件尚未通过校验|本机内容与主库上次确认的版本不一致/.test(String(error)) ? null : Date.now() + 300_000);
   } finally {
     cloudSyncRunning = false;
     cloudEl('cloud-progress-container').hidden = true;
     updateBackupProvider();
+  }
+  if (confirmReplica && backupDialog.open && !syncBlocked()) {
+    const date = ms => new Date(ms).toLocaleString();
+    const { local, remote } = confirmReplica.versions;
+    if (window.confirm(confirmReplica.name + ' 的旧备份未获确认。\n本机及主库版本：' + date(local) + '；从库版本：' + date(remote) + '。\n确认本机及主库的数据完整且不需要合并从库后，可保留旧从库快照并重新备份本机版本。此操作不会还原本机或切换主库。是否继续？')) {
+      return runReplicas(target, confirmReplica.versions);
+    }
   }
 }
 function notifyEditing() {
@@ -265,6 +304,21 @@ async function updateMinimized() {
 }
 appWindow.onResized(updateMinimized);
 document.addEventListener('visibilitychange', updateMinimized);
+function locationDetail(item, index) {
+  const label = providerLabels[providerOf(item)];
+  return [item.dav?.url || (item.name === label ? '' : label),item.expired ? '授权已过期' : item.backupPaused ? '从库自动重试已暂停' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
+}
+function updateReplicaStatus(report) {
+  for (const state of report.replica_status || []) {
+    const index = locations.findIndex(item => item.id === state.id);
+    if (index < 1) continue;
+    const item = locations[index];
+    item.backupPaused = state.paused;
+    item.synced = state.synced;
+    const row = [...cloudEl('locations').children].find(el => el.dataset.locationId === item.id);
+    if (row) row.querySelector('small').textContent = locationDetail(item, index);
+  }
+}
 async function reloadLocations() {
   oneDriveClientId = await invoke('onedrive_client_id');
   const legacy = { selected: savedBackupProvider || '', mode: localStorage.getItem('backup-mode-baidu') || 'bidirectional' };
@@ -275,12 +329,15 @@ async function reloadLocations() {
 
   const list = cloudEl('locations');
   list.replaceChildren();
-  function action(row,label,fn) {
+  function action(row,label,fn,openOnly = false) {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = label;
     b.onclick = async () => {
-      if (cloudSyncRunning) { showBackupOverview(); syncResult.textContent = '正在同步，请稍后再操作。'; return; }
+      if ((cloudSyncRunning || restoreRunning) && !openOnly) {
+        const status = editorOpen ? cloudEl(provider === 'baidu' ? 'cloud-auth-status' : provider+'-status') : syncResult;
+        status.textContent = '正在同步，完成后可继续操作。'; return;
+      }
       try { await fn(); } catch (e) { showBackupOverview(); syncResult.textContent = String(e); }
     };
     row.append(b);
@@ -288,14 +345,14 @@ async function reloadLocations() {
   locations.forEach((item,index) => {
     const row = document.createElement('div');
     row.className = 'cloud-location';
+    row.dataset.locationId = item.id;
     const name = document.createElement('span');
     const role = document.createElement('b');
     role.textContent = index ? '从库' : '主库';
     row.append(role);
     name.textContent = item.name;
     const detail = document.createElement('small');
-    const label = providerLabels[providerOf(item)];
-    detail.textContent = [item.dav?.url || (item.name === label ? '' : label),item.expired ? '授权已过期' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
+    detail.textContent = locationDetail(item, index);
     name.append(detail);
     row.append(name);
     const change = async remove => {
@@ -318,7 +375,7 @@ async function reloadLocations() {
       });
       if (index || locations.length === 1) action(actions,'移除位置',()=>change(true));
       editLocation(item);
-    });
+    }, true);
     list.append(row);
   });
 
@@ -341,10 +398,10 @@ window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
   }
 });
 async function runCloudSync(automatic = false, choice = null, startup = false, resolution = null) {
-  if (cloudSyncRunning || restoreRunning || !locations.length) return;
-  if (editingLibrary()) {
-    if (automatic) scheduler.changed();
-    syncResult.textContent = '正在编辑，请先保存或关闭编辑器。';
+  if (!locations.length) return;
+  if (syncBlocked()) {
+    if (automatic) scheduler.retry();
+    else syncResult.textContent = '正在编辑、授权或同步，请完成当前操作后再同步。';
     return;
   }
   scheduler.cancel();
@@ -377,6 +434,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     }
     if (report.synced != null) {
       primary.synced = report.synced;
+      updateReplicaStatus(report);
       replicaScheduler.schedule(report.next_replica_ms);
       // A restore may have notified the watcher before the command completed.
       if (observedClock === report.synced) scheduler.cancel();
@@ -422,24 +480,30 @@ cloudEl('cloud-recover-local').onclick = () => {
 function editData(k) {
   return {id: editing?.id ?? null,name:cloudEl(k+'-name').value.trim(),mode:cloudEl(k+'-mode').value,enabled:cloudEl(k+'-enabled').checked};
 }
-async function savedLocation() {
+async function savedLocation(message = '位置已保存。') {
   cloudEl('cloud-auth-step').hidden = true;
   await reloadLocations();
   chooseBackup(provider);
-  syncResult.textContent = '位置已保存。';
-  if (locations[0]?.enabled) await runCloudSync(true);
+  syncResult.textContent = message;
+  if (locations[0]?.enabled) { scheduler.retry(); syncResult.textContent += ' 稍后检查同步。'; }
 }
 async function saveLocation(k) {
   const submit = k === 'webdav' ? cloudEl('webdav-form').querySelector('[type=submit]') : cloudEl(k+'-save');
   if (submit.disabled) return;
+  if (k === 'baidu' && baiduLogin) { cloudEl('cloud-auth-status').textContent = '请完成授权，或取消后再保存设置。'; return; }
+  if (cloudSyncRunning || restoreRunning) {
+    cloudEl(k === 'baidu' ? 'cloud-auth-status' : k+'-status').textContent = '正在同步，完成后可保存设置。'; return;
+  }
   submit.disabled = true;
   const dav = k === 'webdav' ? {url:cloudEl('webdav-url').value,username:cloudEl('webdav-username').value,password:cloudEl('webdav-password').value,allow_invalid_cert:cloudEl('webdav-insecure').checked} : null;
   const status = cloudEl(k === 'baidu' ? 'cloud-auth-status' : k+'-status');
   status.textContent = dav ? '正在测试连接…' : '正在保存…';
   try {
-    await invoke('cloud_save',{edit:editData(k),dav});
-    status.textContent = '';
-    await savedLocation();
+    await locationOperation(async () => {
+      await invoke('cloud_save',{edit:editData(k),dav});
+      status.textContent = '';
+      await savedLocation();
+    });
   } catch (error) { status.textContent = '保存失败：'+error; status.scrollIntoView({block:'nearest'}); }
   finally { submit.disabled = false; }
 }
@@ -450,15 +514,18 @@ function setOneDriveBusy(busy) {
 async function authorizeOneDrive() {
   if (oneDriveLogin || !cloudEl('onedrive-form').reportValidity()) return;
   const status = cloudEl('onedrive-status');
+  if (cloudSyncRunning || restoreRunning) { status.textContent = '正在同步，完成后可重新授权。'; return; }
   const login = oneDriveLogin = {};
   setOneDriveBusy(true);
   status.textContent = '请在系统浏览器中登录 Microsoft 账号，完成后返回 PageHub。';
   try {
-    await invoke('onedrive_authorize', {edit:editData('onedrive'),clientId:cloudEl('onedrive-client').value.trim()});
-    if (oneDriveLogin !== login) return;
-    oneDriveLogin = null;
-    setOneDriveBusy(false);
-    await savedLocation();
+    await locationOperation(async () => {
+      await invoke('onedrive_authorize', {edit:editData('onedrive'),clientId:cloudEl('onedrive-client').value.trim()});
+      if (oneDriveLogin !== login) return;
+      oneDriveLogin = null;
+      setOneDriveBusy(false);
+      await savedLocation('OneDrive 授权成功，位置已保存。');
+    });
   } catch (error) {
     if (oneDriveLogin === login) {
       oneDriveLogin = null;
@@ -476,8 +543,10 @@ cloudEl('onedrive-form').onsubmit = event => {
 };
 cloudEl('onedrive-authorize').onclick = authorizeOneDrive;
 window.__TAURI__.event.listen('baidu-authorization-result',async ({payload}) => {
+  if (!baiduLogin) return; // A cancelled or superseded editor cannot apply a late UI callback.
   if (payload !== 'ok') { cloudEl('cloud-auth-status').textContent = '授权失败：'+payload; return; }
-  try { await savedLocation(); } catch (error) { syncResult.textContent = String(error); }
+  baiduLogin = null;
+  try { await locationOperation(() => savedLocation('百度网盘授权成功，位置已保存。')); } catch (error) { syncResult.textContent = String(error); }
 });
 cloudEl('cloud-authorize').onclick = () => {
   if (editing && cloudAuthForm.reportValidity()) authorizeBaidu();
@@ -491,15 +560,20 @@ async function authorizeBaidu() {
   const status = document.querySelector('#cloud-auth-status');
   const button = cloudEl('cloud-authorize');
   if (button.disabled) return;
+  if (cloudSyncRunning || restoreRunning) { status.textContent = '正在同步，完成后可重新授权。'; return; }
+  const login = baiduLogin = {};
   button.disabled = true;
   status.textContent = '正在请求授权…';
   try {
-    const result = await invoke('baidu_begin_authorization',{edit:editData('baidu')});
-    baiduAuthorizationUrl = result.authorization_url;
-    document.querySelector('#cloud-auth-step').hidden = false;
-    status.textContent = '请在打开的窗口中完成百度授权。';
-    status.scrollIntoView({block:'nearest'});
-  } catch (error) { status.textContent = String(error); }
+    await locationOperation(async () => {
+      const result = await invoke('baidu_begin_authorization',{edit:editData('baidu')});
+      if (baiduLogin !== login) return; // Existing login cookies may complete OAuth before begin returns.
+      baiduAuthorizationUrl = result.authorization_url;
+      document.querySelector('#cloud-auth-step').hidden = false;
+      status.textContent = '请在打开的窗口中完成百度授权。';
+      status.scrollIntoView({block:'nearest'});
+    });
+  } catch (error) { if (baiduLogin === login) { baiduLogin = null; status.textContent = String(error); } }
   finally { button.disabled = false; }
 }
 document.querySelector('#cloud-auth-external').addEventListener('click', async () => {
@@ -508,7 +582,14 @@ document.querySelector('#cloud-auth-external').addEventListener('click', async (
 });
 document.querySelector('#cloud-auth-finish').addEventListener('click', async () => {
   const status = document.querySelector('#cloud-auth-status');
-  try { await invoke('baidu_finish_authorization', { callbackUrl: document.querySelector('#cloud-callback').value }); document.querySelector('#cloud-callback').value = ''; await savedLocation(); }
+  if (!baiduLogin || cloudSyncRunning || restoreRunning) return;
+  try { await locationOperation(async () => {
+    await invoke('baidu_finish_authorization', { callbackUrl: document.querySelector('#cloud-callback').value });
+    baiduLogin = null;
+    document.querySelector('#cloud-callback').value = '';
+    await invoke('baidu_cancel_authorization');
+    await savedLocation('百度网盘授权成功，位置已保存。');
+  }); }
   catch (error) { status.textContent = String(error); }
 });
 const aboutDialog = document.querySelector('#about-dialog');

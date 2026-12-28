@@ -1,6 +1,6 @@
 use crate::onedrive::auth::Account;
 use crate::retention::{Action, Job, Policy, Preview};
-use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
+use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED, REPLICA_UNCONFIRMED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
@@ -49,7 +49,7 @@ impl Location {
             "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
-            "expired": self.provider()=="baidu" && self.token().is_err()
+            "expired": self.provider()=="baidu" && self.token().is_err(), "backupPaused": self.backup.paused
         })
     }
     pub fn token(&self) -> Result<&str, String> {
@@ -149,7 +149,7 @@ pub async fn cloud_locations(
     }
     Ok(items.iter().map(Location::summary).collect())
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Edit {
     pub id: Option<String>,
     pub name: String,
@@ -225,6 +225,14 @@ fn upsert(
             item.needs_verification = old.needs_verification;
             item.backup = old.backup;
             item.retention = old.retention;
+        } else if old.provider() == "baidu" && item.provider() == "baidu" {
+            // OAuth token rotation is not a new backup location. Preserve the
+            // previous content proof, NOT an assumption of matching accounts.
+            // Sync must re-verify the actual remote; no cleanup policy is inherited
+            // across an unverified credential change.
+            item.synced_ms = old.synced_ms;
+            item.synced_state = old.synced_state.clone();
+            item.needs_verification = true;
         }
         *old = item;
     } else {
@@ -240,7 +248,13 @@ pub fn authorized(dir: &Path, edit: Edit, token: String, expires: i64) -> Result
         .try_lock()
         .map_err(|_| "正在更新授权，请稍后重试")?;
     let mut items = load(dir)?;
+    let id = edit.id.clone();
     upsert(&mut items, edit, None, None, Some(token), expires)?;
+    if let Some(item) = items.iter_mut().find(|i| id.as_ref() == Some(&i.id)) {
+        // Reauthorization allows a fresh check, but never bypasses content verification.
+        item.backup.paused = false;
+        item.backup.retry_ms = Some(chrono::Utc::now().timestamp_millis() + 60_000);
+    }
     save(dir, &items)
 }
 pub async fn connect_onedrive(dir: &Path, edit: Edit, account: Account) -> Result<(), String> {
@@ -369,6 +383,7 @@ async fn sync(
     storage: &HashMap<String, String>,
     plan: &mut SyncPlan,
 ) -> Outcome {
+    plan.authorization_recheck = item.provider() == "baidu" && item.needs_verification;
     let mode = if plan.replica.is_some() {
         "push"
     } else {
@@ -440,7 +455,7 @@ async fn sync(
             }
         }
     }
-    if plan.archived && item.retention.automatic && mode != "pull" {
+    if plan.archived && plan.replica_confirmation.is_none() && item.retention.automatic && mode != "pull" {
         if let (Ok((msg, Some(_))), Some(hash)) = (&mut result, plan.checkpoint.as_deref()) {
             let cleanup = manage_location(app, item, Action::Automatic(hash));
             match tokio::time::timeout(std::time::Duration::from_secs(10), cleanup).await {
@@ -492,10 +507,13 @@ struct BackupSchedule {
     last_ms: Option<i64>,
     #[serde(default)]
     retry_ms: Option<i64>,
+    #[serde(default)]
+    paused: bool,
 }
 
 impl BackupSchedule {
     fn due(self, synced: Option<i64>, time: i64, now: i64) -> Option<i64> {
+        if self.paused { return None; }
         if let Some(retry) = self.retry_ms {
             return Some(retry.min(now.saturating_add(RETRY)));
         }
@@ -508,6 +526,7 @@ impl BackupSchedule {
         )
     }
     fn finish(&mut self, now: i64, failed: bool) {
+        self.paused = false;
         if failed {
             self.retry_ms = Some(now.saturating_add(RETRY));
         } else {
@@ -552,6 +571,7 @@ async fn record_backup(dir: &Path, item: &Location) -> Result<(), String> {
         .ok_or("从库已变化")?;
     current.synced_ms = item.synced_ms;
     current.synced_state = item.synced_state.clone();
+    current.needs_verification = item.needs_verification;
     current.backup = item.backup;
     save(dir, &locations)
 }
@@ -564,6 +584,7 @@ async fn backup_replicas(
     time: i64,
     state: Option<&str>,
     request: BackupRequest<'_>,
+    confirmation: Option<Conflict>,
     enabled: bool,
     report: &mut Report,
 ) -> Result<(), String> {
@@ -578,12 +599,21 @@ async fn backup_replicas(
             plan.replica_state = state.map(str::to_owned);
             plan.base = item.synced_ms;
             plan.automatic = matches!(request, BackupRequest::Due);
+            plan.replica_can_confirm = item.provider() == "baidu" && state.is_some();
+            plan.replica_confirmation = confirmation;
             let result = sync(app, &item, storage, &mut plan).await;
             let failed = result.is_err();
+            let pause = result.as_ref().is_err_and(|e| crate::sync_pair::blocks_replication(e) || e == REPLICA_UNCONFIRMED || e == "请重新授权百度网盘" || e == "百度网盘授权或接口调用失败，请重新授权" || e.starts_with("重新授权后未找到原网盘备份") || e.starts_with("从库内容或本机版本已变化"));
+            if let Some(versions) = plan.replica_conflict {
+                if matches!(request, BackupRequest::One(_)) && confirmation.is_none() {
+                    report.replica_conflict = Some(ReplicaConflict { id: item.id.clone(), name: item.name.clone(), versions });
+                }
+            }
             let msg = match result {
                 Ok((msg, Some(t))) => {
                     item.synced_ms = Some(t);
                     item.synced_state = plan.accepted;
+                    item.needs_verification = false;
                     msg
                 }
                 Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
@@ -595,7 +625,9 @@ async fn backup_replicas(
             };
             item.backup
                 .finish(chrono::Utc::now().timestamp_millis(), failed);
+            if pause { item.backup.paused = true; item.backup.retry_ms = None; }
             record_backup(dir, &item).await?;
+            report.replica_status.push(ReplicaStatus { id: item.id.clone(), paused: item.backup.paused, synced: item.synced_ms });
             report.messages.push(format!("{}：{msg}", item.name));
         }
         if enabled && item.enabled {
@@ -622,6 +654,7 @@ pub async fn cloud_replicas(
     local_storage: HashMap<String, String>,
     primary_id: String,
     target: Option<String>,
+    confirmation: Option<Conflict>,
 ) -> Result<Report, String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
     let dir = crate::data_dir(&app)?;
@@ -639,6 +672,9 @@ pub async fn cloud_replicas(
         .is_some_and(|id| !replicas.iter().any(|i| &i.id == id))
     {
         return Err("从库已变化，请重试".into());
+    }
+    if confirmation.is_some() && (primary.synced_state.is_none() || target.as_ref().is_none_or(|id| !replicas.iter().any(|i| &i.id == id && i.provider() == "baidu"))) {
+        return Err("只能在已验证的主库上手动确认百度从库".into());
     }
     let time = crate::collection_clock(&crate::database(&app)?)?;
     if primary.synced_ms != Some(time) {
@@ -665,6 +701,7 @@ pub async fn cloud_replicas(
         time,
         primary.synced_state.as_deref(),
         request,
+        confirmation,
         primary.enabled,
         &mut report,
     )
@@ -672,6 +709,11 @@ pub async fn cloud_replicas(
     report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
     Ok(report)
 }
+
+#[derive(Serialize)]
+struct ReplicaConflict { id: String, name: String, versions: Conflict }
+#[derive(Serialize)]
+struct ReplicaStatus { id: String, paused: bool, synced: Option<i64> }
 
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -682,6 +724,8 @@ pub struct Report {
     next_replica_ms: Option<i64>,
     conflict: Option<Conflict>,
     conflict_reason: Option<String>,
+    replica_conflict: Option<ReplicaConflict>,
+    replica_status: Vec<ReplicaStatus>,
 }
 
 #[tauri::command]
@@ -792,6 +836,7 @@ pub async fn cloud_sync(
             } else {
                 BackupRequest::Due
             },
+            None,
             primary.enabled,
             &mut report,
         )
@@ -867,6 +912,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn baidu_token_rotation_retains_content_proof_but_requires_reverification() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{
+            "id":"b","name":"Baidu","enabled":true,"mode":"push","token":"old","expires_at":1,
+            "synced_ms":100,"synced_state":"old-confirmed-fingerprint","backup":{"paused":true}
+        }])).unwrap();
+        let edit = Edit { id: Some("b".into()), name: "Baidu".into(), enabled: true, mode: "push".into() };
+        items[0].retention.automatic = true;
+        upsert(&mut items, edit, None, None, Some("new".into()), 9999999999).unwrap();
+        assert_eq!(items[0].synced_ms, Some(100));
+        assert_eq!(items[0].synced_state.as_deref(), Some("old-confirmed-fingerprint"));
+        assert!(items[0].needs_verification);
+        assert!(!items[0].retention.automatic);
+        assert!(!items[0].backup.paused);
+    }
+    #[test]
+    fn paused_replica_does_not_retry_on_primary_changes_but_allows_manual_check() {
+        let items: Vec<Location> = serde_json::from_value(serde_json::json!([{
+            "id":"b","name":"Baidu","enabled":true,"mode":"push","expires_at":0,
+            "backup":{"paused":true,"retry_ms":100}
+        }])).unwrap();
+        let mut item = items[0].clone();
+        for time in [10, 20, 30] { assert!(!BackupRequest::Due.runs(&item, time, 100 + HOUR)); }
+        assert!(BackupRequest::One("b").runs(&item, 30, 100 + HOUR));
+        item.backup.finish(100 + HOUR, false);
+        assert!(!item.backup.paused);
+        assert!(BackupRequest::Due.runs(&item, 40, 100 + 2 * HOUR));
+    }
     #[test]
     fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{

@@ -32,11 +32,14 @@ pub(crate) async fn baidu_begin_authorization(app: tauri::AppHandle, edit: crate
         .on_navigation(move |url| {
             if url.host_str() == Some("openapi.baidu.com") && url.path().trim_end_matches('/') == "/oauth/2.0/login_success" {
                 let result = baidu_finish_authorization(callback_app.clone(), url.as_str().to_string());
+                let success = result.is_ok();
                 let event = match result { Ok(()) => "ok".to_string(), Err(error) => error };
                 let _ = callback_app.emit("baidu-authorization-result", event);
-                if let Some(window) = callback_app.get_webview_window("baidu-authorization") {
+                // An authorization callback may fail (another transfer owns the
+                // lock, for example). Do not dismiss the user's window on failure.
+                if success { if let Some(window) = callback_app.get_webview_window("baidu-authorization") {
                     tauri::async_runtime::spawn(async move { let _ = window.close(); });
-                }
+                } }
                 return false;
             }
             matches!(url.scheme(), "http" | "https")
@@ -59,12 +62,18 @@ pub(crate) fn baidu_finish_authorization(app: tauri::AppHandle, callback_url: St
     let token = pairs.get("access_token").filter(|s| !s.is_empty()).ok_or("百度未返回访问令牌")?;
     let lifetime = pairs.get("expires_in").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0).ok_or("百度未返回有效的授权期限")?;
     let expires_at = chrono::Utc::now().timestamp().checked_add(lifetime).ok_or("授权期限无效")?;
-    crate::cloud::authorized(&crate::data_dir(&app)?, session.edit.take().ok_or("请重新开始授权")?, token.clone(), expires_at)?;
+    // Keep the state/edit available until the credential has actually been saved.
+    let edit = session.edit.clone().ok_or("请重新开始授权")?;
+    crate::cloud::authorized(&crate::data_dir(&app)?, edit, token.clone(), expires_at)?;
+    *guard = None;
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn baidu_cancel_authorization() { if let Ok(mut guard) = SESSION.lock() { *guard = None; } }
+pub(crate) fn baidu_cancel_authorization(app: tauri::AppHandle) {
+    if let Ok(mut guard) = SESSION.lock() { *guard = None; }
+    if let Some(window) = app.get_webview_window("baidu-authorization") { let _ = window.close(); }
+}
 
 // 百度要求使用分片 MD5。采用本地系统提供的哈希实现，避免为上传引入服务端。
 #[cfg(windows)]
@@ -491,7 +500,7 @@ async fn publish_cloud_snapshot_at(
     }).await
 }
 
-async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile, progress: Option<&tauri::AppHandle>) -> Result<Vec<u8>, String> {
+async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile, progress: Option<(&tauri::AppHandle, &str)>) -> Result<Vec<u8>, String> {
     if file.size == 0 || file.size > 512 * 1024 * 1024 { return Err("云端数据库大小不受支持".into()); }
     let ids = format!("[{}]", file.fs_id);
     let meta = api_json(client.get("https://pan.baidu.com/rest/2.0/xpan/multimedia")
@@ -509,12 +518,12 @@ async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile,
     if response.content_length().is_some_and(|n| n != file.size) { return Err("云端数据库长度不匹配".into()); }
     let mut bytes = Vec::with_capacity(file.size as usize);
     let mut last_percent = 0;
-    if let Some(app) = progress { report_progress(app, "正在下载云端数据库", Some(0)); }
+    if let Some((app,message)) = progress { report_progress(app, message, Some(0)); }
     while let Some(chunk) = response.chunk().await.map_err(|_| "读取云端数据库失败")? {
         if bytes.len().saturating_add(chunk.len()) > file.size as usize { return Err("云端数据库长度不匹配".into()); }
         bytes.extend_from_slice(&chunk);
         let percent = ((bytes.len() as u64 * 100) / file.size) as u8;
-        if percent != last_percent { if let Some(app) = progress { report_progress(app, "正在下载云端数据库", Some(percent)); } last_percent = percent; }
+        if percent != last_percent { if let Some((app,message)) = progress { report_progress(app, message, Some(percent)); } last_percent = percent; }
     }
     if bytes.len() as u64 != file.size { return Err("云端数据库下载不完整".into()); }
     Ok(bytes)
@@ -673,7 +682,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             let state=if let Some(state)=crate::sync_pair::state(&metadata) {
                 state.to_owned()
             } else {
-                let data=download_cloud(&download_client,&token,remote.as_ref().ok_or(crate::sync_pair::MISSING)?,Some(&app)).await?;
+                let data=download_cloud(&download_client,&token,remote.as_ref().ok_or(crate::sync_pair::MISSING)?,Some((&app,"正在下载临时副本以校验百度备份（不会还原本机）"))).await?;
                 if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&data)) {return Err(crate::sync_pair::INVALID.into())}
                 std::fs::write(&temp,data).map_err(|e|e.to_string())?;
                 if let Some(active)=&batch {active.from_checkpoint(&temp)?;}
@@ -682,6 +691,9 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
             };
             plan.inspect(&observer,local_time,time,state)?;
         }
+        // Only a normal current-path backup can be confirmed for replacement;
+        // do not treat an incomplete or legacy pair as a rebind candidate.
+        plan.replica_can_confirm &= !source.old_name && remote.is_some() && remote_clock.is_some();
         let compact=remote_time==Some(local_time) && !plan.both_changed(local_time,local_time,&mode) && plan.compact(batch.as_ref());
         let decision=plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name || compact)?;
         match decision {
@@ -700,6 +712,18 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 Ok(("本地与云端已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
+                // The explicit rebind is bound to a freshly verified old snapshot.
+                // Archive its complete logical contents, including active deltas,
+                // before changing the fixed files; a failed verification stops.
+                if plan.replica_confirmation.is_some() {
+                    if !temp.exists() {
+                        let prior = download_cloud(&download_client, &token, remote.as_ref().ok_or(crate::sync_pair::MISSING)?, Some((&app,"正在校验并保留百度从库旧快照"))).await?;
+                        if remote_hash.as_ref().is_some_and(|hash| *hash != crate::sync_delta::hash(&prior)) { return Err(crate::sync_pair::INVALID.into()); }
+                        std::fs::write(&temp, prior).map_err(|e| e.to_string())?;
+                        if let Some(active)=&batch { active.from_checkpoint(&temp)?; }
+                    }
+                    if Some(snapshot_time(&temp)?) != remote_time || Some(crate::sync_pair::file_state(&temp)?) != plan.accepted { return Err(crate::sync_pair::INVALID.into()); }
+                }
                 if let Some(active)=&batch {active.verify(plan)?}
                 else if let Some(hash)=&plan.publishing {
                     let matches=if let Some(expected)=remote_hash.as_ref() {
@@ -723,11 +747,14 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                         return Ok(("已增量上传到百度网盘".into(),Some(local_time)))
                     }
                 }
-                if let Some(active)=batch.as_ref().filter(|b|b.time!=local_time) {
-                    let file=remote.as_ref().ok_or(crate::sync_batch::INVALID)?;
-                    let original=download_cloud(&download_client,&token,file,None).await?;
-                    std::fs::write(&temp,original).map_err(|e|e.to_string())?;
-                    active.from_checkpoint(&temp)?;
+                if let Some(active)=batch.as_ref().filter(|b|b.time!=local_time || plan.replica_confirmation.is_some()) {
+                    if !temp.exists() {
+                        let file=remote.as_ref().ok_or(crate::sync_batch::INVALID)?;
+                        let original=download_cloud(&download_client,&token,file,None).await?;
+                        std::fs::write(&temp,original).map_err(|e|e.to_string())?;
+                        active.from_checkpoint(&temp)?;
+                    }
+                    if snapshot_time(&temp)? != active.time || Some(crate::sync_pair::file_state(&temp)?) != plan.accepted { return Err(crate::sync_pair::INVALID.into()); }
                     let name=dated_archive_path(CLOUD_PATH,active.time,&format!("_完整_{}",uuid::Uuid::new_v4().simple()))?;
                     let prior=std::fs::read(&temp).map_err(|e|e.to_string())?;
                     upload_bytes(None,&client,&token,&name,&prior,None,FILE_API,UPLOAD_API).await?;
@@ -769,7 +796,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     crate::sync_delta::stage_incoming(plan,&observer,&temp,&data,local_time,time,hash).is_ok()
                 })};
                 if !incremental && !downloaded {
-                    let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
+                    let bytes = download_cloud(&download_client, &token, file, Some((&app,"正在下载云端数据库"))).await?;
                     report_progress(&app, "正在校验云端数据库", None);
                     if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&bytes)) {
                         return Err(crate::sync_pair::INVALID.into());

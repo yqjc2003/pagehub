@@ -1,5 +1,11 @@
 const minute = 60_000;
 
+// An editor or OAuth flow owns the settings until it completes or is cancelled.
+// Existing transfers may finish; neither automatic timer can start another one.
+export function cloudSyncBlocked({ syncing, restoring, libraryEditing, locationEditing, locationOperations, authorizing }) {
+  return Boolean(syncing || restoring || libraryEditing || locationEditing || locationOperations || authorizing);
+}
+
 // A periodic check never cuts short the quiet period after a write.
 export function createCloudScheduler({ run, blocked, onPending }) {
   let enabled = false;

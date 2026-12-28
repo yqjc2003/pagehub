@@ -224,6 +224,27 @@ async fn fake_drive() -> (Drive, Shared, tokio::task::JoinHandle<()>) {
 }
 
 #[test]
+fn matching_bound_primary_does_not_download_or_restore_the_database() {
+    tauri::async_runtime::block_on(async {
+        let (drive,state,server)=fake_drive().await;
+        let temp=tempfile::tempdir().unwrap();
+        let dir=temp.path();
+        let db=|| rusqlite::Connection::open(dir.join("live.db")).map_err(|e|e.to_string());
+        crate::initialize_database(&db().unwrap()).unwrap();
+        db().unwrap().execute_batch("INSERT INTO items(title) VALUES('local'); UPDATE sync_clock SET updated_ms=100;").unwrap();
+        let mut first=SyncPlan::default();
+        sync_location(&drive,dir,"bidirectional",&mut first,db,|_|Ok(()),|_|{}).await.unwrap();
+        let confirmed=first.accepted.clone().unwrap();
+        let before=state.lock().unwrap().db_reads;
+        let mut check=SyncPlan { base:Some(100), base_state:Some(confirmed), automatic:true, ..Default::default() };
+        let result=sync_location(&drive,dir,"bidirectional",&mut check,db,|_|panic!("no restore/upload when current"),|_|{}).await.unwrap();
+        assert_eq!(result.1,Some(100));
+        assert_eq!(state.lock().unwrap().db_reads,before);
+        assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(),100);
+        server.abort();
+    });
+}
+#[test]
 fn large_archive_is_verified_after_the_last_chunk() {
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
