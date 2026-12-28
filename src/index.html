@@ -281,7 +281,7 @@
       </section>
       <section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪份更新。选择本地会先备份已有的云端数据库。选择云端会先备份本地并校验云端数据库。缺少云端数据库时只能选择本地。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section>
       <div><h3 id="location-title">备份位置</h3>
-        <p class="hint">双向主库自动同步时优先上传增量，自动合并互不冲突的修改。要生成完整快照，请在资料最新的设备上点「同步全部」。从库只接收完整备份。开启自动同步后，启动时和每小时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。</p>
+        <p class="hint">双向主库自动同步时优先上传增量，自动合并互不冲突的修改。要生成完整快照，请在资料最新的设备上点「同步全部」。从库有新版本时每小时自动备份一次，失败后 5 分钟重试。可点「立即备份」单独更新从库。开启自动同步后，启动时和每小时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。</p>
       </div>
       <div id="locations"></div>
       <p id="cloud-progress-text" role="status"></p>

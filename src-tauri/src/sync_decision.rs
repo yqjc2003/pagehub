@@ -46,6 +46,7 @@ pub struct SyncPlan {
     pub merged: Option<(i64,String)>,
     pub publishing: Option<String>,
     pub staged_hash: Option<String>,
+    pub checkpoint: Option<String>,
     pub conflict_reason: Option<String>,
     pub replica: Option<i64>,
     pub started: Option<i64>,
@@ -79,7 +80,7 @@ impl SyncPlan {
     }
 
     pub fn compact(&self, batch:Option<&crate::sync_batch::Batch>) -> bool {
-        batch.is_some_and(|b|!self.startup && (!self.automatic || b.due()))
+        batch.is_some_and(|b|!self.startup && (self.replica.is_some() || !self.automatic || b.due()))
     }
 
     pub fn verify_publish(&self, path:&std::path::Path) -> Result<(),String> {

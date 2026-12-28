@@ -1,4 +1,5 @@
 pub mod auth;
+mod cleanup;
 use crate::{
     image_store::{self, ImageRef},
     sync_decision::{self, SyncDecision, SyncPlan, LOCAL_CHANGED},
@@ -460,6 +461,11 @@ pub async fn sync(
         },
     )
     .await;
+    if result.is_ok() {
+        if let Some(hash) = plan.checkpoint.as_deref() {
+            crate::sync_cleanup::sweep(drive.sweep(hash)).await;
+        }
+    }
     if restored && result.is_ok() {
         let _ = app.emit("collection-changed", ());
     }
@@ -483,7 +489,7 @@ async fn sync_location(
             r.get(0)
         })
         .map_err(|_| "本地更新时间无效")?;
-    let temp = tempfile::tempdir_in(dir).map_err(|_| "无法创建同步目录")?;
+    let temp = crate::sync_cleanup::workdir(dir).map_err(|_| "无法创建同步目录")?;
     let remote_path = temp.path().join("remote.db");
     let local_path = temp.path().join("local.db");
     let file = drive.metadata(DB).await?;
@@ -643,6 +649,13 @@ async fn sync_location(
             }
             drive.check(DB, file.as_ref()).await?;
             if mode != "pull" {
+                if !plan.automatic && batch.is_none() {
+                    plan.checkpoint = repaired
+                        .as_ref()
+                        .or(previous.as_ref())
+                        .and_then(|v| v["database_sha256"].as_str())
+                        .map(str::to_owned);
+                }
                 if let Some(value) = repaired {
                     drive
                         .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
@@ -709,6 +722,9 @@ async fn sync_location(
             drive
                 .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
                 .await?;
+            if remote.is_some() {
+                plan.checkpoint = value["database_sha256"].as_str().map(str::to_owned);
+            }
             let mut message = "已同步到 OneDrive".to_owned();
             if let Some((name, delta)) = crate::sync_delta::outgoing(
                 &observer,

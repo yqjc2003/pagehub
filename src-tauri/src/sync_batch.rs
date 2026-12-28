@@ -285,6 +285,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn can_append_after_pruning_all_acknowledged_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let db = crate::sync_delta::tests::open(root);
+        db.execute_batch("INSERT INTO items(title) VALUES('first')")
+            .unwrap();
+        let base = accept(&db, root);
+        let original = root.join("first.db");
+        crate::local_backup::snapshot(&db, &original).unwrap();
+        let record = json!({"version":2,"database_sha256":crate::sync_merge::file_hash(&original).unwrap(),"updated_ms":base});
+        db.execute_batch("UPDATE journal.sync_changes SET created_at='2000-01-01'")
+            .unwrap();
+        assert_eq!(crate::sync_journal::prune(&db, "main", base).unwrap(), 1);
+        db.execute_batch("UPDATE items SET title='second'").unwrap();
+        let plan = automatic(&db, root, base);
+        let file = root.join("next.db");
+        crate::local_backup::snapshot(&db, &file).unwrap();
+        let next = prepare(&db, &plan, &file, &record).unwrap();
+        Batch::parse(&next)
+            .unwrap()
+            .unwrap()
+            .from_checkpoint(&original)
+            .unwrap();
+        assert_eq!(
+            Connection::open(original)
+                .unwrap()
+                .query_row("SELECT title FROM items", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "second"
+        );
+    }
+
+    #[test]
     fn bounded_batch_has_no_untracked_edits_or_private_settings() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

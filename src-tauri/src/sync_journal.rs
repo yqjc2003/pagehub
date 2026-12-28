@@ -1,4 +1,4 @@
-//! Shadow log for future incremental sync. Each PageHub writer attaches the
+//! Local journal for incremental sync. Each PageHub writer attaches the
 //! same local file. TEMP triggers participate in the original transaction,
 //! but neither the triggers nor the log are copied by VACUUM main INTO.
 use rusqlite::{Connection, Result};
@@ -97,12 +97,50 @@ pub fn attach(db: &Connection, dir: &Path) -> Result<()> {
             tx.execute_batch("DELETE FROM journal.sync_tombstones;
                 DELETE FROM journal.sync_cursors;
                 UPDATE journal.sync_device SET observed_ms=(SELECT updated_ms FROM main.sync_clock WHERE id=1),
-                    base_sequence=coalesce((SELECT max(sequence) FROM journal.sync_changes),0);")?;
+                    base_sequence=max(base_sequence,coalesce((SELECT max(sequence) FROM journal.sync_changes),0));")?;
         }
         tx.commit()?;
     }
     static TRIGGERS: std::sync::LazyLock<String> = std::sync::LazyLock::new(triggers);
     db.execute_batch(&TRIGGERS)
+}
+
+// Replicas always receive independent full snapshots. Once the primary has
+// acknowledged a prefix, lagging replica cursors can safely fall back to full
+// publication. Keep a month of history and never cross the first fresh row.
+pub fn prune(db: &Connection, location: &str, time: i64) -> Result<usize> {
+    let tx = db.unchecked_transaction()?;
+    let through: Option<i64> = tx.query_row(
+        "WITH acknowledged AS (
+            SELECT c.sequence AS seq FROM journal.sync_device d
+            JOIN journal.sync_cursors c ON c.source_device=d.device_id
+            WHERE c.location_id=?1 AND c.snapshot_ms=?2
+        ), prefix AS (
+            SELECT sequence,created_at FROM journal.sync_changes
+            WHERE sequence<=(SELECT seq FROM acknowledged) ORDER BY sequence LIMIT 1024
+        )
+        SELECT max(sequence) FROM prefix WHERE sequence < coalesce((
+          SELECT min(sequence) FROM prefix WHERE julianday(created_at) IS NULL
+              OR julianday(created_at)>=julianday('now','-30 days')),9223372036854775807)",
+        rusqlite::params![location, time],
+        |r| r.get(0),
+    )?;
+    let Some(through) = through else { return Ok(0) };
+    tx.execute(
+        "DELETE FROM journal.sync_tombstones WHERE revision IN
+        (SELECT change_id FROM journal.sync_changes WHERE sequence<=?1 AND operation='delete')",
+        [through],
+    )?;
+    let count = tx.execute(
+        "DELETE FROM journal.sync_changes WHERE sequence<=?1",
+        [through],
+    )?;
+    tx.execute(
+        "UPDATE journal.sync_device SET base_sequence=max(base_sequence,?1)",
+        [through],
+    )?;
+    tx.commit()?;
+    Ok(count)
 }
 
 // Shared whitelist for recording edits and reconstructing the published snapshot.
@@ -206,6 +244,49 @@ mod tests {
             r.get(0)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn cleanup_only_removes_old_acknowledged_prefix_and_preserves_sequence() {
+        use crate::sync_delta::Cut;
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        db.execute_batch("INSERT INTO items(title) VALUES('old'); DELETE FROM items;")
+            .unwrap();
+        let base = crate::collection_clock(&db).unwrap();
+        let cut = Cut::capture(&db, "main", None).unwrap();
+        cut.acknowledge(&db, base).unwrap();
+        assert_eq!(prune(&db, "main", base).unwrap(), 0);
+        db.execute_batch(
+            "UPDATE journal.sync_changes SET created_at='2000-01-01';
+            INSERT INTO items(title) VALUES('pending'); DELETE FROM items;
+            UPDATE journal.sync_changes SET created_at='2000-01-02'",
+        )
+        .unwrap();
+        assert_eq!(prune(&db, "other", base).unwrap(), 0);
+        assert_eq!(prune(&db, "main", base + 1).unwrap(), 0);
+        assert_eq!(prune(&db, "main", base).unwrap(), 2);
+        assert_eq!(count(&db, "sync_changes"), 2);
+        assert_eq!(count(&db, "sync_tombstones"), 1);
+        let clock = crate::collection_clock(&db).unwrap();
+        Cut::capture(&db, "main", Some(base))
+            .unwrap()
+            .acknowledge(&db, clock)
+            .unwrap();
+        assert_eq!(prune(&db, "main", clock).unwrap(), 2);
+        assert_eq!(count(&db, "sync_tombstones"), 0);
+        assert_eq!(count(&db, "sync_changes"), 0);
+        let after = Cut::capture(&db, "main", Some(clock)).unwrap();
+        after.acknowledge(&db, clock).unwrap();
+        assert_eq!(after.previous, Some((4, clock)));
+        db.execute_batch("INSERT INTO items(title) VALUES('next')")
+            .unwrap();
+        assert_eq!(
+            db.query_row("SELECT sequence FROM journal.sync_changes", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
     }
 
     #[test]

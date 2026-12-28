@@ -5,7 +5,7 @@ import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
 import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
-import { createCloudScheduler } from './cloud-scheduler.mjs';
+import { createCloudScheduler, createReplicaScheduler } from './cloud-scheduler.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
@@ -215,6 +215,37 @@ const scheduler = createCloudScheduler({
     if (!cloudSyncRunning && !cloudConflict) syncResult.textContent = '有待同步的修改。';
   },
 });
+const replicaScheduler = createReplicaScheduler({
+  run: () => runReplicas(null),
+  blocked: () => cloudSyncRunning || restoreRunning || editingLibrary(),
+});
+async function runReplicas(target) {
+  if (!locations.length || cloudSyncRunning || restoreRunning) return;
+  if (cloudConflict || editingLibrary()) {
+    if (target) syncResult.textContent = cloudConflict ? '请先解决主库同步冲突。' : '请先保存或关闭编辑器。';
+    return;
+  }
+  const primary = locations[0];
+  if (!target && !primary.enabled) return;
+  cloudSyncRunning = true;
+  updateBackupProvider();
+  syncResult.textContent = '正在备份到从库…';
+  cloudEl('cloud-progress-text').textContent = '';
+  try {
+    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
+    replicaScheduler.schedule(report.next_replica_ms);
+    if (report.pending) scheduler.retry();
+    syncResult.textContent = report.messages.join('\n') || (report.pending ? '本地有修改，请先同步主库。' : '从库暂无待备份的修改。');
+    if (report.messages.some(s => s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
+  } catch (error) {
+    syncResult.textContent = libraryMessage.textContent = '从库备份失败：' + error;
+    if (!target) replicaScheduler.schedule(Date.now() + 300_000);
+  } finally {
+    cloudSyncRunning = false;
+    cloudEl('cloud-progress-container').hidden = true;
+    updateBackupProvider();
+  }
+}
 function notifyEditing() {
   invoke('cloud_editing', { editing: contentDialog.open || readerEditing }).catch(error => { syncResult.textContent = String(error); });
 }
@@ -269,7 +300,11 @@ async function reloadLocations() {
       showBackupOverview();
       syncResult.textContent = remove ? '已移除配置。' : item.name+' 已设为主库，可立即同步。';
     };
-    action(row,'编辑',() => {
+    const actionsForRow = document.createElement('div');
+    actionsForRow.className = 'location-buttons';
+    row.append(actionsForRow);
+    if (index) action(actionsForRow,'立即备份',() => runReplicas(item.id));
+    action(actionsForRow,'编辑',() => {
       const actions = cloudEl('location-actions');
       actions.replaceChildren();
       if (index) action(actions,'设为主库',() => {
@@ -282,6 +317,7 @@ async function reloadLocations() {
   });
 
   updateBackupProvider();
+  if (!locations[0]?.enabled) replicaScheduler.schedule(null);
   scheduler.configure(Boolean(locations[0]?.enabled));
 }
 window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
@@ -319,6 +355,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     const report = await invoke('cloud_sync',{localStorage,automatic,startup,resolution});
     const primary = locations[0];
     if (report.conflict) {
+      replicaScheduler.schedule(null);
       scheduler.cancel();
       cloudConflict = { id: primary.id, versions: report.conflict };
       const { local, remote, base } = report.conflict;
@@ -333,6 +370,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     }
     if (report.synced != null) {
       primary.synced = report.synced;
+      replicaScheduler.schedule(report.next_replica_ms);
       // A restore may have notified the watcher before the command completed.
       if (observedClock === report.synced) scheduler.cancel();
     }

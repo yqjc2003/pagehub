@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createCloudScheduler } from '../../src/cloud-scheduler.mjs';
+import { createCloudScheduler, createReplicaScheduler } from '../../src/cloud-scheduler.mjs';
 
 describe('desktop cloud sync scheduling', () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -73,6 +73,31 @@ describe('desktop cloud sync scheduling', () => {
     scheduler.configure(false);
     scheduler.changed();
     vi.advanceTimersByTime(7_200_000);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('replica schedule', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  it('replaces the deadline and retries independently after editing', () => {
+    const primary = vi.fn();
+    const run = vi.fn();
+    const blocked = vi.fn(() => true);
+    const scheduler = createCloudScheduler({ run: primary, blocked, onPending: vi.fn() });
+    scheduler.configure(true);
+    const replicas = createReplicaScheduler({ run, blocked });
+    replicas.schedule(Date.now() + 1000);
+    replicas.schedule(Date.now() + 300_000);
+    vi.advanceTimersByTime(300_000);
+    expect(run).not.toHaveBeenCalled();
+    blocked.mockReturnValue(false);
+    vi.advanceTimersByTime(5000);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(primary).not.toHaveBeenCalled();
+    replicas.schedule(Date.now() + 1000);
+    replicas.schedule(null);
+    vi.advanceTimersByTime(2000);
     expect(run).toHaveBeenCalledTimes(1);
   });
 });

@@ -62,3 +62,18 @@ export function createCloudScheduler({ run, blocked, onPending }) {
     cancel,
   };
 }
+
+// A failed or deferred replica has its own deadline. Edits and hourly
+// primary checks keep their existing quiet period.
+export function createReplicaScheduler({ run, blocked }) {
+  let timer;
+  function schedule(at) {
+    clearTimeout(timer);
+    if (at == null) return;
+    timer = setTimeout(() => {
+      if (blocked()) schedule(Date.now() + 5000);
+      else run();
+    }, Math.max(0, at - Date.now()));
+  }
+  return { schedule };
+}

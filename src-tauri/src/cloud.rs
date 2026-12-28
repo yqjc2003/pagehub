@@ -16,6 +16,8 @@ pub struct Location {
     pub mode: String,
     #[serde(default)]
     synced_ms: Option<i64>,
+    #[serde(default)]
+    backup: BackupSchedule,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onedrive: Option<Account>,
@@ -69,6 +71,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            backup: BackupSchedule::default(),
             token: None,
             expires_at: 0,
         });
@@ -86,6 +89,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            backup: BackupSchedule::default(),
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
         });
@@ -153,6 +157,7 @@ fn upsert(
     }
     let mut item = Location {
         synced_ms: None,
+        backup: BackupSchedule::default(),
         id: edit
             .id
             .clone()
@@ -199,6 +204,7 @@ fn upsert(
         };
         if same_target {
             item.synced_ms = old.synced_ms;
+            item.backup = old.backup;
         }
         *old = item;
     } else {
@@ -265,6 +271,8 @@ fn change(items: &mut Vec<Location>, id: &str, remove: bool) -> Result<(), Strin
     } else if idx != 0 {
         items.swap(0, idx);
         items[0].mode = "bidirectional".into();
+        items[0].backup = BackupSchedule::default();
+        items[idx].backup = BackupSchedule::default();
     }
     Ok(())
 }
@@ -353,12 +361,188 @@ async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), Strin
     save(dir, &items)
 }
 
+const HOUR: i64 = 3_600_000;
+const RETRY: i64 = 300_000;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct BackupSchedule {
+    #[serde(default)]
+    last_ms: Option<i64>,
+    #[serde(default)]
+    retry_ms: Option<i64>,
+}
+
+impl BackupSchedule {
+    fn due(self, synced: Option<i64>, time: i64, now: i64) -> Option<i64> {
+        if let Some(retry) = self.retry_ms {
+            return Some(retry.min(now.saturating_add(RETRY)));
+        }
+        if synced == Some(time) {
+            return None;
+        }
+        Some(
+            self.last_ms
+                .map_or(now, |last| last.min(now).saturating_add(HOUR)),
+        )
+    }
+    fn finish(&mut self, now: i64, failed: bool) {
+        if failed {
+            self.retry_ms = Some(now.saturating_add(RETRY));
+        } else {
+            self.last_ms = Some(now);
+            self.retry_ms = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BackupRequest<'a> {
+    Startup,
+    Due,
+    All,
+    One(&'a str),
+}
+
+impl BackupRequest<'_> {
+    fn runs(self, item: &Location, time: i64, now: i64) -> bool {
+        match self {
+            Self::Startup => false,
+            Self::All => true,
+            Self::One(id) => item.id == id,
+            Self::Due => {
+                item.enabled
+                    && item
+                        .backup
+                        .due(item.synced_ms, time, now)
+                        .is_some_and(|due| due <= now)
+            }
+        }
+    }
+}
+
+async fn record_backup(dir: &Path, item: &Location) -> Result<(), String> {
+    let _config = CONFIG_LOCK.lock().await;
+    let mut locations = load(dir)?;
+    let current = locations
+        .iter_mut()
+        .skip(1)
+        .find(|i| i.id == item.id)
+        .ok_or("从库已变化")?;
+    current.synced_ms = item.synced_ms;
+    current.backup = item.backup;
+    save(dir, &locations)
+}
+
+async fn backup_replicas(
+    app: &tauri::AppHandle,
+    dir: &Path,
+    storage: &HashMap<String, String>,
+    replicas: &[Location],
+    time: i64,
+    request: BackupRequest<'_>,
+    enabled: bool,
+    report: &mut Report,
+) -> Result<(), String> {
+    for original in replicas {
+        let mut item = original.clone();
+        if request.runs(&item, time, chrono::Utc::now().timestamp_millis()) {
+            if crate::collection_clock(&crate::database(app)?)? != time {
+                report.pending = true;
+                break;
+            }
+            let mut plan = SyncPlan::replica(time);
+            plan.automatic = matches!(request, BackupRequest::Due);
+            let result = sync(app, &item, storage, &mut plan).await;
+            let failed = result.is_err();
+            let msg = match result {
+                Ok((msg, Some(t))) => {
+                    item.synced_ms = Some(t);
+                    msg
+                }
+                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
+                Err(e) if e == LOCAL_CHANGED => {
+                    report.pending = true;
+                    break;
+                }
+                Err(e) => format!("备份失败：{e}"),
+            };
+            item.backup
+                .finish(chrono::Utc::now().timestamp_millis(), failed);
+            record_backup(dir, &item).await?;
+            report.messages.push(format!("{}：{msg}", item.name));
+        }
+        if enabled && item.enabled {
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Some(due) = item.backup.due(item.synced_ms, time, now) {
+                let next = if matches!(request, BackupRequest::Startup) {
+                    due.max(now + 60_000)
+                } else {
+                    due
+                };
+                report.next_replica_ms =
+                    Some(report.next_replica_ms.map_or(next, |other| other.min(next)));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Timer retries never contact the primary. Only a version already accepted
+// by the current primary is eligible for replication.
+#[tauri::command]
+pub async fn cloud_replicas(
+    app: tauri::AppHandle,
+    local_storage: HashMap<String, String>,
+    primary_id: String,
+    target: Option<String>,
+) -> Result<Report, String> {
+    let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let dir = crate::data_dir(&app)?;
+    let items = load(&dir)?;
+    let (primary, replicas) = items.split_first().ok_or("请先配置主库")?;
+    let mut report = Report::default();
+    if primary.id != primary_id || (target.is_none() && !primary.enabled) {
+        return Ok(report);
+    }
+    if target
+        .as_ref()
+        .is_some_and(|id| !replicas.iter().any(|i| &i.id == id))
+    {
+        return Err("从库已变化，请重试".into());
+    }
+    let time = crate::collection_clock(&crate::database(&app)?)?;
+    if primary.synced_ms != Some(time) {
+        if target.is_some() {
+            return Err("本机有尚未同步到主库的修改，请先点「同步全部」".into());
+        }
+        report.pending = true;
+        return Ok(report);
+    }
+    let request = target
+        .as_deref()
+        .map_or(BackupRequest::Due, BackupRequest::One);
+    backup_replicas(
+        &app,
+        &dir,
+        &local_storage,
+        replicas,
+        time,
+        request,
+        primary.enabled,
+        &mut report,
+    )
+    .await?;
+    report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
+    Ok(report)
+}
+
 #[derive(Default, Serialize)]
 pub struct Report {
     messages: Vec<String>,
     synced: Option<i64>,
     pending: bool,
     restored: bool,
+    next_replica_ms: Option<i64>,
     conflict: Option<Conflict>,
     conflict_reason: Option<String>,
 }
@@ -446,25 +630,28 @@ pub async fn cloud_sync(
         record_sync(&dir, primary, time).await?;
         report.synced = Some(time);
         report.restored = time != started;
-        for item in replicas.iter().filter(|i| !automatic || i.enabled) {
-            if startup {
-                report.pending |= item.synced_ms != Some(time);
-                continue;
-            }
-            let msg = match sync(&app, item, &local_storage, &mut SyncPlan::replica(time)).await {
-                Ok((msg, Some(t))) => {
-                    record_sync(&dir, item, t).await?;
-                    msg
-                }
-                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
-                Err(e) if e == LOCAL_CHANGED => {
-                    report.pending = true;
-                    break;
-                }
-                Err(e) => format!("备份失败：{e}"),
-            };
-            report.messages.push(format!("{}：{msg}", item.name));
+        if let Ok(db) = crate::database(&app) {
+            // Maintenance never changes the outcome of a completed transfer.
+            let _ = crate::sync_journal::prune(&db, &primary.id, time);
         }
+        crate::sync_cleanup::local(&dir);
+        backup_replicas(
+            &app,
+            &dir,
+            &local_storage,
+            replicas,
+            time,
+            if !automatic {
+                BackupRequest::All
+            } else if startup {
+                BackupRequest::Startup
+            } else {
+                BackupRequest::Due
+            },
+            primary.enabled,
+            &mut report,
+        )
+        .await?;
         // The live database may have changed after the immutable snapshot was made.
         report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
     }
@@ -484,6 +671,37 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    #[test]
+    fn replicas_throttle_independently_and_manual_backup_ignores_schedules() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
+            {"id":"one","name":"a","enabled":true,"mode":"push","expires_at":0},
+            {"id":"two","name":"b","enabled":true,"mode":"push","expires_at":0}
+        ]))
+        .unwrap();
+        let now = 10 * HOUR;
+        assert!(!BackupRequest::Startup.runs(&items[0], 1, now));
+        assert!(BackupRequest::Due.runs(&items[0], 1, now));
+        items[0].backup.finish(now, false);
+        items[0].synced_ms = Some(1);
+        items[1].backup.finish(now, true);
+        assert!(!BackupRequest::Due.runs(&items[0], 2, now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, now + RETRY - 1));
+        assert!(BackupRequest::Due.runs(&items[1], 2, now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[0], 1, now + HOUR));
+        assert!(BackupRequest::Due.runs(&items[0], 2, now + HOUR));
+        assert!(BackupRequest::One("one").runs(&items[0], 1, now));
+        assert!(!BackupRequest::One("one").runs(&items[1], 1, now));
+        items[1].enabled = false;
+        assert!(!BackupRequest::Due.runs(&items[1], 2, now + HOUR));
+        assert!(BackupRequest::All.runs(&items[1], 2, now));
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &items).unwrap();
+        assert_eq!(
+            load(dir.path()).unwrap()[1].backup.retry_ms,
+            Some(now + RETRY)
+        );
+    }
+
     #[test]
     fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{

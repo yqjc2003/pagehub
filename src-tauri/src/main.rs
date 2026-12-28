@@ -7,6 +7,7 @@ mod assets;
 mod badges;
 mod identity;
 mod sync_journal;
+mod sync_cleanup;
 mod sync_delta;
 mod sync_batch;
 mod sync_merge;
@@ -2046,6 +2047,7 @@ fn main() {
             cloud::cloud_save,
             cloud::cloud_change,
             cloud::cloud_sync,
+            cloud::cloud_replicas,
             onedrive::auth::onedrive_client_id,
             onedrive::auth::onedrive_authorize,
             onedrive::auth::onedrive_cancel,

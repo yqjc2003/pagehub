@@ -1,3 +1,4 @@
+mod cleanup;
 use crate::{local_backup::snapshot_time, sync_decision::dated_archive_path};
 use serde::Serialize;
 use std::{sync::Mutex, time::Duration};
@@ -266,7 +267,8 @@ async fn rename_cloud_file_at(client: &reqwest::Client, token: &str, source: &st
 }
 
 async fn delete_cloud_file_at(client: &reqwest::Client, token: &str, path: &str, expected: &CloudFile, endpoint: &str) -> Result<(), String> {
-    if !path.starts_with("/apps/PageHub/pagehub.sync-previous-") || !path.ends_with(".tmp") {
+    if !path.strip_prefix("/apps/PageHub/").is_some_and(|name|
+        crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some()) {
         return Err("不允许删除此云端文件".into());
     }
     if find_cloud_file_at(client, token, path, endpoint).await?.as_ref() != Some(expected) {
@@ -330,7 +332,8 @@ async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnaps
             .map_err(|_|format!("增量发布失败，原同步记录保存在 {previous}"))?;
         return Err(error)
     }
-    delete_cloud_file_at(client,token,&previous,&saved,api).await
+    crate::sync_cleanup::sweep(delete_cloud_file_at(client,token,&previous,&saved,api)).await;
+    Ok(())
 }
 
 /// Upload to unique temporary names first, then publish the database and its
@@ -405,7 +408,7 @@ async fn publish_cloud_snapshot_at(
         if find_cloud_file_at(client, token, CLOUD_PATH, file_api).await?.as_ref() != Some(&published) || find_cloud_file_at(client, token, CLOCK_PATH, file_api).await?.as_ref() != Some(&published_clock) {
             return Err("发布后云端备份发生变化，请重新同步".into());
         }
-        Ok::<(), String>(())
+        Ok::<_, String>(SourceSnapshot{db:Some(published),clock:Some(published_clock),old_name:false})
     }.await;
 
     if let Err(error) = result {
@@ -418,7 +421,11 @@ async fn publish_cloud_snapshot_at(
         return Err(format!("同步失败：{error}；原有云端备份已恢复，请重试"));
     }
     if let (Some(path), Some(file)) = (old_clock_path.as_deref(), previous_clock.as_ref()) {
-        delete_cloud_file_at(client, token, path, file, file_api).await.map_err(|error| format!("数据库已同步，但旧时间临时文件未能清理：{error}"))?;
+        crate::sync_cleanup::sweep(delete_cloud_file_at(client,token,path,file,file_api)).await;
+    }
+    if app.is_some() && old_db.is_some() {
+        let confirmed=result?;
+        crate::sync_cleanup::sweep(cleanup::sweep(client,token,&crate::sync_delta::hash(bytes),&confirmed,file_api)).await;
     }
     Ok(())
 }
@@ -649,6 +656,11 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     if snapshot_time(&local)? != local_time {return Err(crate::sync_decision::LOCAL_CHANGED.into());}
                     upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
                 }
+                if !plan.automatic && mode!="pull" && metadata["version"]==2 {
+                    if let Some(hash)=remote_hash.as_deref() {
+                        crate::sync_cleanup::sweep(cleanup::sweep(&client,&token,hash,&source,FILE_API)).await;
+                    }
+                }
                 Ok(("本地与云端已是最新".into(),Some(local_time)))
             },
             Some(crate::sync_decision::SyncDecision::Upload) => {
@@ -826,7 +838,8 @@ mod cloud_publication_tests {
                     Some("delete") => {
                         assert!(cloud.files.contains_key(CLOUD_PATH) && cloud.files.contains_key(CLOCK_PATH));
                         let path = list[0].as_str().unwrap();
-                        assert!(path.contains("pagehub.sync-previous-") && path.ends_with(".tmp"));
+                        let name=path.strip_prefix("/apps/PageHub/").unwrap();
+                        assert!(crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some());
                         cloud.files.remove(path);
                         cloud.deleted_old_clock = true;
                         Json(serde_json::json!({"errno": 0}))
@@ -902,6 +915,36 @@ mod cloud_publication_tests {
             assert!(source_snapshot(&client, "test", &api).await.is_err());
             state.lock().unwrap().files.insert(CLOCK_PATH.into(), entry(4, b"clock"));
             assert!(!source_snapshot(&client, "test", &api).await.unwrap().old_name);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn sweeps_only_old_disposable_files_after_confirmed_pair(){
+        tauri::async_runtime::block_on(async{
+            let mut cloud=FakeCloud::default();
+            let current="1".repeat(64);
+            let live=format!("/apps/PageHub/pagehub.delta-{current}.json");
+            let old=format!("/apps/PageHub/pagehub.delta-{}.json","2".repeat(64));
+            let temp=format!("/apps/PageHub/pagehub-pending-{}.db",uuid::Uuid::new_v4().simple());
+            let archive="/apps/PageHub/pagehub_20241010_010203.db";
+            for (n,path) in [CLOUD_PATH,CLOCK_PATH,&live,&old,&temp,archive].into_iter().enumerate(){
+                let mut file=entry(n as u64+1,b"test");
+                file.file.server_mtime=if n<2 {1000}else{100};
+                cloud.files.insert(path.to_string(),file);
+            }
+            let state=Arc::new(Mutex::new(cloud));
+            let (api,_,server)=fake_server(state.clone()).await;
+            let client=reqwest::Client::new();
+            let source=source_snapshot(&client,"test",&api).await.unwrap();
+            let mut changed=source_snapshot(&client,"test",&api).await.unwrap();
+            changed.clock.as_mut().unwrap().fs_id+=10;
+            cleanup::sweep(&client,"test",&current,&changed,&api).await.unwrap();
+            assert_eq!(state.lock().unwrap().files.len(),6);
+            cleanup::sweep(&client,"test",&current,&source,&api).await.unwrap();
+            let cloud=state.lock().unwrap();
+            assert_eq!(cloud.files.len(),4);
+            for path in [CLOUD_PATH,CLOCK_PATH,&live,archive]{assert!(cloud.files.contains_key(path));}
             server.abort();
         });
     }

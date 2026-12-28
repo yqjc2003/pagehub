@@ -780,6 +780,7 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 #location-actions button:hover, .cloud-location button:hover, #reset-ai-prompt:hover { text-decoration: underline; text-underline-offset: 3px; }
 #location-actions button:last-child { color: #a74638; }
 .cloud-location { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 14px; border-top: 1px solid var(--rule); padding: 13px 0; }
+.location-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 .cloud-location b { padding: 2px 8px; background: var(--band); color: var(--ink-3); border-radius: 5px; font-size: 11px; font-weight: 500; }
 .cloud-location:first-child b { background: var(--lime-2); color: var(--lime-ink); }
 .cloud-location span { overflow-wrap: anywhere; font-weight: 600; }

@@ -42,7 +42,7 @@ pub struct Cut {
 impl Cut {
     pub fn capture(db: &Connection, location: &str, synced: Option<i64>) -> rusqlite::Result<Self> {
         db.query_row(
-            "SELECT device_id,updated_ms,base_sequence,coalesce((SELECT max(sequence) FROM journal.sync_changes),0),
+            "SELECT device_id,updated_ms,base_sequence,max(base_sequence,coalesce((SELECT max(sequence) FROM journal.sync_changes),0)),
                     c.sequence,c.snapshot_ms
              FROM journal.sync_device d CROSS JOIN main.sync_clock
              LEFT JOIN journal.sync_cursors c ON c.source_device=d.device_id AND c.location_id=?1

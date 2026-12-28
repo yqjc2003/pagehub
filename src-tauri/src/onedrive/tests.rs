@@ -104,6 +104,30 @@ async fn graph(
         remote.files.insert("assets".into(), vec![]);
         return Json(remote.item("assets")).into_response();
     }
+    if method == Method::GET && path == "/items/root/children" {
+        let rows: Vec<_> = remote
+            .files
+            .keys()
+            .map(|name| {
+                let mut row = remote.item(name);
+                row["name"] = json!(name);
+                row["lastModifiedDateTime"] = json!("2001-02-03T12:00:00Z");
+                row["file"] = json!({});
+                row
+            })
+            .collect();
+        return Json(json!({"value":rows})).into_response();
+    }
+    if method == Method::DELETE {
+        let name = path.strip_prefix("/items/root:/").unwrap();
+        assert!(crate::sync_cleanup::delta(name).is_some());
+        assert_eq!(
+            headers["if-match"].to_str().unwrap(),
+            remote.item(name)["eTag"]
+        );
+        remote.files.remove(name);
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if path == "/items/assets/children" {
         let values: Vec<_> = remote
             .files
@@ -740,6 +764,34 @@ fn automatic_batch_survives_failed_write_downloads_once_and_compacts() {
             clock["database_sha256"],
             crate::sync_delta::hash(&remote.files[DB])
         );
+        server.abort();
+    });
+}
+
+#[test]
+fn cleanup_checks_current_graph_version_and_skips_live_accelerator() {
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        let current = crate::sync_delta::hash(b"current");
+        let live = crate::sync_delta::name(&current).unwrap();
+        let old = crate::sync_delta::name(&"0".repeat(64)).unwrap();
+        {
+            let mut cloud = state.lock().unwrap();
+            for name in [DB, "pagehub_20241231_235959.db", &live, &old] {
+                cloud.files.insert(name.to_string(), b"current".to_vec());
+            }
+            let db = serde_json::from_value(cloud.item(DB)).unwrap();
+            cloud.files.insert(
+                CLOCK.to_owned(),
+                clock(&db, 123, b"current").to_string().into_bytes(),
+            );
+        }
+        drive.sweep(&"9".repeat(64)).await.unwrap();
+        assert_eq!(state.lock().unwrap().files.len(), 5);
+        drive.sweep(&current).await.unwrap();
+        let remote = state.lock().unwrap();
+        assert_eq!(remote.files.len(), 4);
+        assert!(!remote.files.contains_key(&old));
         server.abort();
     });
 }

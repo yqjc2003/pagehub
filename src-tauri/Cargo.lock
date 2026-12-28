@@ -3148,6 +3148,7 @@ dependencies = [
  "markup5ever_rcdom",
  "open",
  "pulldown-cmark",
+ "quick-xml 0.42.0",
  "reqwest 0.12.28",
  "rfd",
  "ring",

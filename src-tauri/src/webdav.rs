@@ -1,3 +1,4 @@
+mod cleanup;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tauri::Emitter;
@@ -258,8 +259,13 @@ async fn try_delta(client: &reqwest::Client, config: &Config, url: &url::Url,
 
 pub async fn sync(app:tauri::AppHandle,local_storage:&HashMap<String,String>,config:Config,plan:&mut crate::sync_decision::SyncPlan)->crate::cloud::Outcome{
     let mut restored=false;
-    let result=sync_location(&crate::data_dir(&app)?,config,plan,
+    let result=sync_location(&crate::data_dir(&app)?,config.clone(),plan,
         ||crate::database(&app), |path|{ restored=path.is_none(); crate::save_sync_backup(&app,local_storage,path) }).await;
+    if result.is_ok() {
+        if let Some(hash)=plan.checkpoint.as_deref() {
+            crate::sync_cleanup::sweep(cleanup::sweep(&config,hash)).await;
+        }
+    }
     if restored && result.is_ok() {let _=app.emit("collection-changed", ());}
     result
 }
@@ -287,7 +293,7 @@ pub(super) async fn sync_location(
             if batch.is_some() || (candidate && tag.is_some()) {
                 if bound(&client,&config,&url,value).await {
                     if candidate && tag.is_some() {
-                        let work=tempfile::tempdir_in(dir).map_err(|e|e.to_string())?;
+                        let work=crate::sync_cleanup::workdir(dir).map_err(|e|e.to_string())?;
                         let fast=work.path().join("fast.db");
                         crate::local_backup::snapshot(&observer,&fast)?;
                         if let Some(next)=crate::sync_batch::prepare(&observer,plan,&fast,value) {
@@ -381,6 +387,7 @@ pub(super) async fn sync_location(
                     if batch.is_none() {
                         let bytes=std::fs::read(&remote_path).map_err(|e|e.to_string())?;
                         publish_clock(&client,&config,&url,local_time,&bytes,etag.as_deref()).await?;
+                        if !plan.automatic {plan.checkpoint=Some(crate::sync_delta::hash(&bytes));}
                     }
                 }
                 Ok(("本地与 WebDAV 已是最新".into(),Some(local_time)))
@@ -415,6 +422,7 @@ pub(super) async fn sync_location(
                 if !response.status().is_success() { return Err(format!("上传 WebDAV 备份 PUT {} 失败：HTTP {}", url.path(), response.status())); }
                 let tag=response.headers().get(reqwest::header::ETAG).and_then(|v|v.to_str().ok());
                 publish_clock(&client,&config,&url,local_time,&bytes,tag).await?;
+                if remote_time.is_some(){plan.checkpoint=Some(crate::sync_delta::hash(&bytes));}
                 let mut message = "已同步到 WebDAV".to_owned();
                 if let Some((name,delta))=crate::sync_delta::outgoing(&observer,plan,&local_path,remote_time,&crate::sync_delta::hash(&bytes)) {
                     message.push_str(crate::sync_delta::publish(async {match url.join(&name) {
