@@ -43,6 +43,7 @@ pub struct Resolution {
 
 #[derive(Default)]
 pub struct SyncPlan {
+    pub replica_state: Option<String>,
     pub base_state: Option<String>,
     pub accepted: Option<String>,
     pub retry: Option<std::path::PathBuf>,
@@ -97,6 +98,9 @@ impl SyncPlan {
 
     pub fn upload_state(&mut self, path:&std::path::Path)->Result<String,String>{
         let state=crate::sync_pair::file_state(path)?;
+        if self.replica_state.as_ref().is_some_and(|expected| *expected!=state) {
+            return Err(LOCAL_CHANGED.into());
+        }
         self.accepted=Some(state.clone());
         Ok(state)
     }
@@ -150,8 +154,13 @@ impl SyncPlan {
             return Err(LOCAL_CHANGED.into());
         }
         let mut action = decide(local, remote, remote.is_some())?;
-        if self.mismatch && self.replica.is_some() {
-            return Err("从库版本内容不同，已停止覆盖，请检查从库".into());
+        if self.replica.is_some() && remote.is_some_and(|t| t<=local) {
+            // A clock from a different writer can be older than ours. A
+            // populated replica needs the exact last acknowledged version.
+            let known = self.base==remote && self.base_state.is_some() && self.base_state==self.accepted;
+            if self.mismatch || (remote!=Some(local) && !known) {
+                return Err("从库未经确认或已被其他设备修改，已停止覆盖。请先设为主库核对并合并数据".into());
+            }
         }
         // A first sync between two populated libraries has no common ancestor.
         // A replica, by contrast, is a one-way backup and never restores locally.
@@ -338,10 +347,15 @@ mod tests {
             plan.decision(21, Some(22), "bidirectional", false),
             Err(LOCAL_CHANGED.into())
         );
-        assert_eq!(
-            SyncPlan::replica(21).decision(21, Some(20), "push", false),
-            Ok(Some(SyncDecision::Upload))
-        );
+        let mut replica=SyncPlan::replica(21);
+        assert!(replica.decision(21, Some(20), "push", false).is_err());
+        replica.base=Some(20);
+        replica.base_state=Some("confirmed".into());
+        replica.accepted=Some("other".into());
+        assert!(replica.decision(21, Some(20), "push", false).is_err());
+        replica.accepted=replica.base_state.clone();
+        assert!(replica.decision(21, Some(19), "push", false).is_err());
+        assert_eq!(replica.decision(21, Some(20), "push", false),Ok(Some(SyncDecision::Upload)));
         assert_eq!(
             SyncPlan::replica(21).decision(21, Some(22), "push", false),
             Ok(None)

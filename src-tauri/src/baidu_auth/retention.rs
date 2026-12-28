@@ -15,16 +15,27 @@ pub(crate) async fn run(token: &str, job: &Job<'_>) -> Result<Preview, String> {
         .filter(|c| c.size <= 65536 && !source.old_name)
         .ok_or(INVALID)?;
     let bytes = download_cloud(&client, token, clock, None).await?;
-    retain_at(&client, token, FILE_API, &source, &bytes, job).await
+    let client = &client;
+    retain_at(
+        client,
+        token,
+        FILE_API,
+        &source,
+        &bytes,
+        job,
+        |file| async move { download_cloud(client, token, &file, None).await },
+    )
+    .await
 }
 
-pub(super) async fn retain_at(
+pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, String>> + Send>(
     client: &reqwest::Client,
     token: &str,
     api: &str,
     source: &SourceSnapshot,
     bytes: &[u8],
     job: &Job<'_>,
+    fetch: impl Fn(CloudFile) -> F + Send,
 ) -> Result<Preview, String> {
     let db = source.db.as_ref().ok_or(INVALID)?;
     let record = source.clock.as_ref().ok_or(INVALID)?;
@@ -100,13 +111,67 @@ pub(super) async fn retain_at(
         return Err(CHANGED.into());
     }
     let mut preview = job.plan(&clock, &format!("{source:?}"), entries)?;
+    if !preview.files.is_empty() {
+        if preview.retained.is_empty() {
+            return Err(INVALID.into());
+        }
+        crate::retention::verify_snapshot(fetch(db.clone()).await?, Some(&clock))?;
+        for name in &preview.retained {
+            let item = items.get(name).ok_or(CHANGED)?;
+            crate::retention::verify_snapshot(fetch(item.clone()).await?, None)
+                .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?;
+        }
+        for file in preview.files.iter().take(job.limit()) {
+            let item = items.get(&file.name).ok_or(CHANGED)?;
+            crate::retention::verify_snapshot(fetch(item.clone()).await?, None)
+                .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
+        }
+        for name in &preview.retained {
+            let path = format!("/apps/PageHub/{name}");
+            if find_cloud_file_at(client, token, &path, api)
+                .await?
+                .as_ref()
+                != items.get(name)
+            {
+                return Err(CHANGED.into());
+            }
+        }
+    }
     for file in preview.files.iter().take(job.limit()) {
         if &source_snapshot(client, token, api).await? != source {
             return Err(CHANGED.into());
         }
         let expected = items.get(&file.name).ok_or(CHANGED)?;
+        let anchor = preview.retained.first().ok_or(INVALID)?;
+        if find_cloud_file_at(client, token, &format!("/apps/PageHub/{anchor}"), api)
+            .await?
+            .as_ref()
+            != items.get(anchor)
+        {
+            return Err(CHANGED.into());
+        }
         let path = format!("/apps/PageHub/{}", file.name);
-        delete_verified_at(client, token, &path, expected, api).await?;
+        // Baidu deletes by path. Move to a fresh, non-reusable name and
+        // check the moved identity before ever sending a delete request.
+        let retired = format!(
+            "/apps/PageHub/pagehub.retiring-{}.tmp",
+            uuid::Uuid::new_v4().simple()
+        );
+        let moved = rename_cloud_file_at(client, token, &path, &retired, expected, api)
+            .await
+            .map_err(|e| format!("隔离快照未能确认，未删除，请检查 {retired}：{e}"))?;
+        if source_snapshot(client, token, api).await.as_ref() != Ok(source)
+            || moved.md5 != expected.md5
+        {
+            rename_cloud_file_at(client, token, &retired, &path, &moved, api)
+                .await
+                .map_err(|_| format!("快照已保留，未能恢复原文件名，请检查 {retired}"))?;
+            return Err(CHANGED.into());
+        }
+        if let Err(error) = delete_verified_at(client, token, &retired, &moved, api).await {
+            let _ = rename_cloud_file_at(client, token, &retired, &path, &moved, api).await;
+            return Err(format!("{error}，请检查 {path} 和 {retired}"));
+        }
         preview.deleted += 1;
     }
     Ok(preview)

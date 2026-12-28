@@ -168,6 +168,7 @@ async fn upload_bytes(app: Option<&tauri::AppHandle>, client: &reqwest::Client, 
 
 const CLOUD_PATH: &str = "/apps/PageHub/pagehub.db";
 const CLOCK_PATH: &str = "/apps/PageHub/pagehub.sync.json";
+const WRITER: &str = "/apps/PageHub/pagehub.writer.lock";
 const LEGACY_DB: &str = "/apps/CatchLinger/catchlinger.db";
 const LEGACY_CLOCK: &str = "/apps/CatchLinger/catchlinger.sync.json";
 const FILE_API: &str = "https://pan.baidu.com/rest/2.0/xpan/file";
@@ -278,10 +279,15 @@ async fn delete_cloud_file_at(client: &reqwest::Client, token: &str, path: &str,
     delete_verified_at(client,token,path,expected,endpoint).await
 }
 
-// Callers separately authorize disposable files and previewed dated snapshots.
+fn retiring(name:&str)->bool {
+    name.strip_prefix("pagehub.retiring-").and_then(|s|s.strip_suffix(".tmp"))
+        .is_some_and(|s|uuid::Uuid::parse_str(s).is_ok_and(|id|id.get_version_num()==4 && id.simple().to_string()==s))
+}
+
+// Never issue a path-based delete against a reusable archive name.
 async fn delete_verified_at(client:&reqwest::Client,token:&str,path:&str,expected:&CloudFile,endpoint:&str)->Result<(),String>{
     if !path.strip_prefix("/apps/PageHub/").is_some_and(|name|crate::sync_cleanup::baidu_temp(name) ||
-        crate::sync_cleanup::delta(name).is_some() || crate::retention::archive_name(name).is_some()) {
+        crate::sync_cleanup::delta(name).is_some() || retiring(name)) {
         return Err("不允许删除此云端文件".into())
     }
     if find_cloud_file_at(client, token, path, endpoint).await?.as_ref() != Some(expected) {
@@ -319,6 +325,33 @@ async fn restore_cloud_file_at(client: &reqwest::Client, token: &str, fixed: &st
     Ok(())
 }
 
+// A stale release must never delete a new writer by its fixed path. Move
+// the file out of the way and verify its identity before removing it.
+async fn release_writer(client:&reqwest::Client,token:&str,api:&str,owner:&CloudFile)->Result<(),String>{
+    let retired=format!("/apps/PageHub/pagehub.sync-pending-{}.tmp",uuid::Uuid::new_v4().simple());
+    let moved=rename_cloud_file_at(client,token,WRITER,&retired,owner,api).await?;
+    delete_cloud_file_at(client,token,&retired,&moved,api).await
+}
+
+async fn exclusive_publish<T>(client:&reqwest::Client,token:&str,api:&str,uploads:&str,
+    work:impl std::future::Future<Output=Result<T,String>>)->Result<T,String>{
+    use crate::sync_writer::{self,BUSY};
+    if let Some(old)=find_cloud_file_at(client,token,WRITER,api).await? {
+        if chrono::Utc::now().timestamp().saturating_sub(old.server_mtime)<1800 ||
+            old.size>128 || !sync_writer::expired(&download_cloud(client,token,&old,None).await?) {
+            return Err(BUSY.into())
+        }
+        release_writer(client,token,api,&old).await?;
+    }
+    let id=upload_bytes(None,client,token,WRITER,sync_writer::ticket().as_bytes(),None,api,uploads).await?;
+    let owner=find_cloud_file_at(client,token,WRITER,api).await?.ok_or(BUSY)?;
+    if owner.fs_id!=id {return Err(BUSY.into())}
+    let result=tokio::time::timeout(sync_writer::WINDOW,work).await.map_err(|_|"百度网盘发布超时，请稍后重试")?;
+    if find_cloud_file_at(client,token,WRITER,api).await?.as_ref()!=Some(&owner){return Err(BUSY.into())}
+    let _=release_writer(client,token,api,&owner).await;
+    result
+}
+
 // Only swap the bounded clock after all image uploads have finished.
 // A failed rename must put the old clock back without touching pagehub.db.
 async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnapshot,bytes:&[u8],api:&str,uploads:&str)->Result<(),String> {
@@ -327,6 +360,7 @@ async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnaps
     let previous=format!("/apps/PageHub/pagehub.sync-previous-{suffix}.tmp");
     let old=source.clock.as_ref().ok_or("缺少同步记录")?;
     let id=upload_bytes(None,client,token,&pending,bytes,None,api,uploads).await?;
+    exclusive_publish(client,token,api,uploads,async {
     let staged=find_cloud_file_at(client,token,&pending,api).await?.ok_or("增量暂存失败")?;
     if staged.fs_id!=id || staged.size!=bytes.len() as u64 || &source_snapshot(client,token,api).await?!=source {
         return Err("增量上传期间云端版本已变化".into())
@@ -347,6 +381,7 @@ async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnaps
     }
     crate::sync_cleanup::sweep(delete_cloud_file_at(client,token,&previous,&saved,api)).await;
     Ok(())
+    }).await
 }
 
 /// Upload to unique temporary names first, then publish the database and its
@@ -402,6 +437,7 @@ async fn publish_cloud_snapshot_at(
     let staged = find_cloud_file_at(client, token, &pending_db, file_api).await?.ok_or("找不到刚上传的临时数据库")?;
     if staged.fs_id != pending_db_id || staged.size != bytes.len() as u64 { return Err("临时数据库校验失败，原有备份未更改".into()); }
 
+    exclusive_publish(client,token,file_api,upload_api,async {
     let mut pending_clock_id: Option<u64> = None;
     let mut previous_clock: Option<CloudFile> = None;
     let result = async {
@@ -451,6 +487,7 @@ async fn publish_cloud_snapshot_at(
         crate::sync_cleanup::sweep(cleanup::sweep(client,token,&crate::sync_delta::hash(bytes),&confirmed,file_api)).await;
     }
     Ok(())
+    }).await
 }
 
 async fn download_cloud(client: &reqwest::Client, token: &str, file: &CloudFile, progress: Option<&tauri::AppHandle>) -> Result<Vec<u8>, String> {
@@ -858,9 +895,9 @@ mod cloud_publication_tests {
                         assert!(cloud.files.contains_key(CLOUD_PATH) && cloud.files.contains_key(CLOCK_PATH));
                         let path = list[0].as_str().unwrap();
                         let name=path.strip_prefix("/apps/PageHub/").unwrap();
-                        assert!(crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some() || crate::retention::archive_name(name).is_some());
+                        assert!(crate::sync_cleanup::baidu_temp(name) || crate::sync_cleanup::delta(name).is_some() || retiring(name));
                         cloud.files.remove(path);
-                        cloud.deleted_old_clock = true;
+                        cloud.deleted_old_clock |= name.starts_with("pagehub.sync-previous-");
                         Json(serde_json::json!({"errno": 0}))
                     }
                     _ => panic!("unexpected file manager operation"),
@@ -943,12 +980,13 @@ mod cloud_publication_tests {
         use crate::retention::{Action,Job,Policy};
         tauri::async_runtime::block_on(async{
             let mut cloud=FakeCloud::default();
-            let clock=serde_json::json!({"version":2,"database_sha256":"1".repeat(64),"updated_ms":1735689600000i64,
-                "database_fs_id":1,"database_size":4096}).to_string();
-            cloud.files.insert(CLOUD_PATH.into(),entry(1,&[1;4096]));
+            let data=crate::retention::fixture();
+            let clock=serde_json::json!({"version":2,"database_sha256":crate::sync_delta::hash(&data),"updated_ms":1735689600000i64,
+                "database_fs_id":1,"database_size":data.len()}).to_string();
+            cloud.files.insert(CLOUD_PATH.into(),entry(1,&data));
             cloud.files.insert(CLOCK_PATH.into(),entry(2,clock.as_bytes()));
             for i in 1..=6 {
-                cloud.files.insert(format!("/apps/PageHub/pagehub_20190101_00000{i}.db"),entry(10+i,&[1;4096]));
+                cloud.files.insert(format!("/apps/PageHub/pagehub_20190101_00000{i}.db"),entry(10+i,&data));
             }
             let failed="/apps/PageHub/pagehub_20190101_000000_未完成_505aea6e.db";
             cloud.files.insert(failed.into(),entry(20,&[1;4096]));
@@ -957,11 +995,12 @@ mod cloud_publication_tests {
             let client=reqwest::Client::new();
             let source=source_snapshot(&client,"test",&api).await.unwrap();
             let job=Job{location:"baidu",policy:Policy::default(),action:Action::Preview};
-            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job).await;
+            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job,
+                |file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".into()))).await;
             let first=run(&job).await.unwrap();
             assert_eq!(first.files.len(),1);
             let path=format!("/apps/PageHub/{}",first.files[0].name);
-            state.lock().unwrap().files.insert(path.clone(),entry(22,&[2;4096]));
+            state.lock().unwrap().files.insert(path.clone(),entry(22,&data));
             assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.is_err());
             assert_eq!(state.lock().unwrap().files.len(),9);
             let second=run(&job).await.unwrap();
@@ -999,6 +1038,24 @@ mod cloud_publication_tests {
             let cloud=state.lock().unwrap();
             assert_eq!(cloud.files.len(),4);
             for path in [CLOUD_PATH,CLOCK_PATH,&live,archive]{assert!(cloud.files.contains_key(path));}
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn active_baidu_writer_prevents_another_publication() {
+        tauri::async_runtime::block_on(async {
+            let mut cloud=FakeCloud::default();
+            let mut lock=entry(42,crate::sync_writer::ticket().as_bytes());
+            lock.file.server_mtime=chrono::Utc::now().timestamp();
+            cloud.files.insert(WRITER.into(),lock);
+            let state=Arc::new(Mutex::new(cloud));
+            let (api,uploads,server)=fake_server(state.clone()).await;
+            let result=exclusive_publish(&reqwest::Client::new(),"test",&api,&uploads,async {
+                panic!("must not enter an active writer's critical section")
+            }).await;
+            assert_eq!(result,Err::<(),_>(crate::sync_writer::BUSY.to_owned()));
+            assert_eq!(state.lock().unwrap().files[WRITER].file.fs_id,42);
             server.abort();
         });
     }

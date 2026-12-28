@@ -83,8 +83,29 @@ impl Drive {
         self.check(DB, Some(&db)).await?;
         self.check(CLOCK, Some(&record)).await?;
         let mut preview = job.plan(&clock, &format!("{db:?}{record:?}"), entries)?;
+        if !preview.files.is_empty() {
+            if preview.retained.is_empty() {
+                return Err(INVALID.into());
+            }
+            crate::retention::verify_snapshot(self.download(&db, MAX_DB).await?, Some(&clock))?;
+            for name in &preview.retained {
+                let item = items.get(name).ok_or(CHANGED)?;
+                crate::retention::verify_snapshot(self.download(item, MAX_DB).await?, None)
+                    .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?;
+            }
+            for file in preview.files.iter().take(job.limit()) {
+                let item = items.get(&file.name).ok_or(CHANGED)?;
+                crate::retention::verify_snapshot(self.download(item, MAX_DB).await?, None)
+                    .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
+            }
+            for name in &preview.retained {
+                self.check(name, items.get(name)).await?;
+            }
+        }
         for file in preview.files.iter().take(job.limit()) {
             let item = items.get(&file.name).ok_or(CHANGED)?;
+            let anchor = preview.retained.first().ok_or(INVALID)?;
+            self.check(anchor, items.get(anchor)).await?;
             self.check(DB, Some(&db)).await?;
             self.check(CLOCK, Some(&record)).await?;
             self.check(&file.name, Some(item)).await?;

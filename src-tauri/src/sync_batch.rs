@@ -102,6 +102,7 @@ impl Batch {
     pub fn seal(record: &Value, next_hash: &str) -> Value {
         let mut copy = record.clone();
         copy["checkpoint_pending"] = json!(next_hash);
+        copy["checkpoint_writer"] = json!(crate::sync_writer::ticket());
         if copy["version"] == 3 {
             copy["batch_sha256"] = json!(checksum(&copy));
         }

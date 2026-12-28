@@ -44,6 +44,52 @@ fn titles(db: &Connection) -> String {
 }
 
 #[test]
+fn parallel_webdav_edits_only_acknowledge_one_writer() {
+    tauri::async_runtime::block_on(async {
+        let (files, config, server) = fixture().await;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = seed(a.path(), "start", 100);
+        sync(a.path(), &config, &mut SyncPlan::default())
+            .await
+            .unwrap();
+        sync(b.path(), &config, &mut SyncPlan::default())
+            .await
+            .unwrap();
+        let second = open(b.path());
+        accept(&first, a.path());
+        accept(&second, b.path());
+        first
+            .execute_batch("UPDATE items SET title='left'")
+            .unwrap();
+        second
+            .execute_batch("UPDATE items SET title='right'")
+            .unwrap();
+        let mut left = automatic(&first, a.path(), 100);
+        let mut right = automatic(&second, b.path(), 100);
+        let (x, y) = futures_util::future::join(
+            sync(a.path(), &config, &mut left),
+            sync(b.path(), &config, &mut right),
+        )
+        .await;
+        let won = |r: Outcome| matches!(r, Ok((_, Some(_))));
+        let winner = won(x);
+        assert_ne!(winner, won(y));
+        let record: serde_json::Value =
+            serde_json::from_slice(&files.lock().unwrap()[CLOCK]).unwrap();
+        assert_eq!(
+            crate::sync_pair::state(&record),
+            if winner {
+                left.accepted.as_deref()
+            } else {
+                right.accepted.as_deref()
+            }
+        );
+        server.abort();
+    });
+}
+
+#[test]
 fn replaced_checkpoint_at_the_base_time_blocks_delta_and_full_upload() {
     tauri::async_runtime::block_on(async {
         let (files, config, server) = fixture().await;

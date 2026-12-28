@@ -210,6 +210,9 @@ async fn replace_record(client:&reqwest::Client,config:&Config,url:&url::Url,tag
         .basic_auth(&config.username,Some(&config.password))
         .header(reqwest::header::IF_MATCH,tag).json(next).send().await.map_err(network_error)?;
     if !put.status().is_success(){return Err(status_error(put.status()))}
+    if read_record(client,config,url).await?.as_ref().map(|r|&r.0)!=Some(next) {
+        return Err(crate::sync_writer::BUSY.into())
+    }
     Ok(())
 }
 
@@ -295,6 +298,7 @@ pub(super) async fn sync_location(
                             upload_images(dir,&client,&config,&fast).await?;
                             if !bound(&client,&config,&url,value).await {return Err("云端数据库已变化，请重试".into())}
                             replace_record(&client,&config,&url,tag.as_deref().unwrap(),&next).await?;
+                            if !bound(&client,&config,&url,value).await {return Err("发布期间云端数据库发生变化，请重新同步".into())}
                             return Ok(("已增量上传到 WebDAV".into(),Some(local_time)));
                         }
                     }
@@ -367,6 +371,11 @@ pub(super) async fn sync_location(
             } else { None };
             (source,etag,remote_time)
         };
+        if repaired.is_none() && record.as_ref().is_some_and(|(v,_)|
+            v.get("checkpoint_pending").is_some() && v["checkpoint_writer"].as_str()
+                .is_some_and(|t| !crate::sync_writer::expired(t.as_bytes()))) {
+            return Err(crate::sync_writer::BUSY.into())
+        }
         if let Some(active)=&batch {
             if remote_time!=Some(active.time){return Err(crate::sync_batch::INVALID.into())}
             plan.staged_hash=Some(active.head.clone());
@@ -435,6 +444,9 @@ pub(super) async fn sync_location(
                     if !response.status().is_success(){return Err(status_error(response.status()))}
                     initial
                 };
+                if read_record(&client,&config,&url).await?.as_ref().map(|r|&r.0)!=Some(&reserved) {
+                    return Err(crate::sync_writer::BUSY.into())
+                }
                 request = match etag.filter(|_| !old_name) { Some(tag) => request.header(reqwest::header::IF_MATCH, tag), None => request.header(reqwest::header::IF_NONE_MATCH, "*") };
                 let response = request.body(bytes.clone()).send().await.map_err(|_| "上传 WebDAV 备份失败")?;
                 if !response.status().is_success() { return Err(format!("上传 WebDAV 备份 PUT {} 失败：HTTP {}", url.path(), response.status())); }

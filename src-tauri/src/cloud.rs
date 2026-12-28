@@ -561,6 +561,7 @@ async fn backup_replicas(
     storage: &HashMap<String, String>,
     replicas: &[Location],
     time: i64,
+    state: Option<&str>,
     request: BackupRequest<'_>,
     enabled: bool,
     report: &mut Report,
@@ -573,6 +574,7 @@ async fn backup_replicas(
                 break;
             }
             let mut plan = SyncPlan::replica(time);
+            plan.replica_state = state.map(str::to_owned);
             plan.base = item.synced_ms;
             plan.automatic = matches!(request, BackupRequest::Due);
             let result = sync(app, &item, storage, &mut plan).await;
@@ -645,6 +647,12 @@ pub async fn cloud_replicas(
         report.pending = true;
         return Ok(report);
     }
+    if let Some(expected) = primary.synced_state.as_ref() {
+        let db = crate::database(&app)?;
+        if crate::sync_delta::fingerprint(&db).map_err(|e| e.to_string())? != *expected {
+            return Err("本机内容与主库上次确认的版本不一致，请先同步主库".into());
+        }
+    }
     let request = target
         .as_deref()
         .map_or(BackupRequest::Due, BackupRequest::One);
@@ -654,6 +662,7 @@ pub async fn cloud_replicas(
         &local_storage,
         replicas,
         time,
+        primary.synced_state.as_deref(),
         request,
         primary.enabled,
         &mut report,
@@ -755,13 +764,14 @@ pub async fn cloud_sync(
         }
     }
     if let Some(time) = time {
-        record_sync(&dir, primary, Some(time), plan.accepted).await?;
+        record_sync(&dir, primary, Some(time), plan.accepted.clone()).await?;
         if let Some(path) = plan.retry.as_deref() {
             crate::sync_merge::finish(&crate::database(&app)?, &primary.id, path)?;
         }
         report.synced = Some(time);
         // A conflict can replace the entire library without changing its clock.
-        report.restored = time != started || plan.resolution.as_ref().is_some_and(|r| !r.keep_local);
+        report.restored =
+            time != started || plan.resolution.as_ref().is_some_and(|r| !r.keep_local);
         if let Ok(db) = crate::database(&app) {
             // Maintenance never changes the outcome of a completed transfer.
             let _ = crate::sync_journal::prune(&db, &primary.id, time);
@@ -773,6 +783,7 @@ pub async fn cloud_sync(
             &local_storage,
             replicas,
             time,
+            plan.accepted.as_deref(),
             if !automatic {
                 BackupRequest::All
             } else if startup {
@@ -932,16 +943,27 @@ mod tests {
         State(state): State<Files>,
         method: Method,
         uri: Uri,
+        headers: axum::http::HeaderMap,
         body: Bytes,
     ) -> axum::response::Response {
         let mut files = state.lock().unwrap();
+        let tag = |data: &Bytes| format!("\"{}\"", crate::sync_delta::hash(data));
         match method {
             Method::PUT => {
+                let current = files.get(uri.path()).map(tag);
+                if headers
+                    .get("if-match")
+                    .is_some_and(|h| h.to_str().ok() != current.as_deref())
+                    || (headers.contains_key("if-none-match") && current.is_some())
+                {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                let etag = tag(&body);
                 files.insert(uri.path().into(), body);
-                (StatusCode::CREATED, [("etag", r#""v1""#)]).into_response()
+                (StatusCode::CREATED, [("etag", etag)]).into_response()
             }
             Method::GET | Method::HEAD => match files.get(uri.path()) {
-                Some(data) => ([("etag", r#""v1""#)], data.clone()).into_response(),
+                Some(data) => ([("etag", tag(data))], data.clone()).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             },
             _ => StatusCode::OK.into_response(),

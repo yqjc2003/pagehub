@@ -14,6 +14,7 @@ mod sync_batch;
 mod sync_merge;
 mod sync_restore;
 mod sync_pair;
+mod sync_writer;
 mod image_archive;
 mod image_store;
 mod local_backup;

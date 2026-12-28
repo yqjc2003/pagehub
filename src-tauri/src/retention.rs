@@ -57,6 +57,8 @@ pub struct File {
 #[derive(Serialize)]
 pub struct Preview {
     kept: usize,
+    #[serde(skip)]
+    pub retained: Vec<String>,
     pub files: Vec<File>,
     pub token: String,
     pub deleted: usize,
@@ -146,6 +148,7 @@ impl Job<'_> {
             .ok_or(INVALID)?;
         if !matches!(clock["version"].as_u64(), Some(2 | 3))
             || clock.get("checkpoint_pending").is_some()
+            || clock.get("initializing").is_some()
         {
             return Err(INVALID.into());
         }
@@ -199,6 +202,7 @@ impl Job<'_> {
         files.retain(|f| !keep.contains(&f.name));
         Ok(Preview {
             kept: keep.len(),
+            retained: keep.into_iter().collect(),
             files,
             token,
             deleted: 0,
@@ -214,6 +218,50 @@ impl Job<'_> {
     }
 }
 
+// Exercise the same offline restore path as a manual recovery. Nothing is
+// opened in the user's library, including embedded legacy image extraction.
+pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<(), String> {
+    let work = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let path = work.path().join("source.db");
+    if let Some(record) = clock {
+        if record["database_size"] != data.len()
+            || record["database_sha256"] != crate::sync_delta::hash(&data)
+        {
+            return Err(INVALID.into());
+        }
+    }
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    crate::local_backup::snapshot_time(&path)?;
+    if let Some(record) = clock {
+        if let Some(batch) = crate::sync_pair::parse(record)? {
+            batch.from_checkpoint(&path)?;
+        }
+        if record["updated_ms"] != crate::local_backup::snapshot_time(&path)? {
+            return Err(INVALID.into());
+        }
+        crate::sync_pair::verified_state(record, &path)?;
+    }
+    let (db, _) =
+        crate::local_backup::restore_database(&path, work.path(), &work.path().join("trial.db"))?;
+    let orphan:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM reader_notes n WHERE NOT EXISTS(SELECT 1 FROM items WHERE id=n.item_id))
+        OR EXISTS(SELECT 1 FROM image_refs r WHERE NOT EXISTS(SELECT 1 FROM items WHERE id=r.item_id))",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if orphan {
+        return Err("批注或图片引用缺少所属文章".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn fixture() -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    crate::initialize_database(&db).unwrap();
+    db.execute_batch("INSERT INTO items(title) VALUES('retained'); UPDATE sync_clock SET updated_ms=1735689600000").unwrap();
+    drop(db);
+    std::fs::read(path).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +271,16 @@ mod tests {
             name: format!("pagehub_{name}.db"),
             size: 4096,
         }
+    }
+
+    #[test]
+    fn recovery_trial_rejects_corrupt_content_and_mismatched_checkpoint() {
+        let data = fixture();
+        let mut record = serde_json::json!({"version":2,"updated_ms":1735689600000i64,"database_size":data.len(),"database_sha256":crate::sync_delta::hash(&data)});
+        verify_snapshot(data.clone(), Some(&record)).unwrap();
+        record["updated_ms"] = 0.into();
+        assert!(verify_snapshot(data.clone(), Some(&record)).is_err());
+        assert!(verify_snapshot(vec![0; data.len()], None).is_err());
     }
 
     #[test]

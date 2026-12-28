@@ -77,6 +77,13 @@ async fn graph(
         .strip_prefix("/items/root:/")
         .and_then(|s| s.strip_suffix(":/content"))
     {
+        if name == WRITER {
+            if remote.files.contains_key(name) {
+                return StatusCode::CONFLICT.into_response();
+            }
+            remote.files.insert(name.into(), body.to_vec());
+            return Json(remote.item(name)).into_response();
+        }
         assert!(name.starts_with("pagehub_"));
         assert_eq!(method, Method::PUT);
         assert_eq!(uri.query(), Some("@microsoft.graph.conflictBehavior=fail"));
@@ -121,7 +128,8 @@ async fn graph(
     if method == Method::DELETE {
         let name = path.strip_prefix("/items/root:/").unwrap();
         assert!(
-            crate::sync_cleanup::delta(name).is_some()
+            name == WRITER
+                || crate::sync_cleanup::delta(name).is_some()
                 || crate::retention::archive_name(name).is_some()
         );
         assert_eq!(
@@ -448,7 +456,13 @@ fn graph_backup_repair_restore_and_conflicts() {
             (remote.files[DB].clone(), remote.files[CLOCK].clone())
         };
         // Replicas also have to archive before an overwrite.
-        assert!(sync("push", SyncPlan::replica(200))
+        let replica = || SyncPlan {
+            base: Some(100),
+            base_state: crate::sync_pair::state(&serde_json::from_slice(&old_clock).unwrap())
+                .map(str::to_owned),
+            ..SyncPlan::replica(200)
+        };
+        assert!(sync("push", replica())
             .await
             .unwrap_err()
             .contains("历史备份失败"));
@@ -478,10 +492,7 @@ fn graph_backup_repair_restore_and_conflicts() {
             assert_eq!(remote.files[DB], old_db);
             remote.conflict = false;
         }
-        assert_eq!(
-            sync("push", SyncPlan::replica(200)).await.unwrap().1,
-            Some(200)
-        );
+        assert_eq!(sync("push", replica()).await.unwrap().1, Some(200));
         {
             let remote = state.lock().unwrap();
             assert_eq!(remote.files[&collision], b"another snapshot");
@@ -887,13 +898,14 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
             .collect();
         {
             let mut cloud = state.lock().unwrap();
+            let data = crate::retention::fixture();
             for name in names.iter() {
-                cloud.files.insert(name.clone(), vec![1; 4096]);
+                cloud.files.insert(name.clone(), data.clone());
             }
             cloud
                 .files
                 .insert("pagehub_20200101_000000_copy.db".into(), vec![1; 4096]);
-            cloud.files.insert(DB.into(), vec![1; 4096]);
+            cloud.files.insert(DB.into(), data);
             let db = serde_json::from_value(cloud.item(DB)).unwrap();
             let value = clock(&db, 1735689600000, &cloud.files[DB]);
             cloud
@@ -901,6 +913,21 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
                 .insert(CLOCK.into(), value.to_string().into_bytes());
         }
         let first = drive.retain_archives(&job).await.unwrap();
+        {
+            let mut cloud = state.lock().unwrap();
+            cloud.files.get_mut(&names[5]).unwrap()[0] ^= 1;
+        }
+        assert!(drive
+            .retain_archives(&job)
+            .await
+            .err()
+            .unwrap()
+            .contains("无法还原"));
+        {
+            let mut cloud = state.lock().unwrap();
+            assert_eq!(cloud.files.len(), 9);
+            cloud.files.get_mut(&names[5]).unwrap()[0] ^= 1;
+        }
         assert_eq!(first.deleted, 0);
         assert_eq!(first.files.len(), 1);
         assert_eq!(first.files[0].name, names[0]);
@@ -908,7 +935,7 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
             .lock()
             .unwrap()
             .files
-            .insert(names[0].clone(), vec![2; 4096]);
+            .insert(names[0].clone(), crate::retention::fixture());
         let stale = Job {
             action: Action::Confirm(&first.token),
             ..job
@@ -929,11 +956,39 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
 }
 
 #[test]
+fn competing_writers_cannot_both_commit_the_same_clock() {
+    tauri::async_runtime::block_on(async {
+        let (drive, state, server) = fake_drive().await;
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert(CLOCK.into(), b"before".to_vec());
+        let old = drive.metadata(CLOCK).await.unwrap();
+        let attempt = async |data: Bytes| {
+            drive
+                .publish(None, old.as_ref(), drive.upload(CLOCK, data, old.as_ref()))
+                .await
+        };
+        let (a, b) = futures_util::future::join(
+            attempt(Bytes::from_static(b"a")),
+            attempt(Bytes::from_static(b"b")),
+        )
+        .await;
+        assert_ne!(a.is_ok(), b.is_ok());
+        let cloud = state.lock().unwrap();
+        assert_eq!(cloud.files[CLOCK], if a.is_ok() { b"a" } else { b"b" });
+        assert!(!cloud.files.contains_key(WRITER));
+        server.abort();
+    });
+}
+
+#[test]
 fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
     use crate::retention::{Action, Job, Policy};
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
-        let data = vec![1; 4096];
+        let data = crate::retention::fixture();
         {
             let mut remote = state.lock().unwrap();
             for n in 1..=20 {
