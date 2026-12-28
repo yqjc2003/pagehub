@@ -5,6 +5,12 @@ mod ai_diagnostics;
 mod ai_context;
 mod assets;
 mod badges;
+mod identity;
+mod sync_journal;
+mod sync_cleanup;
+mod sync_delta;
+mod sync_batch;
+mod sync_merge;
 mod image_archive;
 mod image_store;
 mod local_backup;
@@ -43,7 +49,7 @@ static DATA_MIGRATION: Mutex<()> = Mutex::new(());
 struct Item {
     #[serde(skip_serializing_if = "Option::is_none")]
     inspiration: Option<Inspiration>,
-    id: i64,
+    id: String,
     url: String,
     title: String,
     summary: String,
@@ -228,11 +234,19 @@ fn database(app: &tauri::AppHandle) -> Result<Connection, String> {
     conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
     let had_sync_clock: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_clock')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if identity::needs_upgrade(&conn).map_err(|e| e.to_string())? {
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).map_err(|e| e.to_string())?;
+        let backup = backups.join(format!("pre-uuid-{}.sqlite3", uuid::Uuid::new_v4()));
+        conn.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()])
+            .map_err(|e| format!("无法备份旧版资料库，已取消升级：{e}"))?;
+    }
     initialize_database(&conn)?;
     image_store::migrate(&conn, &dir)?;
     if !had_sync_clock && prior_modified > 0 {
         conn.execute("UPDATE sync_clock SET updated_ms=?1 WHERE id=1 AND EXISTS(SELECT 1 FROM items)", [prior_modified]).map_err(|e| e.to_string())?;
     }
+    sync_journal::attach(&conn, &dir).map_err(|e| format!("本地变更记录初始化失败：{e}"))?;
     Ok(conn)
 }
 
@@ -245,17 +259,27 @@ fn watch_database_changes(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let mut connection: Option<Connection> = None;
         let mut previous = None;
+        let mut clock = None;
         loop {
             if connection.is_none() {
                 connection = database(&app).ok();
-                if let Some(conn) = connection.as_ref() { let _ = write_local_sync_clock(&app, conn); }
+                if let Some(conn) = connection.as_ref() {
+                    clock = collection_clock(conn).ok();
+                    let _ = write_local_sync_clock(&app, conn);
+                }
                 previous = None;
             }
             if let Some(conn) = connection.as_ref() {
                 match database_version(conn) {
                     Ok(version) => {
-                        if previous.is_some_and(|last| last != version) {
-                            let _ = write_local_sync_clock(&app, conn);
+                        if previous != Some(version) {
+                            if let Ok(updated) = collection_clock(conn) {
+                                if clock != Some(updated) {
+                                    clock = Some(updated);
+                                    let _ = write_local_sync_clock(&app, conn);
+                                    let _ = app.emit("sync-clock-changed", updated);
+                                }
+                            }
                             let _ = app.emit("collection-changed", ());
                         }
                         previous = Some(version);
@@ -271,16 +295,9 @@ fn watch_database_changes(app: tauri::AppHandle) {
 }
 
 fn initialize_database(conn: &Connection) -> Result<(), String> {
+    identity::initialize_tables(conn).map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS items (
-            id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS reader_notes (
-            id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL,
-            body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        );
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS custom_tags (
             name TEXT PRIMARY KEY COLLATE NOCASE
         );
@@ -367,27 +384,13 @@ fn initialize_database(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    // 旧数据库的 url 不允许 NULL；手写文章没有外部地址，需要一次性迁移。
-    let url_not_null: bool = conn
-        .query_row(
-            "SELECT \"notnull\" FROM pragma_table_info('items') WHERE name = 'url'",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(|e| e.to_string())?;
-    if url_not_null {
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        tx.execute_batch("CREATE TABLE items_migrated (id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, summary TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', body TEXT NOT NULL DEFAULT '', source_note TEXT NOT NULL DEFAULT '', liked INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, content_type TEXT NOT NULL DEFAULT '');
-            INSERT INTO items_migrated (id,url,title,created_at,summary,tags,body,source_note,liked,archived,content_type) SELECT id,url,title,created_at,summary,tags,body,source_note,liked,archived,content_type FROM items;
-            DROP TABLE items; ALTER TABLE items_migrated RENAME TO items;").map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-    }
+    identity::migrate(conn).map_err(|e| format!("升级资料库 UUID 失败：{e}"))?;
     let missing = {
         let mut stmt = conn
             .prepare("SELECT id, url FROM items WHERE content_type = '' AND url IS NOT NULL")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
@@ -402,6 +405,7 @@ fn initialize_database(conn: &Connection) -> Result<(), String> {
     if !note_columns.iter().any(|column| column == "tags") {
         conn.execute("UPDATE reader_notes SET tags = COALESCE((SELECT tags FROM items WHERE items.id = reader_notes.item_id), '[]')", []).map_err(|e| e.to_string())?;
     }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS items_created_at_idx ON items(created_at DESC,id DESC);").map_err(|e| e.to_string())?;
     initialize_sync_clock(conn)?;
     search::initialize_revisions(conn).map_err(|e| e.to_string())?;
     Ok(())
@@ -418,16 +422,13 @@ fn initialize_sync_clock(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn mark_collection_read(app: tauri::AppHandle) -> Result<(), String> {
-    let conn = database(&app)?;
-    conn.execute("UPDATE sync_clock SET updated_ms=max(updated_ms + 1, CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)) WHERE id=1", []).map_err(|e| e.to_string())?;
-    write_local_sync_clock(&app, &conn)?;
-    Ok(())
+fn collection_clock(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0))
+        .map_err(|e| e.to_string())
 }
 
 fn write_local_sync_clock(app: &tauri::AppHandle, conn: &Connection) -> Result<(), String> {
-    let updated_ms: i64 = conn.query_row("SELECT updated_ms FROM sync_clock WHERE id=1", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let updated_ms = collection_clock(conn)?;
     let text = serde_json::json!({"updated_ms": updated_ms}).to_string();
     std::fs::write(data_dir(app)?.join("collection-updated.json"), text).map_err(|e| e.to_string())
 }
@@ -720,7 +721,7 @@ fn search_items(conn: &Connection, query_text: &str) -> Result<Vec<Item>, String
 #[tauri::command]
 fn set_item_state(
     app: tauri::AppHandle,
-    id: i64,
+    id: String,
     field: String,
     value: bool,
 ) -> Result<(), String> {
@@ -740,8 +741,8 @@ fn set_item_state(
 
 #[derive(Serialize)]
 struct ReaderNote {
-    id: i64,
-    item_id: i64,
+    id: String,
+    item_id: String,
     body: String,
     created_at: String,
     updated_at: String,
@@ -752,8 +753,8 @@ struct ReaderNote {
     tags: Vec<String>,
 }
 
-fn list_notes_in_db(conn: &Connection, item_id: Option<i64>) -> Result<Vec<ReaderNote>, String> {
-    let mut stmt = conn.prepare("SELECT id, item_id, body, created_at, updated_at, anchor_text, start_offset, end_offset, element_index, tags FROM reader_notes WHERE (?1 IS NULL OR item_id = ?1) ORDER BY item_id DESC, start_offset IS NULL, start_offset, id").map_err(|e| e.to_string())?;
+fn list_notes_in_db(conn: &Connection, item_id: Option<&str>) -> Result<Vec<ReaderNote>, String> {
+    let mut stmt = conn.prepare("SELECT id, item_id, body, created_at, updated_at, anchor_text, start_offset, end_offset, element_index, tags FROM reader_notes WHERE (?1 IS NULL OR item_id = ?1) ORDER BY item_id DESC, start_offset IS NULL, start_offset, created_at, id").map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([item_id], |row| {
             Ok(ReaderNote {
@@ -775,8 +776,8 @@ fn list_notes_in_db(conn: &Connection, item_id: Option<i64>) -> Result<Vec<Reade
 }
 
 #[tauri::command]
-fn list_reader_notes(app: tauri::AppHandle, item_id: i64) -> Result<Vec<ReaderNote>, String> {
-    list_notes_in_db(&database(&app)?, Some(item_id))
+fn list_reader_notes(app: tauri::AppHandle, item_id: String) -> Result<Vec<ReaderNote>, String> {
+    list_notes_in_db(&database(&app)?, Some(&item_id))
 }
 
 #[tauri::command]
@@ -794,10 +795,10 @@ struct AnnotationAnchor {
 
 fn add_annotation_in_db(
     conn: &Connection,
-    item_id: i64,
+    item_id: &str,
     body: &str,
     anchor: AnnotationAnchor,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let body = body.trim();
     if body.chars().count() > 10000 {
         return Err("批注不能超过 10000 字".into());
@@ -814,33 +815,29 @@ fn add_annotation_in_db(
     {
         return Err("选中的内容无效或过长".into());
     }
-    let changed = conn.execute("INSERT INTO reader_notes (item_id, body, anchor_text, start_offset, end_offset, element_index) SELECT id, ?1, ?2, ?3, ?4, ?5 FROM items WHERE id = ?6", params![body, anchor.text, anchor.start, anchor.end, anchor.element_index, item_id]).map_err(|e| e.to_string())?;
-    if changed == 0 {
-        return Err("找不到这条收藏".into());
-    }
-    Ok(())
+    conn.query_row("INSERT INTO reader_notes (item_id, body, anchor_text, start_offset, end_offset, element_index) SELECT id, ?1, ?2, ?3, ?4, ?5 FROM items WHERE id = ?6 RETURNING id", params![body, anchor.text, anchor.start, anchor.end, anchor.element_index, item_id], |r| r.get(0))
+        .optional().map_err(|e| e.to_string())?.ok_or_else(|| "找不到这条收藏".into())
 }
 
 #[tauri::command]
 fn add_annotation(
     app: tauri::AppHandle,
-    item_id: i64,
+    item_id: String,
     body: String,
     anchor: AnnotationAnchor,
     tags: Option<Vec<String>>,
-) -> Result<i64, String> {
+) -> Result<String, String> {
     let conn = database(&app)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    add_annotation_in_db(&tx, item_id, &body, anchor)?;
-    let id = tx.last_insert_rowid();
+    let id = add_annotation_in_db(&tx, &item_id, &body, anchor)?;
     if let Some(tags) = tags {
-        set_note_tags_in_db(&tx, id, item_id, tags)?;
+        set_note_tags_in_db(&tx, &id, &item_id, tags)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
 }
 
-fn set_note_tags_in_db(conn: &Connection, id: i64, item_id: i64, tags: Vec<String>) -> Result<(), String> {
+fn set_note_tags_in_db(conn: &Connection, id: &str, item_id: &str, tags: Vec<String>) -> Result<(), String> {
     let tags = serde_json::to_string(&analysis::normalize_manual_tags(tags)?).map_err(|e| e.to_string())?;
     let count = conn.execute("UPDATE reader_notes SET tags = ?1 WHERE id = ?2 AND item_id = ?3", params![tags, id, item_id]).map_err(|e| e.to_string())?;
     if count == 0 { return Err("找不到这条笔记".into()); }
@@ -848,11 +845,11 @@ fn set_note_tags_in_db(conn: &Connection, id: i64, item_id: i64, tags: Vec<Strin
 }
 
 #[tauri::command]
-fn set_reader_note_tags(app: tauri::AppHandle, id: i64, item_id: i64, tags: Vec<String>) -> Result<(), String> {
-    set_note_tags_in_db(&database(&app)?, id, item_id, tags)
+fn set_reader_note_tags(app: tauri::AppHandle, id: String, item_id: String, tags: Vec<String>) -> Result<(), String> {
+    set_note_tags_in_db(&database(&app)?, &id, &item_id, tags)
 }
 
-fn edit_note_in_db(conn: &Connection, id: i64, item_id: i64, body: &str) -> Result<(), String> {
+fn edit_note_in_db(conn: &Connection, id: &str, item_id: &str, body: &str) -> Result<(), String> {
     let body = body.trim();
     if body.chars().count() > 10000 {
         return Err("批注不能超过 10000 字".into());
@@ -882,43 +879,37 @@ fn edit_note_in_db(conn: &Connection, id: i64, item_id: i64, body: &str) -> Resu
 #[tauri::command]
 fn edit_reader_note(
     app: tauri::AppHandle,
-    id: i64,
-    item_id: i64,
+    id: String,
+    item_id: String,
     body: String,
     tags: Option<Vec<String>>,
 ) -> Result<(), String> {
     let conn = database(&app)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    edit_note_in_db(&tx, id, item_id, &body)?;
-    if let Some(tags) = tags { set_note_tags_in_db(&tx, id, item_id, tags)?; }
+    edit_note_in_db(&tx, &id, &item_id, &body)?;
+    if let Some(tags) = tags { set_note_tags_in_db(&tx, &id, &item_id, tags)?; }
     tx.commit().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn add_reader_note(app: tauri::AppHandle, item_id: i64, body: String, tags: Option<Vec<String>>) -> Result<i64, String> {
+fn add_reader_note(app: tauri::AppHandle, item_id: String, body: String, tags: Option<Vec<String>>) -> Result<String, String> {
     let body = body.trim();
     if body.is_empty() || body.chars().count() > 10000 {
         return Err("笔记不能为空，且不能超过 10000 字".into());
     }
     let conn = database(&app)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    let count = tx
-        .execute(
-            "INSERT INTO reader_notes (item_id, body) SELECT id, ?1 FROM items WHERE id = ?2",
-            params![body, item_id],
-        )
-        .map_err(|e| e.to_string())?;
-    if count == 0 {
-        return Err("找不到这条收藏".into());
-    }
-    let id = tx.last_insert_rowid();
-    if let Some(tags) = tags { set_note_tags_in_db(&tx, id, item_id, tags)?; }
+    let id: String = tx.query_row(
+        "INSERT INTO reader_notes (item_id, body) SELECT id, ?1 FROM items WHERE id = ?2 RETURNING id",
+        params![body, item_id], |r| r.get(0),
+    ).optional().map_err(|e| e.to_string())?.ok_or("找不到这条收藏")?;
+    if let Some(tags) = tags { set_note_tags_in_db(&tx, &id, &item_id, tags)?; }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(id)
 }
 
 #[tauri::command]
-fn delete_reader_note(app: tauri::AppHandle, id: i64, item_id: i64) -> Result<(), String> {
+fn delete_reader_note(app: tauri::AppHandle, id: String, item_id: String) -> Result<(), String> {
     database(&app)?
         .execute(
             "DELETE FROM reader_notes WHERE id = ?1 AND item_id = ?2",
@@ -1016,15 +1007,14 @@ struct NewNoteArticle {
     body: String,
 }
 
-fn create_note_article_in_db(conn: &Connection, note: NewNoteArticle) -> Result<(), String> {
+fn create_note_article_in_db(conn: &Connection, note: NewNoteArticle) -> Result<String, String> {
     validate_item_metadata(&note.title, &note.summary)?;
     if note.body.len() > 2 * 1024 * 1024 {
         return Err("正文过长".into());
     }
     let tags = serde_json::to_string(&analysis::normalize_manual_tags(note.tags)?)
         .map_err(|e| e.to_string())?;
-    conn.execute("INSERT INTO items (url, title, summary, tags, body, content_type) VALUES (NULL, ?1, ?2, ?3, ?4, 'note')", params![note.title.trim(), note.summary.trim(), tags, note.body]).map_err(|e| e.to_string())?;
-    Ok(())
+    conn.query_row("INSERT INTO items (url, title, summary, tags, body, content_type) VALUES (NULL, ?1, ?2, ?3, ?4, 'note') RETURNING id", params![note.title.trim(), note.summary.trim(), tags, note.body], |r| r.get(0)).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize)]
@@ -1076,7 +1066,7 @@ fn save_browser_inspiration_in_db(conn: &Connection, url: &str, title: &str, sel
     let title: String = (if title.trim().is_empty() { url.host_str().unwrap_or("网页灵感") } else { title.trim() }).chars().take(500).collect();
     let summary: String = selection.chars().take(200).collect();
     let body = format!("{}<blockquote>{}</blockquote><p>来源：<a href=\"{}\">{}</a></p>", html_body::PREFIX, escape(selection).replace("\r\n", "\n").replace('\n', "<br>"), escape(url.as_str()), escape(url.as_str()));
-    create_note_article_in_db(conn, NewNoteArticle { title, summary, body, tags: vec![] })
+    create_note_article_in_db(conn, NewNoteArticle { title, summary, body, tags: vec![] }).map(|_| ())
 }
 
 #[tauri::command]
@@ -1085,8 +1075,8 @@ async fn create_note_article(app: tauri::AppHandle, note: NewNoteArticle) -> Res
     let prepared = image_archive::prepare_edit(None, &note.body, &data_dir(&app)?).await?;
     let mut conn = database(&app)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    create_note_article_in_db(&tx, note)?;
-    prepared.insert(&tx, tx.last_insert_rowid())?;
+    let id = create_note_article_in_db(&tx, note)?;
+    prepared.insert(&tx, &id)?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1177,14 +1167,14 @@ fn save_item_in_db_with_note(
         params![parsed.as_str(), title, item.summary.trim(), tags, body, source_note, content_type.as_str(), replace_source],
     ).map_err(|e| e.to_string())?;
     if replace_source {
-        let id: i64 = tx
+        let id: String = tx
             .query_row(
                 "SELECT id FROM items WHERE url = ?1",
                 [parsed.as_str()],
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
-        replace_images(&tx, id, &decoded)?;
+        replace_images(&tx, &id, &decoded)?;
     }
     if !note.trim().is_empty() {
         tx.execute("INSERT INTO reader_notes (item_id, body) SELECT id, ?1 FROM items WHERE url = ?2", params![note.trim(), parsed.as_str()]).map_err(|e| e.to_string())?;
@@ -1195,7 +1185,7 @@ fn save_item_in_db_with_note(
 
 fn replace_images(
     conn: &Connection,
-    item_id: i64,
+    item_id: &str,
     images: &[(String, String, Vec<u8>)],
 ) -> Result<(), String> {
     conn.execute("DELETE FROM image_refs WHERE item_id = ?1", [item_id])
@@ -1210,7 +1200,7 @@ fn replace_images(
 
 #[derive(Deserialize)]
 struct EditItem {
-    id: i64,
+    id: String,
     title: String,
     summary: String,
     tags: Vec<String>,
@@ -1244,7 +1234,7 @@ fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
 #[tauri::command]
 async fn edit_item(app: tauri::AppHandle, item: EditItem) -> Result<(), String> {
     let Some(body) = &item.body else { return edit_item_in_db(&database(&app)?, item); };
-    let old = get_reader_item_in_db(&database(&app)?, item.id)?;
+    let old = get_reader_item_in_db(&database(&app)?, &item.id)?;
     if old.content_type != content_kind::ContentKind::Note || old.body == *body {
         return edit_item_in_db(&database(&app)?, item);
     }
@@ -1291,7 +1281,7 @@ fn rename_desktop_tag_in_db(
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1360,7 +1350,7 @@ fn delete_desktop_tag_in_db(conn: &mut Connection, name: &str) -> Result<(), Str
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1427,7 +1417,7 @@ fn list_desktop_tags_in_db(conn: &Connection) -> Result<Vec<String>, String> {
     Ok(unique)
 }
 
-fn set_item_tags_in_db(conn: &Connection, id: i64, tags: Vec<String>) -> Result<(), String> {
+fn set_item_tags_in_db(conn: &Connection, id: &str, tags: Vec<String>) -> Result<(), String> {
     let tags = analysis::normalize_manual_tags(tags)?;
     let tags = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
     let count = conn
@@ -1443,14 +1433,14 @@ fn set_item_tags_in_db(conn: &Connection, id: i64, tags: Vec<String>) -> Result<
 }
 
 #[tauri::command]
-fn set_item_tags(app: tauri::AppHandle, id: i64, tags: Vec<String>) -> Result<(), String> {
-    set_item_tags_in_db(&database(&app)?, id, tags)
+fn set_item_tags(app: tauri::AppHandle, id: String, tags: Vec<String>) -> Result<(), String> {
+    set_item_tags_in_db(&database(&app)?, &id, tags)
 }
 
 #[derive(Serialize)]
 struct ReaderItem {
     inspiration: Option<Inspiration>,
-    id: i64,
+    id: String,
     url: String,
     title: String,
     summary: String,
@@ -1461,7 +1451,7 @@ struct ReaderItem {
 }
 
 #[tauri::command]
-fn get_reader_item_in_db(conn: &Connection, id: i64) -> Result<ReaderItem, String> {
+fn get_reader_item_in_db(conn: &Connection, id: &str) -> Result<ReaderItem, String> {
     let (url, title, summary, body, source_note, kind): (String, String, String, String, String, String) = conn
         .query_row(
             "SELECT coalesce(url, ''), title, summary, body, source_note, content_type FROM items WHERE id = ?1",
@@ -1481,7 +1471,7 @@ fn get_reader_item_in_db(conn: &Connection, id: i64) -> Result<ReaderItem, Strin
     let images = image_store::refs(conn, Some(id))?;
     Ok(ReaderItem {
         inspiration: (kind == "note").then(|| parse_inspiration(&body)).flatten(),
-        id,
+        id: id.to_owned(),
         content_type: content_kind::ContentKind::from_stored(&kind, &url),
         url,
         title,
@@ -1493,8 +1483,8 @@ fn get_reader_item_in_db(conn: &Connection, id: i64) -> Result<ReaderItem, Strin
 }
 
 #[tauri::command]
-fn get_reader_item(app: tauri::AppHandle, id: i64) -> Result<ReaderItem, String> {
-    get_reader_item_in_db(&database(&app)?, id)
+fn get_reader_item(app: tauri::AppHandle, id: String) -> Result<ReaderItem, String> {
+    get_reader_item_in_db(&database(&app)?, &id)
 }
 
 fn update_reader_body_in_db(
@@ -1510,7 +1500,7 @@ fn update_reader_body_in_db(
     prepared.apply(&tx, old)?;
     tx.execute("UPDATE items SET body = ?1 WHERE id = ?2", params![body, old.id])
         .map_err(|e| e.to_string())?;
-    let result = get_reader_item_in_db(&tx, old.id)?;
+    let result = get_reader_item_in_db(&tx, &old.id)?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(result)
 }
@@ -1518,11 +1508,11 @@ fn update_reader_body_in_db(
 #[tauri::command]
 async fn update_reader_body(
     app: tauri::AppHandle,
-    id: i64,
+    id: String,
     expected_body: String,
     body: String,
 ) -> Result<ReaderItem, String> {
-    let old = get_reader_item_in_db(&database(&app)?, id)?;
+    let old = get_reader_item_in_db(&database(&app)?, &id)?;
     if old.body != expected_body {
         return Err("正文已被其他操作修改，请复制当前编辑内容后重新打开文章。".into());
     }
@@ -1534,10 +1524,10 @@ async fn update_reader_body(
 #[tauri::command]
 async fn fetch_reader_content(
     app: tauri::AppHandle,
-    id: i64,
+    id: String,
     force: Option<bool>,
 ) -> Result<ReaderItem, String> {
-    let existing = get_reader_item_in_db(&database(&app)?, id)?;
+    let existing = get_reader_item_in_db(&database(&app)?, &id)?;
     if existing.url.is_empty() {
         return Err("手写文章没有原网页，不能重新获取。".into());
     }
@@ -1600,7 +1590,7 @@ fn replace_reader_source_in_db(
             params![analysis::DELETED_ARTICLE, existing.id, existing.url],
         )
         .map_err(|error| error.to_string())?;
-        return get_reader_item_in_db(conn, existing.id);
+        return get_reader_item_in_db(conn, &existing.id);
     }
     let summary = summary.map(str::trim).filter(|value| !value.is_empty());
     let link_only = source.content_type.is_link_only();
@@ -1622,7 +1612,7 @@ fn replace_reader_source_in_db(
                 "UPDATE items SET summary = ?1, source_note = ?2 WHERE id = ?3 AND url = ?4 AND body = ?5 AND summary = ?6 AND (content_type IN ('', ?7) OR (content_type = 'repo' AND ?7 = 'github_repo'))",
                 params![summary, warning, existing.id, existing.url, existing.body, existing.summary, existing.content_type.as_str()],
             ).map_err(|e| e.to_string())?;
-            return get_reader_item_in_db(conn, existing.id);
+            return get_reader_item_in_db(conn, &existing.id);
         }
         return Err(warning);
     }
@@ -1663,21 +1653,41 @@ fn replace_reader_source_in_db(
         )
         .map_err(|e| e.to_string())?;
     if changed > 0 {
-        if !link_only || !decoded.is_empty() { replace_images(&tx, existing.id, &decoded)?; }
+        if !link_only || !decoded.is_empty() { replace_images(&tx, &existing.id, &decoded)?; }
     }
     tx.commit().map_err(|e| e.to_string())?;
-    get_reader_item_in_db(conn, existing.id)
+    get_reader_item_in_db(conn, &existing.id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExtensionBrowser {
+    Chrome,
+    Edge,
 }
 
 #[tauri::command]
-fn open_edge_extension() -> Result<(), String> {
-    const STORE_URL: &str =
-        "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk";
-    #[cfg(windows)]
-    let opened = open::with_detached(STORE_URL, "msedge.exe");
-    #[cfg(not(windows))]
-    let opened = open::that_detached(STORE_URL);
-    opened.map_err(|_| format!("无法打开 Microsoft Edge，请复制链接到 Edge 中访问：{STORE_URL}"))
+fn open_extension_store(browser: ExtensionBrowser) -> Result<(), String> {
+    let (name, executable, url) = match browser {
+        ExtensionBrowser::Chrome => (
+            "Google Chrome",
+            "chrome.exe",
+            "https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj",
+        ),
+        ExtensionBrowser::Edge => (
+            "Microsoft Edge",
+            "msedge.exe",
+            "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk",
+        ),
+    };
+    let opened = if cfg!(windows) {
+        open::with_detached(url, executable)
+    } else {
+        open::that_detached(url)
+    };
+    opened.map_err(|_| {
+        format!("无法打开 {name}。请确认已安装该浏览器，或复制以下链接到 {name} 中打开：\n{url}")
+    })
 }
 
 #[tauri::command]
@@ -1702,8 +1712,8 @@ async fn export_images(
 }
 
 #[tauri::command]
-async fn load_reader_image(app: tauri::AppHandle, id: i64, hash: String) -> Result<String, String> {
-    let image = image_store::refs(&database(&app)?, Some(id))?
+async fn load_reader_image(app: tauri::AppHandle, id: String, hash: String) -> Result<String, String> {
+    let image = image_store::refs(&database(&app)?, Some(&id))?
         .into_iter()
         .find(|image| image.hash == hash)
         .ok_or("文章没有引用这张图片")?;
@@ -1724,14 +1734,14 @@ fn render_markdown(body: String, images: Vec<image_store::ImageRef>, url: Option
 }
 
 #[tauri::command]
-fn delete_item(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+fn delete_item(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let mut conn = database(&app)?;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM reader_notes WHERE item_id = ?1", [id])
+    tx.execute("DELETE FROM reader_notes WHERE item_id = ?1", [&id])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM image_refs WHERE item_id = ?1", [id])
+    tx.execute("DELETE FROM image_refs WHERE item_id = ?1", [&id])
         .map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM items WHERE id = ?1", [id])
+    tx.execute("DELETE FROM items WHERE id = ?1", [&id])
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(())
@@ -1984,22 +1994,22 @@ fn convert_to_markdown(body: String, url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn export_html(app: tauri::AppHandle, id: i64) -> Result<Option<String>, String> {
-    let item = get_reader_item_in_db(&database(&app)?, id)?;
+async fn export_html(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
     let images = export_images(&app, &item).await?;
     export::html(item, images).await
 }
 
 #[tauri::command]
-async fn export_markdown(app: tauri::AppHandle, id: i64) -> Result<Option<String>, String> {
-    let item = get_reader_item_in_db(&database(&app)?, id)?;
+async fn export_markdown(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
     let images = export_images(&app, &item).await?;
     export::markdown(item, images).await
 }
 
 #[tauri::command]
-async fn export_pdf(app: tauri::AppHandle, id: i64) -> Result<Option<String>, String> {
-    let item = get_reader_item_in_db(&database(&app)?, id)?;
+async fn export_pdf(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
     let images = export_images(&app, &item).await?;
     export::pdf(&app, item, images).await
 }
@@ -2037,6 +2047,7 @@ fn main() {
             cloud::cloud_save,
             cloud::cloud_change,
             cloud::cloud_sync,
+            cloud::cloud_replicas,
             onedrive::auth::onedrive_client_id,
             onedrive::auth::onedrive_authorize,
             onedrive::auth::onedrive_cancel,
@@ -2044,13 +2055,14 @@ fn main() {
             baidu_auth::baidu_finish_authorization,
             baidu_auth::baidu_cancel_authorization,
             baidu_auth::baidu_recover_incomplete_snapshot,
-            mark_collection_read,
+            sync_decision::cloud_editing,
+            identity::upgrade_position_keys,
             local_mcp::get_mcp_settings,
             local_mcp::set_mcp_enabled,
             export_backup,
             restore_backup,
             export_browser_extension,
-            open_edge_extension,
+            open_extension_store,
             export_markdown,
             export_html,
             convert_to_markdown,
@@ -2096,6 +2108,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use crate::identity::{ID1, ID2};
     #[test]
     fn bookmark_import_skips_duplicates_and_keeps_existing_data() {
         let conn = Connection::open_in_memory().unwrap();
@@ -2110,6 +2123,19 @@ mod tests {
         assert_eq!(tags, "[\"技术\",\"Rust\"]");
     }
 
+    #[test]
+    fn reading_an_article_does_not_change_the_sync_clock() {
+        let conn = super::Connection::open_in_memory().unwrap();
+        super::initialize_database(&conn).unwrap();
+        let id: String = conn.query_row("INSERT INTO items(title,body) VALUES ('article','original') RETURNING id", [], |r| r.get(0)).unwrap();
+        let before = super::collection_clock(&conn).unwrap();
+        let changes = conn.total_changes();
+        assert_eq!(super::get_reader_item_in_db(&conn, &id).unwrap().body, "original");
+        assert_eq!(conn.total_changes(), changes);
+        assert_eq!(super::collection_clock(&conn).unwrap(), before);
+        conn.execute("UPDATE items SET body='edited'", []).unwrap();
+        assert!(super::collection_clock(&conn).unwrap() > before);
+    }
     #[test]
     fn sync_clock_tracks_changes_transactionally() {
         let conn = super::Connection::open_in_memory().unwrap();
@@ -2131,7 +2157,7 @@ mod tests {
             "a".repeat(600)
         );
         conn.execute(
-            "INSERT INTO items(id,url,title,body,liked) VALUES(1,?1,?2,'旧正文',1)",
+            "INSERT INTO items(id,url,title,body,liked) VALUES('00000000-0000-4000-8000-000000000001',?1,?2,'旧正文',1)",
             params![url, url.chars().take(500).collect::<String>()],
         )
         .unwrap();
@@ -2144,22 +2170,22 @@ mod tests {
             images: vec![],
             incomplete: false,
         };
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &existing, source(), None).unwrap();
         assert_eq!(result.title, "真实文章标题");
         assert_eq!(result.body, "重新获取的正文");
         assert_eq!(
-            conn.query_row("SELECT liked FROM items WHERE id=1", [], |r| r
+            conn.query_row("SELECT liked FROM items WHERE id='00000000-0000-4000-8000-000000000001'", [], |r| r
                 .get::<_, bool>(0))
                 .unwrap(),
             true
         );
-        conn.execute("UPDATE items SET title='自定义标题' WHERE id=1", [])
+        conn.execute("UPDATE items SET title='自定义标题' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &existing, source(), None).unwrap();
         assert_eq!(result.title, "自定义标题");
-        conn.execute("UPDATE items SET body='并发编辑的正文' WHERE id=1", [])
+        conn.execute("UPDATE items SET body='并发编辑的正文' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
         let result = replace_reader_source_in_db(&mut conn, &existing, source(), None).unwrap();
         assert_eq!(result.body, "并发编辑的正文");
@@ -2167,7 +2193,7 @@ mod tests {
         incomplete.incomplete = true;
         assert!(replace_reader_source_in_db(&mut conn, &result, incomplete, None).is_err());
         assert_eq!(
-            get_reader_item_in_db(&conn, 1).unwrap().body,
+            get_reader_item_in_db(&conn, ID1).unwrap().body,
             "并发编辑的正文"
         );
     }
@@ -2177,8 +2203,8 @@ mod tests {
         use super::*;
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,body) VALUES(1,'https://example.com/article','文章','原正文')", []).unwrap();
-        conn.execute("INSERT INTO image_refs(item_id,source,mime,hash,size) VALUES(1,'old.png','image/png',lower(hex(zeroblob(32))),8)", []).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,body) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/article','文章','原正文')", []).unwrap();
+        conn.execute("INSERT INTO image_refs(item_id,source,mime,hash,size) VALUES('00000000-0000-4000-8000-000000000001','old.png','image/png',lower(hex(zeroblob(32))),8)", []).unwrap();
         let partial = || analysis::Source {
             deleted: false,
             content_type: content_kind::ContentKind::Article,
@@ -2188,7 +2214,7 @@ mod tests {
             images: vec![],
             incomplete: true,
         };
-        let before = get_reader_item_in_db(&conn, 1).unwrap();
+        let before = get_reader_item_in_db(&conn, ID1).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &before, partial(), Some(" 模型简介 ")).unwrap();
         assert_eq!(result.summary, "模型简介");
         assert_eq!(search_items(&conn, "").unwrap()[0].summary, "模型简介");
@@ -2196,7 +2222,7 @@ mod tests {
         assert_eq!(result.images.len(), 1);
         assert_eq!(result.images[0].source, "old.png");
         assert!(result.source_note.contains("有 5 张图片无法保存"));
-        conn.execute("UPDATE items SET summary='手动编辑' WHERE id=1", []).unwrap();
+        conn.execute("UPDATE items SET summary='手动编辑' WHERE id='00000000-0000-4000-8000-000000000001'", []).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &result, partial(), Some("过时简介")).unwrap();
         assert_eq!(result.summary, "手动编辑");
     }
@@ -2206,7 +2232,7 @@ mod tests {
         use super::*;
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,body,summary,tags) VALUES(1,'https://example.com/article','文章','原正文','原简介','[\"原标签\"]')", []).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,body,summary,tags) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/article','文章','原正文','原简介','[\"原标签\"]')", []).unwrap();
         let source = || analysis::Source {
             deleted: false,
             content_type: content_kind::ContentKind::Article,
@@ -2216,7 +2242,7 @@ mod tests {
             images: vec![],
             incomplete: true,
         };
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         let result =
             replace_reader_source_in_db(&mut conn, &existing, source(), Some("链接用途总结"))
                 .unwrap();
@@ -2224,12 +2250,12 @@ mod tests {
         assert_eq!(result.body, "原正文");
         assert_eq!(result.title, "文章");
         assert_eq!(
-            conn.query_row("SELECT tags FROM items WHERE id=1", [], |row| row
+            conn.query_row("SELECT tags FROM items WHERE id='00000000-0000-4000-8000-000000000001'", [], |row| row
                 .get::<_, String>(0))
                 .unwrap(),
             "[\"原标签\"]"
         );
-        conn.execute("UPDATE items SET summary='手工修改' WHERE id=1", [])
+        conn.execute("UPDATE items SET summary='手工修改' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
         let result =
             replace_reader_source_in_db(&mut conn, &existing, source(), Some("过时总结")).unwrap();
@@ -2242,9 +2268,9 @@ mod tests {
     fn refetching_a_deleted_wechat_article_updates_only_title_and_summary() {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,body,summary,tags,content_type) VALUES(1,'https://mp.weixin.qq.com/s?mid=1','原标题','原正文','原简介','[\"微信\"]','article')", []).unwrap();
-        conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES (1, 'image.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,body,summary,tags,content_type) VALUES('00000000-0000-4000-8000-000000000001','https://mp.weixin.qq.com/s?mid=1','原标题','原正文','原简介','[\"微信\"]','article')", []).unwrap();
+        conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES ('00000000-0000-4000-8000-000000000001', 'image.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         let result =
             replace_reader_source_in_db(&mut conn, &existing, analysis::Source::deleted(), None)
                 .unwrap();
@@ -2260,9 +2286,9 @@ mod tests {
         use super::*;
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,body,summary,tags,content_type) VALUES(1,'https://example.com/resources','资源站','旧的网页布局','旧简介','[\"工具\"]','article')", []).unwrap();
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
-        conn.execute("UPDATE items SET summary='手工简介' WHERE id=1", [])
+        conn.execute("INSERT INTO items(id,url,title,body,summary,tags,content_type) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/resources','资源站','旧的网页布局','旧简介','[\"工具\"]','article')", []).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
+        conn.execute("UPDATE items SET summary='手工简介' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
         let source = analysis::Source {
             deleted: false,
@@ -2287,7 +2313,7 @@ mod tests {
         use super::*;
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,body,summary,tags) VALUES(1,'https://example.com/article','文章','旧正文','旧简介','[\"原标签\"]')", []).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,body,summary,tags) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/article','文章','旧正文','旧简介','[\"原标签\"]')", []).unwrap();
         let source = |body: &str| analysis::Source {
             deleted: false,
             content_type: content_kind::ContentKind::Article,
@@ -2297,7 +2323,7 @@ mod tests {
             images: vec![],
             incomplete: false,
         };
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         let result =
             replace_reader_source_in_db(&mut conn, &existing, source("新正文"), Some(" 新简介 "))
                 .unwrap();
@@ -2306,13 +2332,13 @@ mod tests {
             ("新正文", "新简介")
         );
         assert_eq!(
-            conn.query_row("SELECT tags FROM items WHERE id=1", [], |r| r
+            conn.query_row("SELECT tags FROM items WHERE id='00000000-0000-4000-8000-000000000001'", [], |r| r
                 .get::<_, String>(0))
                 .unwrap(),
             "[\"原标签\"]"
         );
         for summary in [None, Some(""), Some("   ")] {
-            let existing = get_reader_item_in_db(&conn, 1).unwrap();
+            let existing = get_reader_item_in_db(&conn, ID1).unwrap();
             let result = replace_reader_source_in_db(
                 &mut conn,
                 &existing,
@@ -2322,13 +2348,13 @@ mod tests {
             .unwrap();
             assert_eq!(result.summary, "新简介");
         }
-        let existing = get_reader_item_in_db(&conn, 1).unwrap();
+        let existing = get_reader_item_in_db(&conn, ID1).unwrap();
         assert!(
             replace_reader_source_in_db(&mut conn, &existing, source(""), Some("不应写入"))
                 .is_err()
         );
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().summary, "新简介");
-        conn.execute("UPDATE items SET summary='并发修改的简介' WHERE id=1", [])
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().summary, "新简介");
+        conn.execute("UPDATE items SET summary='并发修改的简介' WHERE id='00000000-0000-4000-8000-000000000001'", [])
             .unwrap();
         let result =
             replace_reader_source_in_db(&mut conn, &existing, source("最新正文"), Some("过时简介"))
@@ -2521,7 +2547,7 @@ mod tests {
     fn local_agent_does_not_overwrite_existing_collection() {
         let conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id,url,title,summary,tags,body,liked,archived) VALUES (1,'https://example.com/','原题','原摘要','[\"原标签\"]','手工正文',1,1)", []).unwrap();
+        conn.execute("INSERT INTO items (id,url,title,summary,tags,body,liked,archived) VALUES ('00000000-0000-4000-8000-000000000001','https://example.com/','原题','原摘要','[\"原标签\"]','手工正文',1,1)", []).unwrap();
         let incoming = SaveItem {
             url: "https://example.com/".into(),
             title: "新标题".into(),
@@ -2536,7 +2562,7 @@ mod tests {
         assert!(!save_item_in_db_with_options(&conn, incoming, true).unwrap());
         let row: (String, String, String, String, bool, bool) = conn
             .query_row(
-                "SELECT title,summary,tags,body,liked,archived FROM items WHERE id=1",
+                "SELECT title,summary,tags,body,liked,archived FROM items WHERE id='00000000-0000-4000-8000-000000000001'",
                 [],
                 |r| {
                     Ok((
@@ -2567,28 +2593,28 @@ mod tests {
     fn edits_reader_body_without_losing_images_notes_or_concurrent_changes() {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '标题', '旧正文 ![图](pic.png)')", []).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, body) VALUES ('00000000-0000-4000-8000-000000000001', 'https://example.com', '标题', '旧正文 ![图](pic.png)')", []).unwrap();
         conn.execute(
-            "INSERT INTO reader_notes (item_id, body) VALUES (1, '笔记')",
+            "INSERT INTO reader_notes (item_id, body) VALUES ('00000000-0000-4000-8000-000000000001', '笔记')",
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES (1, 'pic.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
+        conn.execute("INSERT INTO image_refs (item_id, source, mime, hash,size) VALUES ('00000000-0000-4000-8000-000000000001', 'pic.png', 'image/png', lower(hex(zeroblob(32))), 2)", []).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let old = get_reader_item_in_db(&conn, 1).unwrap();
+        let old = get_reader_item_in_db(&conn, ID1).unwrap();
         let body = "# 新正文\n![图](pic.png)";
         let prepared = tauri::async_runtime::block_on(image_archive::prepare_edit(Some(&old), body, dir.path())).unwrap();
         let updated = update_reader_body_in_db(&mut conn, &old, body, &prepared).unwrap();
         assert_eq!(updated.body, body);
         assert_eq!(updated.images.len(), 1);
-        assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap().len(), 1);
+        assert_eq!(list_notes_in_db(&conn, Some(ID1)).unwrap().len(), 1);
         let empty = image_archive::Prepared::default();
         assert!(update_reader_body_in_db(&mut conn, &old, "过期修改", &empty).is_err());
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().body, body);
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().body, body);
         let cleared = update_reader_body_in_db(&mut conn, &updated, "", &empty).unwrap();
         assert!(cleared.body.is_empty() && cleared.images.is_empty());
         assert!(update_reader_body_in_db(&mut conn, &cleared, &"x".repeat(2 * 1024 * 1024 + 1), &empty).is_err());
-        conn.execute("DELETE FROM items WHERE id=1", []).unwrap();
+        conn.execute("DELETE FROM items WHERE id='00000000-0000-4000-8000-000000000001'", []).unwrap();
         assert!(update_reader_body_in_db(&mut conn, &cleared, "文本", &empty).is_err());
     }
 
@@ -2596,13 +2622,13 @@ mod tests {
     fn browser_inspirations_and_shared_annotation_tags() {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items(id,url,title,tags) VALUES(1,'https://example.com/','文章','[\"共同\"]')", []).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,tags) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/','文章','[\"共同\"]')", []).unwrap();
         save_browser_inspiration_in_db(&conn, "https://example.com/", "来源", "<script>文字</script>\n第二行").unwrap();
         save_browser_inspiration_in_db(&conn, "https://example.com/", "来源", "另一个选区").unwrap();
         assert_eq!(conn.query_row("SELECT count(*) FROM items WHERE content_type='note' AND url IS NULL", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
-        let body: String = conn.query_row("SELECT body FROM items WHERE id=2", [], |r| r.get(0)).unwrap();
+        let (id, body): (String, String) = conn.query_row("SELECT id,body FROM items WHERE body LIKE '%script%'", [], |r| Ok((r.get(0)?,r.get(1)?))).unwrap();
         assert!(body.contains("&lt;script&gt;"));
-        let clip = get_reader_item_in_db(&conn, 2).unwrap().inspiration.unwrap();
+        let clip = get_reader_item_in_db(&conn, &id).unwrap().inspiration.unwrap();
         assert_eq!(clip.preview, "<script>文字</script>\n第二行");
         assert_eq!(clip.url, "https://example.com/");
         let manual = format!("{}<!--pagehub:clip-->\n<blockquote>A &amp; B<br>文字</blockquote>", html_body::PREFIX);
@@ -2615,26 +2641,28 @@ mod tests {
         assert!(parse_inspiration(&body.replace("https://example.com/", "javascript:alert(1)")).is_none());
         assert!(body.contains("https://example.com/"));
         assert!(save_browser_inspiration_in_db(&conn, "javascript:alert(1)", "非法", "选择").is_err());
-        add_annotation_in_db(&conn, 1, "", AnnotationAnchor { text: "引用".into(), start: 1, end: 3, element_index: None }).unwrap();
-        let id = conn.last_insert_rowid();
-        set_note_tags_in_db(&conn, id, 1, vec!["共同".into(), "灵感独有".into()]).unwrap();
+        let id = add_annotation_in_db(&conn, ID1, "", AnnotationAnchor { text: "引用".into(), start: 1, end: 3, element_index: None }).unwrap();
+        set_note_tags_in_db(&conn, &id, ID1, vec!["共同".into(), "灵感独有".into()]).unwrap();
         assert!(list_desktop_tags_in_db(&conn).unwrap().contains(&"灵感独有".into()));
         rename_desktop_tag_in_db(&mut conn, "共同", "改名").unwrap();
-        assert!(list_notes_in_db(&conn, Some(1)).unwrap()[0].tags.contains(&"改名".into()));
+        assert!(list_notes_in_db(&conn, Some(ID1)).unwrap()[0].tags.contains(&"改名".into()));
         delete_desktop_tag_in_db(&mut conn, "改名").unwrap();
-        assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap()[0].tags, vec!["灵感独有"]);
+        assert_eq!(list_notes_in_db(&conn, Some(ID1)).unwrap()[0].tags, vec!["灵感独有"]);
     }
 
     #[test]
     fn annotation_migration_order_edit_and_legacy_notes() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE reader_notes (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP); INSERT INTO reader_notes(item_id,body) VALUES (1,'旧笔记');").unwrap();
+        conn.execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO items VALUES(1,'https://example.com','文章',CURRENT_TIMESTAMP);
+            CREATE TABLE reader_notes (id INTEGER PRIMARY KEY, item_id INTEGER NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            INSERT INTO reader_notes VALUES (1,1,'旧笔记',CURRENT_TIMESTAMP);").unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, body) VALUES (1, 'https://example.com', '文章', '正文')", []).unwrap();
+        let article_id: String = conn.query_row("SELECT id FROM items", [], |r| r.get(0)).unwrap();
         for (text, start) in [("后", 20), ("前", 3)] {
             add_annotation_in_db(
                 &conn,
-                1,
+                &article_id,
                 text,
                 AnnotationAnchor {
                     text: text.into(),
@@ -2645,23 +2673,23 @@ mod tests {
             )
             .unwrap();
         }
-        let notes = list_notes_in_db(&conn, Some(1)).unwrap();
+        let notes = list_notes_in_db(&conn, Some(&article_id)).unwrap();
         assert_eq!(
             notes.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(),
             ["前", "后", "旧笔记"]
         );
-        edit_note_in_db(&conn, notes[0].id, 1, "修改").unwrap();
-        let updated = list_notes_in_db(&conn, Some(1)).unwrap();
+        edit_note_in_db(&conn, &notes[0].id, &article_id, "修改").unwrap();
+        let updated = list_notes_in_db(&conn, Some(&article_id)).unwrap();
         assert_eq!(updated[0].body, "修改");
         assert!(!updated[0].updated_at.is_empty());
         assert_eq!(updated[0].anchor_text, "前");
-        assert!(edit_note_in_db(&conn, notes[0].id, 2, "错误文章").is_err());
-        edit_note_in_db(&conn, notes[0].id, 1, "  ").unwrap();
-        assert_eq!(list_notes_in_db(&conn, Some(1)).unwrap()[0].body, "");
-        assert!(edit_note_in_db(&conn, notes[2].id, 1, "").is_err());
+        assert!(edit_note_in_db(&conn, &notes[0].id, ID2, "错误文章").is_err());
+        edit_note_in_db(&conn, &notes[0].id, &article_id, "  ").unwrap();
+        assert_eq!(list_notes_in_db(&conn, Some(&article_id)).unwrap()[0].body, "");
+        assert!(edit_note_in_db(&conn, &notes[2].id, &article_id, "").is_err());
         add_annotation_in_db(
             &conn,
-            1,
+            &article_id,
             "",
             AnnotationAnchor {
                 text: "引用".into(),
@@ -2671,12 +2699,12 @@ mod tests {
             },
         )
         .unwrap();
-        let saved = list_notes_in_db(&conn, Some(1)).unwrap();
+        let saved = list_notes_in_db(&conn, Some(&article_id)).unwrap();
         assert_eq!(saved[0].anchor_text, "引用");
         assert_eq!(saved[0].body, "");
         assert!(add_annotation_in_db(
             &conn,
-            1,
+            &article_id,
             "笔记",
             AnnotationAnchor {
                 text: "".into(),
@@ -2709,7 +2737,7 @@ mod tests {
         let all = search_items(&conn, "").unwrap();
         assert_eq!(all.len(), 3);
         assert_eq!(
-            all.iter().find(|i| i.id == 7).unwrap().content_type,
+            all.iter().find(|i| i.url == "https://github.com/a/b").unwrap().content_type,
             content_kind::ContentKind::GithubRepo
         );
         let note = all.iter().find(|i| i.title == "第一篇").unwrap();
@@ -2718,7 +2746,7 @@ mod tests {
         edit_item_in_db(
             &conn,
             EditItem {
-                id: note.id,
+                id: note.id.clone(),
                 title: "改后".into(),
                 summary: "".into(),
                 tags: vec![],
@@ -2727,7 +2755,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            get_reader_item_in_db(&conn, note.id).unwrap().body,
+            get_reader_item_in_db(&conn, &note.id).unwrap().body,
             "更新后的正文"
         );
         assert_eq!(search_items(&conn, "更新后的正文").unwrap().len(), 1);
@@ -2787,19 +2815,19 @@ mod tests {
     fn list_counts_notes_for_each_item() {
         let conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, archived) VALUES (1, 'https://example.com', '有笔记', 1), (2, 'https://example.org', '无笔记', 0)", []).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, archived) VALUES ('00000000-0000-4000-8000-000000000001', 'https://example.com', '有笔记', 1), ('00000000-0000-4000-8000-000000000002','https://example.org', '无笔记', 0)", []).unwrap();
         conn.execute(
-            "INSERT INTO reader_notes (item_id, body) VALUES (1, '一'), (1, '二')",
+            "INSERT INTO reader_notes (item_id, body) VALUES ('00000000-0000-4000-8000-000000000001', '一'), ('00000000-0000-4000-8000-000000000001','二')",
             [],
         )
         .unwrap();
         let items = search_items(&conn, "").unwrap();
         assert_eq!(
-            items.iter().find(|item| item.id == 1).unwrap().note_count,
+            items.iter().find(|item| item.id == ID1).unwrap().note_count,
             2
         );
         assert_eq!(
-            items.iter().find(|item| item.id == 2).unwrap().note_count,
+            items.iter().find(|item| item.id == ID2).unwrap().note_count,
             0
         );
     }
@@ -2815,10 +2843,10 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert!(create_custom_tag_in_db(&conn, " ").is_err());
-        conn.execute("INSERT INTO items(id, url, title, body, archived) VALUES (1, 'https://example.com', '标题', '正文', 1)", []).unwrap();
+        conn.execute("INSERT INTO items(id, url, title, body, archived) VALUES ('00000000-0000-4000-8000-000000000001', 'https://example.com', '标题', '正文', 1)", []).unwrap();
         set_item_tags_in_db(
             &conn,
-            1,
+            ID1,
             vec![
                 " Rust ".into(),
                 "rust".into(),
@@ -2840,11 +2868,11 @@ mod tests {
             1
         );
         assert!(available.contains(&"学习".to_string()));
-        conn.execute("DELETE FROM items WHERE id = 1", []).unwrap();
+        conn.execute("DELETE FROM items WHERE id = '00000000-0000-4000-8000-000000000001'", []).unwrap();
         assert!(list_desktop_tags_in_db(&conn)
             .unwrap()
             .contains(&"Rust".to_string()));
-        assert!(set_item_tags_in_db(&conn, 99, vec![]).is_err());
+        assert!(set_item_tags_in_db(&conn, "missing", vec![]).is_err());
     }
 
     #[test]
@@ -2852,7 +2880,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
         create_custom_tag_in_db(&conn, "Rust").unwrap();
-        conn.execute("INSERT INTO items (id, url, title, body, tags, archived) VALUES (1, 'https://a.example', '标题', '正文', ?1, 1), (2, 'https://b.example', '其他', '', ?2, 0)", params![r#"["Rust","学习"]"#, r#"["rust","工具"]"#]).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, body, tags, archived) VALUES ('00000000-0000-4000-8000-000000000001', 'https://a.example', '标题', '正文', ?1, 1), ('00000000-0000-4000-8000-000000000002','https://b.example', '其他', '', ?2, 0)", params![r#"["Rust","学习"]"#, r#"["rust","工具"]"#]).unwrap();
         delete_desktop_tag_in_db(&mut conn, "RUST").unwrap();
         assert!(!list_desktop_tags_in_db(&conn)
             .unwrap()
@@ -2862,7 +2890,7 @@ mod tests {
         assert_eq!(item.tags, vec!["学习"]);
         assert!(item.archived);
         let body: String = conn
-            .query_row("SELECT body FROM items WHERE id = 1", [], |row| row.get(0))
+            .query_row("SELECT body FROM items WHERE id = '00000000-0000-4000-8000-000000000001'", [], |row| row.get(0))
             .unwrap();
         assert_eq!(body, "正文");
         assert_eq!(search_items(&conn, "工具").unwrap()[0].tags, vec!["工具"]);
@@ -2873,8 +2901,8 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
         create_custom_tag_in_db(&conn, "测试").unwrap();
-        conn.execute("INSERT INTO items (id, url, title, tags) VALUES (1, 'https://a.example', '一', ?1), (2, 'https://b.example', '二', ?1)", [r#"["测试"]"#]).unwrap();
-        conn.execute_batch("CREATE TRIGGER block_update BEFORE UPDATE ON items WHEN OLD.id = 2 BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
+        conn.execute("INSERT INTO items (id, url, title, tags) VALUES ('00000000-0000-4000-8000-000000000001', 'https://a.example', '一', ?1), ('00000000-0000-4000-8000-000000000002','https://b.example', '二', ?1)", [r#"["测试"]"#]).unwrap();
+        conn.execute_batch("CREATE TRIGGER block_update BEFORE UPDATE ON items WHEN OLD.id = '00000000-0000-4000-8000-000000000002' BEGIN SELECT RAISE(ABORT, 'blocked'); END;").unwrap();
         assert!(delete_desktop_tag_in_db(&mut conn, "测试").is_err());
         assert_eq!(search_items(&conn, "测试").unwrap().len(), 2);
         assert!(list_desktop_tags_in_db(&conn)
@@ -2997,11 +3025,11 @@ mod tests {
     fn edits_metadata_without_replacing_original_or_reading_state() {
         let conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
-        conn.execute("INSERT INTO items (id, url, title, summary, tags, body, source_note, archived, liked, created_at) VALUES (1, 'https://example.com/a', '旧标题', '旧简介', '[]', '原文', '原来源提示', 1, 1, '2020-01-01')", []).unwrap();
+        conn.execute("INSERT INTO items (id, url, title, summary, tags, body, source_note, archived, liked, created_at) VALUES ('00000000-0000-4000-8000-000000000001', 'https://example.com/a', '旧标题', '旧简介', '[]', '原文', '原来源提示', 1, 1, '2020-01-01')", []).unwrap();
         edit_item_in_db(
             &conn,
             EditItem {
-                id: 1,
+                id: ID1.to_string(),
                 title: " 新标题 ".into(),
                 summary: " 新简介 ".into(),
                 tags: vec!["Rust".into(), "rust".into(), "学习".into()],
@@ -3010,7 +3038,7 @@ mod tests {
         )
         .unwrap();
         let row: (String, String, String, String, String, bool, bool, String) = conn.query_row(
-            "SELECT title, summary, tags, body, source_note, archived, liked, created_at FROM items WHERE id = 1", [],
+            "SELECT title, summary, tags, body, source_note, archived, liked, created_at FROM items WHERE id = '00000000-0000-4000-8000-000000000001'", [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
         ).unwrap();
         assert_eq!(
@@ -3029,7 +3057,7 @@ mod tests {
         assert!(edit_item_in_db(
             &conn,
             EditItem {
-                id: 1,
+                id: ID1.to_string(),
                 title: " ".into(),
                 summary: "".into(),
                 tags: vec![],
@@ -3037,7 +3065,7 @@ mod tests {
             }
         )
         .is_err());
-        assert_eq!(get_reader_item_in_db(&conn, 1).unwrap().title, "新标题");
+        assert_eq!(get_reader_item_in_db(&conn, ID1).unwrap().title, "新标题");
     }
 
     #[test]
@@ -3059,10 +3087,14 @@ mod tests {
             },
         )
         .unwrap();
-        let item = get_reader_item_in_db(&conn, 1).unwrap();
+        let item = get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap();
         assert_eq!(item.title, "手工标题");
         assert!(item.body.is_empty());
-        assert!(get_reader_item_in_db(&conn, 999).is_err());
+        assert!(get_reader_item_in_db(&conn, "missing").is_err());
+    }
+
+    fn only_article_id(db: &Connection) -> String {
+        db.query_row("SELECT id FROM items", [], |r| r.get(0)).unwrap()
     }
 
     #[test]
@@ -3097,7 +3129,7 @@ mod tests {
             content_type: None,
         };
         save_item_in_db(&conn, item).unwrap();
-        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        let saved = get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap();
         assert_eq!(saved.body, body);
         assert_eq!(saved.images.len(), 61);
         let html = markdown::render_refs(&body, &saved.images).unwrap();
@@ -3129,12 +3161,12 @@ mod tests {
             content_type: None,
         };
         save_item_in_db(&conn, item("![图](pic.png)", None, vec![image.clone()])).unwrap();
-        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        let saved = get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap();
         assert_eq!(saved.body, "![图](pic.png)");
         assert_eq!(saved.images.len(), 1);
         assert_eq!(STANDARD.encode(std::fs::read(dir.join("assets").join(&saved.images[0].hash[..2]).join(&saved.images[0].hash)).unwrap()), image.data);
         save_item_in_db(&conn, item("不完整", Some("部分图片失败"), vec![])).unwrap();
-        let saved = get_reader_item_in_db(&conn, 1).unwrap();
+        let saved = get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap();
         assert_eq!(saved.body, "![图](pic.png)");
         assert_eq!(saved.images.len(), 1);
         let invalid = assets::LocalImage {
@@ -3144,11 +3176,11 @@ mod tests {
         };
         assert!(save_item_in_db(&conn, item("新正文", None, vec![invalid])).is_err());
         assert_eq!(
-            get_reader_item_in_db(&conn, 1).unwrap().body,
+            get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap().body,
             "![图](pic.png)"
         );
         save_item_in_db(&conn, item("新正文", None, vec![])).unwrap();
-        assert!(get_reader_item_in_db(&conn, 1).unwrap().images.is_empty());
+        assert!(get_reader_item_in_db(&conn, &only_article_id(&conn)).unwrap().images.is_empty());
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
     }

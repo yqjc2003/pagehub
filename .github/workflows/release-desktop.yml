@@ -56,8 +56,9 @@ jobs:
           if ($installers.Count -ne 1) { throw "Expected one NSIS installer, found $($installers.Count)" }
           $asset = 'PageHub-Windows-Setup.exe'
           Copy-Item $installers[0].FullName $asset
+          $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            gh release create $env:GITHUB_REF_NAME $asset --verify-tag --title "PageHub $env:GITHUB_REF_NAME" --generate-notes --latest=false
+            gh release create $env:GITHUB_REF_NAME $asset --verify-tag --title "PageHub $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false
             if ($LASTEXITCODE -ne 0) { throw 'Could not publish tagged release' }
             return
           }
@@ -78,6 +79,6 @@ jobs:
           git push origin "$($env:GITHUB_SHA):refs/tags/$tag"
           if ($LASTEXITCODE -ne 0) { throw "Could not create $tag" }
           $run = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/attempts/$env:GITHUB_RUN_ATTEMPT"
-          $notes = "Windows x64 · [构建 $build]($run) · $env:GITHUB_SHA"
+          $notes = "Windows x64 · [构建 $build]($run) · $env:GITHUB_SHA · $license"
           gh release create $tag $asset --verify-tag --title $title --notes $notes "--latest=$($latest.ToString().ToLowerInvariant())"
           if ($LASTEXITCODE -ne 0) { throw "Could not publish $tag" }

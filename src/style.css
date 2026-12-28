@@ -780,6 +780,7 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 #location-actions button:hover, .cloud-location button:hover, #reset-ai-prompt:hover { text-decoration: underline; text-underline-offset: 3px; }
 #location-actions button:last-child { color: #a74638; }
 .cloud-location { display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center; gap: 14px; border-top: 1px solid var(--rule); padding: 13px 0; }
+.location-buttons { display: flex; flex-wrap: wrap; gap: 10px; }
 .cloud-location b { padding: 2px 8px; background: var(--band); color: var(--ink-3); border-radius: 5px; font-size: 11px; font-weight: 500; }
 .cloud-location:first-child b { background: var(--lime-2); color: var(--lime-ink); }
 .cloud-location span { overflow-wrap: anywhere; font-weight: 600; }
@@ -845,11 +846,14 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 .about-note { margin: 0; color: var(--ink-4); font-size: 11.5px; line-height: 1.6; text-wrap: pretty; }
 #about-status { white-space: pre-line; overflow-wrap: anywhere; user-select: text; }
 #about-status:empty { display: none; }
+.extension-stores { border-bottom: 1px solid var(--rule); }
+.extension-stores > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-top: 1px solid var(--rule); }
+.extension-stores strong { display: block; margin-bottom: 2px; }
 #extension-dialog details { border-top: 1px solid var(--rule); padding-top: 14px; }
 #extension-dialog summary { cursor: pointer; color: var(--ink-2); }
 #extension-dialog details .hint { margin-top: 8px; }
 #export-extension { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
-#extension-status { user-select: text; }
+#extension-status { user-select: text; white-space: pre-line; }
 .preferences .bulk-sources { background: var(--band); }
 .preferences .bulk-source { border-radius: 6px; }
 .preferences .bulk-source.active { color: var(--ink); background: var(--paper); }

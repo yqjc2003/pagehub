@@ -1,4 +1,5 @@
 use crate::onedrive::auth::Account;
+use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::Path};
@@ -13,6 +14,10 @@ pub struct Location {
     pub name: String,
     pub enabled: bool,
     pub mode: String,
+    #[serde(default)]
+    synced_ms: Option<i64>,
+    #[serde(default)]
+    backup: BackupSchedule,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onedrive: Option<Account>,
@@ -33,7 +38,7 @@ impl Location {
     fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id":self.id,"name":self.name,"enabled":self.enabled,"mode":self.mode,
-            "provider": self.provider(),
+            "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
             "expired": self.provider()=="baidu" && self.token().is_err()
@@ -65,6 +70,8 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             dav: Some(dav),
             onedrive: None,
             enabled: false,
+            synced_ms: None,
+            backup: BackupSchedule::default(),
             token: None,
             expires_at: 0,
         });
@@ -81,6 +88,8 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             dav: None,
             onedrive: None,
             enabled: false,
+            synced_ms: None,
+            backup: BackupSchedule::default(),
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
         });
@@ -146,7 +155,9 @@ fn upsert(
     {
         return Err("请输入位置名称并选择同步方式".into());
     }
-    let item = Location {
+    let mut item = Location {
+        synced_ms: None,
+        backup: BackupSchedule::default(),
         id: edit
             .id
             .clone()
@@ -186,6 +197,14 @@ fn upsert(
             .is_some_and(|(a, b)| a.root_id != b.root_id)
         {
             return Err("此位置已绑定其他 OneDrive 文件夹，请重新选择原账号或添加新位置".into());
+        }
+        let same_target = match (&old.dav, &item.dav) {
+            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
+            _ => item.onedrive.is_some() || old.token == item.token,
+        };
+        if same_target {
+            item.synced_ms = old.synced_ms;
+            item.backup = old.backup;
         }
         *old = item;
     } else {
@@ -252,6 +271,8 @@ fn change(items: &mut Vec<Location>, id: &str, remove: bool) -> Result<(), Strin
     } else if idx != 0 {
         items.swap(0, idx);
         items[0].mode = "bidirectional".into();
+        items[0].backup = BackupSchedule::default();
+        items[idx].backup = BackupSchedule::default();
     }
     Ok(())
 }
@@ -269,56 +290,372 @@ async fn sync(
     app: &tauri::AppHandle,
     item: &Location,
     storage: &HashMap<String, String>,
-    expected: Option<i64>,
+    plan: &mut SyncPlan,
 ) -> Outcome {
-    let mode = if expected.is_some() {
+    let mode = if plan.replica.is_some() {
         "push"
     } else {
         &item.mode
     };
-    if let Some(mut dav) = item.dav.clone() {
+    // Capture the upper sequence before networking. Edits during transfer
+    // must stay pending even when the frozen snapshot uploads successfully.
+    plan.cut = crate::database(app)
+        .ok()
+        .and_then(|db| crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok());
+    if mode == "bidirectional" && plan.resolution.is_none() && plan.publishing.is_none() {
+        let dir = crate::data_dir(app)?;
+        plan.ancestor = plan
+            .cut
+            .as_ref()
+            .and_then(|cut| crate::sync_merge::ancestor(&dir, cut));
+    }
+    let result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
-        crate::webdav::sync(app.clone(), storage, dav, expected).await
+        crate::webdav::sync(app.clone(), storage, dav, plan).await
     } else if item.onedrive.is_some() {
-        crate::onedrive::sync(app, storage, &item.id, mode, expected).await
+        crate::onedrive::sync(app, storage, &item.id, mode, plan).await
     } else {
         crate::baidu_auth::sync(
             app.clone(),
             storage,
             mode.into(),
             item.token()?.to_owned(),
-            expected,
+            plan,
         )
         .await
+    };
+    if plan.merged.is_some() {
+        // The remote version was integrated, but a newer local version still needs publishing.
+        return result;
+    }
+    if let Ok((_, Some(time))) = &result {
+        // Reopen after a restore to let the journal establish the new baseline.
+        if let Ok(db) = crate::database(app) {
+            if let Some(cut) = plan.cut.as_ref() {
+                if cut.acknowledge(&db, *time).is_ok()
+                    && plan.replica.is_none()
+                    && mode == "bidirectional"
+                {
+                    if let Ok(dir) = crate::data_dir(app) {
+                        // The cache is optional. Its absence must never break snapshot sync.
+                        let _ = crate::sync_merge::remember(&dir, &db, cut, *time);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+// Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
+async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), String> {
+    if item.synced_ms == Some(time) {
+        return Ok(());
+    }
+    let _config = CONFIG_LOCK.lock().await;
+    let mut items = load(dir)?;
+    let current = items
+        .iter_mut()
+        .find(|i| i.id == item.id)
+        .ok_or("同步位置不存在")?;
+    current.synced_ms = Some(time);
+    save(dir, &items)
+}
+
+const HOUR: i64 = 3_600_000;
+const RETRY: i64 = 300_000;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct BackupSchedule {
+    #[serde(default)]
+    last_ms: Option<i64>,
+    #[serde(default)]
+    retry_ms: Option<i64>,
+}
+
+impl BackupSchedule {
+    fn due(self, synced: Option<i64>, time: i64, now: i64) -> Option<i64> {
+        if let Some(retry) = self.retry_ms {
+            return Some(retry.min(now.saturating_add(RETRY)));
+        }
+        if synced == Some(time) {
+            return None;
+        }
+        Some(
+            self.last_ms
+                .map_or(now, |last| last.min(now).saturating_add(HOUR)),
+        )
+    }
+    fn finish(&mut self, now: i64, failed: bool) {
+        if failed {
+            self.retry_ms = Some(now.saturating_add(RETRY));
+        } else {
+            self.last_ms = Some(now);
+            self.retry_ms = None;
+        }
     }
 }
+
+#[derive(Clone, Copy)]
+enum BackupRequest<'a> {
+    Startup,
+    Due,
+    All,
+    One(&'a str),
+}
+
+impl BackupRequest<'_> {
+    fn runs(self, item: &Location, time: i64, now: i64) -> bool {
+        match self {
+            Self::Startup => false,
+            Self::All => true,
+            Self::One(id) => item.id == id,
+            Self::Due => {
+                item.enabled
+                    && item
+                        .backup
+                        .due(item.synced_ms, time, now)
+                        .is_some_and(|due| due <= now)
+            }
+        }
+    }
+}
+
+async fn record_backup(dir: &Path, item: &Location) -> Result<(), String> {
+    let _config = CONFIG_LOCK.lock().await;
+    let mut locations = load(dir)?;
+    let current = locations
+        .iter_mut()
+        .skip(1)
+        .find(|i| i.id == item.id)
+        .ok_or("从库已变化")?;
+    current.synced_ms = item.synced_ms;
+    current.backup = item.backup;
+    save(dir, &locations)
+}
+
+async fn backup_replicas(
+    app: &tauri::AppHandle,
+    dir: &Path,
+    storage: &HashMap<String, String>,
+    replicas: &[Location],
+    time: i64,
+    request: BackupRequest<'_>,
+    enabled: bool,
+    report: &mut Report,
+) -> Result<(), String> {
+    for original in replicas {
+        let mut item = original.clone();
+        if request.runs(&item, time, chrono::Utc::now().timestamp_millis()) {
+            if crate::collection_clock(&crate::database(app)?)? != time {
+                report.pending = true;
+                break;
+            }
+            let mut plan = SyncPlan::replica(time);
+            plan.automatic = matches!(request, BackupRequest::Due);
+            let result = sync(app, &item, storage, &mut plan).await;
+            let failed = result.is_err();
+            let msg = match result {
+                Ok((msg, Some(t))) => {
+                    item.synced_ms = Some(t);
+                    msg
+                }
+                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
+                Err(e) if e == LOCAL_CHANGED => {
+                    report.pending = true;
+                    break;
+                }
+                Err(e) => format!("备份失败：{e}"),
+            };
+            item.backup
+                .finish(chrono::Utc::now().timestamp_millis(), failed);
+            record_backup(dir, &item).await?;
+            report.messages.push(format!("{}：{msg}", item.name));
+        }
+        if enabled && item.enabled {
+            let now = chrono::Utc::now().timestamp_millis();
+            if let Some(due) = item.backup.due(item.synced_ms, time, now) {
+                let next = if matches!(request, BackupRequest::Startup) {
+                    due.max(now + 60_000)
+                } else {
+                    due
+                };
+                report.next_replica_ms =
+                    Some(report.next_replica_ms.map_or(next, |other| other.min(next)));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Timer retries never contact the primary. Only a version already accepted
+// by the current primary is eligible for replication.
+#[tauri::command]
+pub async fn cloud_replicas(
+    app: tauri::AppHandle,
+    local_storage: HashMap<String, String>,
+    primary_id: String,
+    target: Option<String>,
+) -> Result<Report, String> {
+    let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
+    let dir = crate::data_dir(&app)?;
+    let items = load(&dir)?;
+    let (primary, replicas) = items.split_first().ok_or("请先配置主库")?;
+    let mut report = Report::default();
+    if primary.id != primary_id || (target.is_none() && !primary.enabled) {
+        return Ok(report);
+    }
+    if target
+        .as_ref()
+        .is_some_and(|id| !replicas.iter().any(|i| &i.id == id))
+    {
+        return Err("从库已变化，请重试".into());
+    }
+    let time = crate::collection_clock(&crate::database(&app)?)?;
+    if primary.synced_ms != Some(time) {
+        if target.is_some() {
+            return Err("本机有尚未同步到主库的修改，请先点「同步全部」".into());
+        }
+        report.pending = true;
+        return Ok(report);
+    }
+    let request = target
+        .as_deref()
+        .map_or(BackupRequest::Due, BackupRequest::One);
+    backup_replicas(
+        &app,
+        &dir,
+        &local_storage,
+        replicas,
+        time,
+        request,
+        primary.enabled,
+        &mut report,
+    )
+    .await?;
+    report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
+    Ok(report)
+}
+
+#[derive(Default, Serialize)]
+pub struct Report {
+    messages: Vec<String>,
+    synced: Option<i64>,
+    pending: bool,
+    restored: bool,
+    next_replica_ms: Option<i64>,
+    conflict: Option<Conflict>,
+    conflict_reason: Option<String>,
+}
+
 #[tauri::command]
 pub async fn cloud_sync(
     app: tauri::AppHandle,
     local_storage: HashMap<String, String>,
     automatic: bool,
-) -> Result<Vec<String>, String> {
+    startup: bool,
+    resolution: Option<Resolution>,
+) -> Result<Report, String> {
     let _guard = crate::CLOUD_SYNC_LOCK.lock().await;
-    let items = load(&crate::data_dir(&app)?)?;
+    let dir = crate::data_dir(&app)?;
+    let items = load(&dir)?;
     let (primary, replicas) = items.split_first().ok_or("请先配置主库")?;
+    let mut report = Report::default();
     if automatic && !primary.enabled {
-        return Ok(vec![]);
+        return Ok(report);
     }
-    let (msg, time) = sync(&app, primary, &local_storage, None)
-        .await
-        .map_err(|e| format!("{}：{e}", primary.name))?;
-    let mut results = vec![format!("{}：{msg}", primary.name)];
-    if time.is_some() {
-        for item in replicas.iter().filter(|i| !automatic || i.enabled) {
-            let msg = match sync(&app, item, &local_storage, time).await {
-                Ok((msg, Some(_))) => msg,
-                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
-                Err(e) => format!("备份失败：{e}"),
-            };
-            results.push(format!("{}：{msg}", item.name));
+    if resolution
+        .as_ref()
+        .is_some_and(|r| automatic || startup || r.id != primary.id)
+    {
+        return Err("主库已变化，请重新同步".into());
+    }
+    let started = crate::collection_clock(&crate::database(&app)?)?;
+    let mut plan = SyncPlan {
+        started: Some(started),
+        base: primary.synced_ms,
+        automatic,
+        startup,
+        resolution,
+        ..Default::default()
+    };
+    let (msg, mut time) = match sync(&app, primary, &local_storage, &mut plan).await {
+        Err(e) if e == LOCAL_CHANGED => {
+            return Ok(Report {
+                pending: true,
+                ..report
+            })
+        }
+        Err(e) => return Err(format!("{}：{e}", primary.name)),
+        Ok(result) => result,
+    };
+    report.conflict = plan.conflict;
+    report.conflict_reason = plan.conflict_reason;
+    report.pending = plan.pending;
+    if report.conflict.is_some() || report.pending {
+        return Ok(report);
+    }
+    report.messages.push(format!("{}：{msg}", primary.name));
+    if let Some((clock, hash)) = plan.merged {
+        let remote = time.ok_or("合并缺少云端版本")?;
+        report.restored = true;
+        // Keep the previous common base until publication is confirmed.
+        // A failed upload must retry reconciliation against the actual remote.
+        let mut publish = SyncPlan {
+            started: Some(clock),
+            base: Some(remote),
+            publishing: Some(hash),
+            ..Default::default()
+        };
+        let mut current = primary.clone();
+        current.synced_ms = Some(remote);
+        match sync(&app, &current, &local_storage, &mut publish).await {
+            Ok((msg, Some(sent))) if sent == clock => {
+                report.messages.push(format!("{}：{msg}", primary.name));
+                time = Some(sent);
+            }
+            other => {
+                report.pending = true;
+                let reason = match other {
+                    Err(e) if e != LOCAL_CHANGED => e,
+                    _ => "同步期间版本发生变化".into(),
+                };
+                report
+                    .messages
+                    .push(format!("合并结果已保存在本机，尚未上传。{reason}"));
+                return Ok(report);
+            }
         }
     }
-    Ok(results)
+    if let Some(time) = time {
+        record_sync(&dir, primary, time).await?;
+        report.synced = Some(time);
+        report.restored = time != started;
+        if let Ok(db) = crate::database(&app) {
+            // Maintenance never changes the outcome of a completed transfer.
+            let _ = crate::sync_journal::prune(&db, &primary.id, time);
+        }
+        crate::sync_cleanup::local(&dir);
+        backup_replicas(
+            &app,
+            &dir,
+            &local_storage,
+            replicas,
+            time,
+            if !automatic {
+                BackupRequest::All
+            } else if startup {
+                BackupRequest::Startup
+            } else {
+                BackupRequest::Due
+            },
+            primary.enabled,
+            &mut report,
+        )
+        .await?;
+        // The live database may have changed after the immutable snapshot was made.
+        report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -334,6 +671,37 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    #[test]
+    fn replicas_throttle_independently_and_manual_backup_ignores_schedules() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
+            {"id":"one","name":"a","enabled":true,"mode":"push","expires_at":0},
+            {"id":"two","name":"b","enabled":true,"mode":"push","expires_at":0}
+        ]))
+        .unwrap();
+        let now = 10 * HOUR;
+        assert!(!BackupRequest::Startup.runs(&items[0], 1, now));
+        assert!(BackupRequest::Due.runs(&items[0], 1, now));
+        items[0].backup.finish(now, false);
+        items[0].synced_ms = Some(1);
+        items[1].backup.finish(now, true);
+        assert!(!BackupRequest::Due.runs(&items[0], 2, now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, now + RETRY - 1));
+        assert!(BackupRequest::Due.runs(&items[1], 2, now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[0], 1, now + HOUR));
+        assert!(BackupRequest::Due.runs(&items[0], 2, now + HOUR));
+        assert!(BackupRequest::One("one").runs(&items[0], 1, now));
+        assert!(!BackupRequest::One("one").runs(&items[1], 1, now));
+        items[1].enabled = false;
+        assert!(!BackupRequest::Due.runs(&items[1], 2, now + HOUR));
+        assert!(BackupRequest::All.runs(&items[1], 2, now));
+        let dir = tempfile::tempdir().unwrap();
+        save(dir.path(), &items).unwrap();
+        assert_eq!(
+            load(dir.path()).unwrap()[1].backup.retry_ms,
+            Some(now + RETRY)
+        );
+    }
+
     #[test]
     fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{
@@ -417,7 +785,7 @@ mod tests {
         match method {
             Method::PUT => {
                 files.insert(uri.path().into(), body);
-                StatusCode::CREATED.into_response()
+                (StatusCode::CREATED, [("etag", r#""v1""#)]).into_response()
             }
             Method::GET | Method::HEAD => match files.get(uri.path()) {
                 Some(data) => ([("etag", r#""v1""#)], data.clone()).into_response(),
@@ -426,6 +794,322 @@ mod tests {
             _ => StatusCode::OK.into_response(),
         }
     }
+    #[test]
+    fn webdav_uses_verified_delta_or_downloads_snapshot_if_packet_is_missing() {
+        use crate::sync_delta::{tests::open, Cut};
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let config = Config {
+                url: format!("http://{addr}/"),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let db = open(dir.path());
+            db.execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let base = crate::collection_clock(&db).unwrap();
+            let mut first = SyncPlan {
+                cut: Some(Cut::capture(&db, "main", None).unwrap()),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(
+                dir.path(),
+                config.clone(),
+                &mut first,
+                || Ok(open(dir.path())),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            first.cut.unwrap().acknowledge(&db, base).unwrap();
+            let old = files.lock().unwrap()["/app/pagehub/pagehub.db"].clone();
+            db.execute_batch("UPDATE items SET liked=1").unwrap();
+            let target = crate::collection_clock(&db).unwrap();
+            let mut next = SyncPlan {
+                base: Some(base),
+                cut: Some(Cut::capture(&db, "main", Some(base)).unwrap()),
+                ..Default::default()
+            };
+            let result = crate::webdav::sync_location(
+                dir.path(),
+                config.clone(),
+                &mut next,
+                || Ok(open(dir.path())),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert!(result.0.contains("已附加增量包"));
+            for valid in [true, false] {
+                let receiver = tempfile::tempdir().unwrap();
+                fs::write(receiver.path().join("pagehub.sqlite3"), &old).unwrap();
+                if !valid {
+                    files
+                        .lock()
+                        .unwrap()
+                        .retain(|name, _| !name.contains("pagehub.delta-"));
+                }
+                let mut backups = 0;
+                let report = crate::webdav::sync_location(
+                    receiver.path(),
+                    config.clone(),
+                    &mut SyncPlan {
+                        base: Some(base),
+                        startup: true,
+                        ..Default::default()
+                    },
+                    || Ok(open(receiver.path())),
+                    |p| {
+                        assert!(p.is_none());
+                        backups += 1;
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(report.0.contains("增量还原"), valid, "{report:?}");
+                assert_eq!(backups, 1);
+                assert_eq!(report.1, Some(target));
+                assert!(open(receiver.path())
+                    .query_row("SELECT liked FROM items", [], |r| r.get::<_, bool>(0))
+                    .unwrap());
+            }
+            server.abort();
+        });
+    }
+    #[test]
+    fn webdav_merge_checks_remote_again_before_publishing_and_preserves_both_devices() {
+        use crate::sync_delta::{tests::open, Cut};
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let writer = open(a.path());
+            writer
+                .execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let base = crate::collection_clock(&writer).unwrap();
+            let sync = async |dir: &Path, plan: &mut SyncPlan| {
+                crate::webdav::sync_location(
+                    dir,
+                    config.clone(),
+                    plan,
+                    || Ok(open(dir)),
+                    |_| Ok(()),
+                )
+                .await
+            };
+            sync(a.path(), &mut SyncPlan::default()).await.unwrap();
+            let cut = Cut::capture(&writer, "main", None).unwrap();
+            cut.acknowledge(&writer, base).unwrap();
+            sync(b.path(), &mut SyncPlan::default()).await.unwrap();
+            let receiver = open(b.path());
+            let first = Cut::capture(&receiver, "main", None).unwrap();
+            first.acknowledge(&receiver, base).unwrap();
+            crate::sync_merge::remember(b.path(), &receiver, &first, base).unwrap();
+            writer.execute_batch("UPDATE items SET liked=1").unwrap();
+            let mut push = SyncPlan {
+                base: Some(base),
+                cut: Some(Cut::capture(&writer, "main", Some(base)).unwrap()),
+                ..Default::default()
+            };
+            let remote = sync(a.path(), &mut push).await.unwrap().1.unwrap();
+            receiver
+                .execute_batch("UPDATE items SET title='on b'")
+                .unwrap();
+            let local = crate::collection_clock(&receiver).unwrap();
+            let plan = || {
+                let cut = Cut::capture(&receiver, "main", Some(base)).unwrap();
+                SyncPlan {
+                    base: Some(base),
+                    started: Some(local),
+                    ancestor: crate::sync_merge::ancestor(b.path(), &cut),
+                    cut: Some(cut),
+                    ..Default::default()
+                }
+            };
+            let mut startup = plan();
+            startup.startup = true;
+            assert_eq!(sync(b.path(), &mut startup).await.unwrap().1, None);
+            assert!(startup.pending && startup.conflict.is_none());
+            let mut merge = plan();
+            assert_eq!(sync(b.path(), &mut merge).await.unwrap().1, Some(remote));
+            assert!(
+                merge.staged_hash.is_some(),
+                "expected the delta to be replayed on the common snapshot"
+            );
+            let (clock, hash) = merge.merged.unwrap();
+            assert!(clock > local && clock > remote);
+            let mut send = SyncPlan {
+                started: Some(clock),
+                base: Some(remote),
+                publishing: Some(hash),
+                ..Default::default()
+            };
+            let path = "/app/pagehub/pagehub.db";
+            let original = files.lock().unwrap()[path].clone();
+            // A third writer replaces the remote with a different DB at the same millisecond.
+            let changed = b.path().join("third.db");
+            fs::write(&changed, &original).unwrap();
+            rusqlite::Connection::open(&changed)
+                .unwrap()
+                .execute_batch("INSERT INTO settings VALUES('test','changed')")
+                .unwrap();
+            let third = Bytes::from(fs::read(&changed).unwrap());
+            files.lock().unwrap().insert(path.into(), third.clone());
+            assert_eq!(sync(b.path(), &mut send).await.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(files.lock().unwrap()[path], third);
+            files.lock().unwrap().insert(path.into(), original);
+            assert_eq!(sync(b.path(), &mut send).await.unwrap().1, Some(clock));
+            sync(
+                a.path(),
+                &mut SyncPlan {
+                    base: Some(remote),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            for dir in [a.path(), b.path()] {
+                let db = open(dir);
+                assert_eq!(crate::collection_clock(&db).unwrap(), clock);
+                assert_eq!(
+                    db.query_row("SELECT title FROM items WHERE liked=1", [], |r| r
+                        .get::<_, String>(0))
+                        .unwrap(),
+                    "on b"
+                );
+                assert!(db.prepare("SELECT * FROM merge_origin").is_err());
+            }
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn webdav_incremental_upload_then_replay_merge_and_manual_checkpoint() {
+        use crate::sync_batch::tests::{accept, automatic};
+        use crate::sync_delta::tests::open;
+        tauri::async_runtime::block_on(async {
+            let files = Files::default();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config {
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                username: "u".into(),
+                password: "p".into(),
+                mode: "bidirectional".into(),
+                allow_invalid_cert: false,
+            };
+            let router = Router::new().fallback(any(dav)).with_state(files.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            let writer = open(a.path());
+            writer
+                .execute_batch("INSERT INTO items(title) VALUES('before')")
+                .unwrap();
+            let sync = async |dir: &Path, plan: &mut SyncPlan| {
+                crate::webdav::sync_location(
+                    dir,
+                    config.clone(),
+                    plan,
+                    || Ok(open(dir)),
+                    |_| Ok(()),
+                )
+                .await
+            };
+            sync(a.path(), &mut SyncPlan::default()).await.unwrap();
+            let base = accept(&writer, a.path());
+            let mut current = base;
+            let db_path = "/app/pagehub/pagehub.db";
+            let clock_path = "/app/pagehub/pagehub.sync.json";
+            let original = files.lock().unwrap()[db_path].clone();
+            sync(b.path(), &mut SyncPlan::default()).await.unwrap();
+            let second = open(b.path());
+            assert_eq!(accept(&second, b.path()), base);
+            for sql in [
+                "UPDATE items SET liked=1",
+                "INSERT INTO reader_notes(item_id,body) SELECT id,'note' FROM items",
+            ] {
+                writer.execute_batch(sql).unwrap();
+                let report = sync(a.path(), &mut automatic(&writer, a.path(), current))
+                    .await
+                    .unwrap();
+                assert!(report.0.contains("增量上传"), "{report:?}");
+                current = accept(&writer, a.path());
+                assert_eq!(files.lock().unwrap()[db_path], original);
+            }
+            let good = files.lock().unwrap()[clock_path].clone();
+            let mut clock: serde_json::Value = serde_json::from_slice(&good).unwrap();
+            assert_eq!(clock["updates"].as_array().unwrap().len(), 2);
+            clock["updated_ms"] = serde_json::json!(1);
+            files
+                .lock()
+                .unwrap()
+                .insert(clock_path.into(), Bytes::from(clock.to_string()));
+            assert!(sync(b.path(), &mut automatic(&second, b.path(), base))
+                .await
+                .is_err());
+            assert_eq!(crate::collection_clock(&second).unwrap(), base);
+            files.lock().unwrap().insert(clock_path.into(), good);
+            let empty = tempfile::tempdir().unwrap();
+            assert_eq!(
+                sync(empty.path(), &mut SyncPlan::default())
+                    .await
+                    .unwrap()
+                    .1,
+                Some(current)
+            );
+            assert_eq!(
+                crate::list_notes_in_db(&open(empty.path()), None).unwrap()[0].body,
+                "note"
+            );
+            second
+                .execute_batch("UPDATE items SET title='my own title'")
+                .unwrap();
+            let mut merge = automatic(&second, b.path(), base);
+            sync(b.path(), &mut merge).await.unwrap();
+            assert!(
+                merge.merged.is_some() && merge.staged_hash.is_some(),
+                "{:?}",
+                merge.conflict_reason
+            );
+            assert_eq!(
+                second
+                    .query_row("SELECT title FROM items WHERE liked=1", [], |r| r
+                        .get::<_, String>(0))
+                    .unwrap(),
+                "my own title"
+            );
+            let mut manual = automatic(&writer, a.path(), current);
+            manual.automatic = false;
+            sync(a.path(), &mut manual).await.unwrap();
+            let remote = files.lock().unwrap();
+            assert_ne!(remote[db_path], original);
+            let reset: serde_json::Value = serde_json::from_slice(&remote[clock_path]).unwrap();
+            assert_eq!(reset["version"], 2);
+            assert_eq!(reset["updated_ms"], current);
+            assert!(reset.get("updates").is_none());
+            server.abort();
+        });
+    }
+
     #[test]
     fn replicas_can_restore_and_continue_without_original() {
         tauri::async_runtime::block_on(async {
@@ -437,7 +1121,7 @@ mod tests {
             {
                 let conn = db().unwrap();
                 crate::initialize_database(&conn).unwrap();
-                crate::image_store::insert(&conn, 1, &image).unwrap();
+                crate::image_store::insert(&conn, crate::identity::ID1, &image).unwrap();
                 conn.execute(
                     "INSERT INTO settings VALUES ('ai_system_prompt','device-only-prompt')",
                     [],
@@ -477,7 +1161,11 @@ mod tests {
                 crate::webdav::sync_location(
                     &dir,
                     config,
-                    if name == "original" { None } else { Some(100) },
+                    &mut if name == "original" {
+                        SyncPlan::default()
+                    } else {
+                        SyncPlan::replica(100)
+                    },
                     db,
                     |_| Ok(()),
                 )
@@ -511,7 +1199,25 @@ mod tests {
             db().unwrap()
                 .execute("UPDATE sync_clock SET updated_ms=0", [])
                 .unwrap();
-            crate::webdav::sync_location(&dir, config.clone(), None, db, |p| {
+            let mut startup = SyncPlan {
+                startup: true,
+                ..Default::default()
+            };
+            let interrupted =
+                crate::webdav::sync_location(&dir, config.clone(), &mut startup, db, |p| {
+                    assert!(p.is_none());
+                    db()?
+                        .execute("UPDATE sync_clock SET updated_ms=1", [])
+                        .unwrap();
+                    Ok(())
+                })
+                .await;
+            assert_eq!(interrupted.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 1);
+            db().unwrap()
+                .execute("UPDATE sync_clock SET updated_ms=0", [])
+                .unwrap();
+            crate::webdav::sync_location(&dir, config.clone(), &mut SyncPlan::default(), db, |p| {
                 assert!(p.is_none());
                 Ok(())
             })
@@ -535,7 +1241,7 @@ mod tests {
                 "device-only-prompt"
             );
             assert_eq!(
-                crate::image_store::refs(&db().unwrap(), Some(1)).unwrap()[0]
+                crate::image_store::refs(&db().unwrap(), Some(crate::identity::ID1)).unwrap()[0]
                     .bytes(&dir)
                     .await
                     .unwrap(),
@@ -544,12 +1250,49 @@ mod tests {
             db().unwrap()
                 .execute("UPDATE sync_clock SET updated_ms=200", [])
                 .unwrap();
-            crate::webdav::sync_location(&dir, config, None, db, |p| {
-                assert!(p.is_some());
-                Ok(())
+            let mut check = SyncPlan {
+                startup: true,
+                base: Some(100),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(&dir, config.clone(), &mut check, db, |_| {
+                panic!("startup upload")
             })
             .await
             .unwrap();
+            assert!(check.pending);
+            let mut conflict = SyncPlan {
+                base: Some(50),
+                ..Default::default()
+            };
+            crate::webdav::sync_location(&dir, config.clone(), &mut conflict, db, |_| {
+                panic!("conflict overwrite")
+            })
+            .await
+            .unwrap();
+            assert_eq!(conflict.conflict.unwrap().remote, 100);
+            let result = crate::webdav::sync_location(
+                &dir,
+                config,
+                &mut SyncPlan {
+                    base: Some(100),
+                    ..Default::default()
+                },
+                db,
+                |p| {
+                    assert!(p.is_some());
+                    db()?
+                        .execute("UPDATE sync_clock SET updated_ms=201", [])
+                        .unwrap();
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.1, Some(200));
+            assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 201);
+            record_sync(&dir, &items[0], 200).await.unwrap();
+            assert_eq!(load(&dir).unwrap()[0].synced_ms, Some(200));
             let clock: serde_json::Value = serde_json::from_slice(
                 &files.lock().unwrap()["/second/app/pagehub/pagehub.sync.json"],
             )

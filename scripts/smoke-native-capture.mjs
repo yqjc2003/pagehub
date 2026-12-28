@@ -50,8 +50,13 @@ try {
   const item = db.prepare('SELECT title, body, content_type FROM items WHERE url = ?');
   const row = item.get(url);
   const saved = item.get(selectedUrl);
-  const inspirations = db.prepare("SELECT url,title,body,tags FROM items WHERE content_type='note' ORDER BY id").all();
+  const inspirations = db.prepare("SELECT url,title,body,tags FROM items WHERE content_type='note' ORDER BY created_at, id").all();
   db.close();
+  const journal = new DatabaseSync(join(dir, 'sync-local.db'), { readOnly: true });
+  const pending = journal.prepare("SELECT count(DISTINCT entity_id) AS items, count(DISTINCT device_id) AS devices FROM sync_changes WHERE entity_type='article' AND operation='create'").get();
+  const cursors = journal.prepare("SELECT location_id, sequence, snapshot_ms FROM sync_cursors").all();
+  journal.close();
+  if (pending.items !== 4 || pending.devices !== 1 || cursors.length) throw Error('独立收录变更或同步游标不正确');
   if (inspirations.length !== 2 || inspirations.some(note => note.url !== null || note.title !== '来源页面' || !note.body.includes(url) || note.tags !== '[]')) throw Error('同网址独立灵感或来源保存失败');
   if (!inspirations[0].body.includes('&lt;script&gt;') || !inspirations[1].body.includes('同网址另一条选中文字')) throw Error('选中文本转义或保存失败');
   if (!row || !row.body.includes('独立收录正文')) throw Error('网页正文未保存');

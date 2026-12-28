@@ -23,4 +23,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME 'pagehub-extension.zip' --title "PageHub Browser Extension $env:GITHUB_REF_NAME" --generate-notes --latest=false
+          $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
+          gh release create $env:GITHUB_REF_NAME 'pagehub-extension.zip' --title "PageHub Browser Extension $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false

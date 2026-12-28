@@ -457,6 +457,12 @@ p {
   color: var(--ink-2);
 }
 
+.store-links {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 20px;
+}
+
 .pair a,
 .local a {
   display: inline-block;

@@ -271,9 +271,17 @@
       <button type="button" id="tab-local">本地备份</button>
     </div>
     <section id="cloud-panel" class="backup-actions" hidden>
+      <section id="cloud-conflict" class="cloud-recovery" hidden>
+        <strong>请选择要保留的版本</strong>
+        <p id="conflict-detail"></p>
+        <div class="backup-buttons">
+          <button id="conflict-local" class="backup-secondary" type="button">以本地为准</button>
+          <button id="conflict-cloud" class="backup-secondary" type="button">以云端为准</button>
+        </div>
+      </section>
       <section id="cloud-recovery" class="cloud-recovery" hidden><strong>选择要保留的数据</strong><p>云端数据库或时间文件缺失，无法判断哪份更新。选择本地会先备份已有的云端数据库。选择云端会先备份本地并校验云端数据库。缺少云端数据库时只能选择本地。</p><div class="backup-buttons"><button id="cloud-recover-local" class="backup-secondary" type="button">以本地为准</button><button id="cloud-recover-cloud" class="backup-secondary" type="button">以云端为准</button></div></section>
       <div><h3 id="location-title">备份位置</h3>
-        <p class="hint">主库按设定方向同步，从库只接收备份。自动同步在启动时及之后每小时运行。</p>
+        <p class="hint">双向主库自动同步时优先上传增量，自动合并互不冲突的修改。要生成完整快照，请在资料最新的设备上点「同步全部」。从库有新版本时每小时自动备份一次，失败后 5 分钟重试。可点「立即备份」单独更新从库。开启自动同步后，启动时和每小时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。</p>
       </div>
       <div id="locations"></div>
       <p id="cloud-progress-text" role="status"></p>
@@ -326,7 +334,7 @@
       <footer class="settings-foot"><button type="button" data-backup-cancel>取消</button><button class="primary" type="submit">测试并保存</button></footer>
     </form>
       <form id="cloud-auth-form" class="backup-actions" hidden>
-      <p class="hint">数据保存在 /apps/PageHub/pagehub.db，缺少的图片会先上传。</p>
+      <p class="hint">数据保存在 /apps/PageHub/，请一起保留 pagehub.db、pagehub.sync.json 和 assets/ 图片。</p>
       <label>位置名称<input id="baidu-name" maxlength="64" required></label>
       <label class="mcp-switch"><input role="switch" id="baidu-enabled" type="checkbox">自动同步</label>
       <label>主库同步方式<select id="baidu-mode"><option value="bidirectional">读写：双向同步</option><option value="pull">只读：从百度网盘获取</option><option value="push">只写：推送到百度网盘</option></select></label>
@@ -367,7 +375,7 @@
         <dd><a href="https://github.com/yqjc2003/pagehub">GitHub 仓库 <span aria-hidden="true">↗</span></a></dd>
       </div>
     </dl>
-    <p class="about-note">收藏默认保存在本机，可选云端同步。<br>Apache-2.0 开源。</p>
+    <p class="about-note">收藏默认保存在本机，可选云端同步。<br>MIT + NO CLAUDE 许可证（MITNC-1.0）</p>
     <p id="about-status" role="status"></p>
   </div>
 </dialog>
@@ -376,18 +384,28 @@
   <div class="stack">
     <div class="app-brand">
       <img src="pagehub.svg" alt="" width="44" height="44">
-      <div><h3>PageHub 网页收录</h3><p class="hint">在 Microsoft Edge 加载项商店点击“获取”，确认添加扩展。</p></div>
+      <div><h3>PageHub 网页收录</h3><p class="hint">选择常用浏览器，打开商店并确认添加扩展。</p></div>
     </div>
+    <div class="extension-stores">
+      <div>
+        <div><strong>Google Chrome</strong><p class="hint">在 Chrome 应用商店点击“添加至 Chrome”。</p></div>
+        <button id="open-chrome-extension" data-browser="chrome" class="backup-secondary" type="button" aria-label="用 Google Chrome 打开商店">打开商店 ↗</button>
+      </div>
+      <div>
+        <div><strong>Microsoft Edge</strong><p class="hint">在 Microsoft Edge 加载项商店点击“获取”。</p></div>
+        <button id="open-edge-extension" data-browser="edge" class="backup-secondary" type="button" aria-label="用 Microsoft Edge 打开商店">打开商店 ↗</button>
+      </div>
+      <div class="hint"><span>Mozilla Firefox</span><span>暂未上架</span></div>
+    </div>
+    <p id="extension-status" role="status"></p>
     <p>安装后，点击工具栏的 PageHub 图标，或在网页空白处右键选择“收录”，即可把当前网页保存到本机资料库。无需保持客户端运行或开启 MCP 服务。</p>
     <p>只想保存一部分时，右键选择“收录指定元素”，点击高亮区域。用 ↑ 或 ↓ 调整范围，按 Enter 收录，按 Esc 取消。</p>
     <details>
-      <summary>Chrome 或手动安装</summary>
+      <summary>手动安装（Chrome / Edge）</summary>
       <p class="hint">将 ZIP 解压到固定文件夹。在 Chrome 打开 chrome://extensions，或在 Edge 打开 edge://extensions。开启开发者模式，选择“加载解压缩的扩展”，选中包含 manifest.json 的文件夹并保留它。</p>
       <button id="export-extension" class="text-button" type="button">保存 ZIP 插件包</button>
     </details>
-    <p id="extension-status" role="status"></p>
   </div>
-  <footer class="settings-foot"><button id="open-edge-extension" class="primary" type="button">用 Microsoft Edge 打开商店 ↗</button></footer>
 </dialog>
 <template id="image-retry-icon">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6M3 17l5-5 4 4 3-3 6 6M18 2v8m-3-3 3 3 3-3"/><circle cx="9" cy="8.5" r="1.4"/></svg>

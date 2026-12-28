@@ -3,7 +3,7 @@
   Builds a Chrome, Edge or Firefox store ZIP of the PageHub browser extension.
 
 .DESCRIPTION
-  Copies only runtime files into a staging directory, strips the manifest "key"
+  Copies runtime files and the license into a staging directory, strips the manifest "key"
   field (which pins the unpacked development ID and does not belong in a store
   upload), validates icons and version metadata, and writes a ZIP whose entries
   sit at the archive root (no wrapping folder), which is what the stores expect.
@@ -110,6 +110,7 @@ if ($manifest.PSObject.Properties.Name -contains 'key') {
 $staging = Join-Path ([System.IO.Path]::GetTempPath()) ("pagehub-ext-" + [guid]::NewGuid().ToString('N'))
 try {
   New-Item -ItemType Directory -Path $staging -Force | Out-Null
+  Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $staging
   foreach ($name in $runtime) {
     $target = Join-Path $staging $name
     New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null

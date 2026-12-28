@@ -149,7 +149,7 @@ pub fn save(dir: &Path, source: String, mime: String, bytes: &[u8]) -> Result<Im
     Ok(image)
 }
 
-pub fn refs(conn: &Connection, id: Option<i64>) -> Result<Vec<ImageRef>, String> {
+pub fn refs(conn: &Connection, id: Option<&str>) -> Result<Vec<ImageRef>, String> {
     let sql = if id.is_some() {
         "SELECT source,mime,hash,size FROM image_refs WHERE item_id=?1"
     } else {
@@ -176,7 +176,7 @@ pub fn refs(conn: &Connection, id: Option<i64>) -> Result<Vec<ImageRef>, String>
 }
 
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS image_refs (
-    item_id INTEGER NOT NULL, source TEXT NOT NULL, mime TEXT NOT NULL,
+    item_id TEXT NOT NULL, source TEXT NOT NULL, mime TEXT NOT NULL,
     hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY(item_id,source))";
 
 pub fn legacy(conn: &Connection) -> Result<bool, String> {
@@ -205,12 +205,12 @@ pub fn migrate(conn: &Connection, dir: &Path) -> Result<(), String> {
     tx.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
     {
         let mut stmt = tx
-            .prepare("SELECT item_id,source,mime,data FROM item_images")
+            .prepare("SELECT CAST(item_id AS TEXT),source,mime,data FROM item_images")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
-                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(0)?,
                     r.get(1)?,
                     r.get(2)?,
                     r.get::<_, Vec<u8>>(3)?,
@@ -221,7 +221,7 @@ pub fn migrate(conn: &Connection, dir: &Path) -> Result<(), String> {
             let (id, source, mime, data) = row.map_err(|e| e.to_string())?;
             let image = save(dir, source, mime, &data)?;
             image.cached(dir)?;
-            insert(&tx, id, &image)?;
+            insert(&tx, &id, &image)?;
         }
     }
     tx.execute_batch("DROP TABLE item_images")
@@ -234,7 +234,7 @@ pub fn migrate(conn: &Connection, dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("图片已迁移，压实数据库失败：{e}"))
 }
 
-pub fn insert(conn: &Connection, id: i64, image: &ImageRef) -> Result<(), String> {
+pub fn insert(conn: &Connection, id: &str, image: &ImageRef) -> Result<(), String> {
     conn.execute(
         "INSERT INTO image_refs(item_id,source,mime,hash,size) VALUES (?1,?2,?3,?4,?5)",
         params![id, image.source, image.mime, image.hash, image.size],
@@ -245,6 +245,7 @@ pub fn insert(conn: &Connection, id: i64, image: &ImageRef) -> Result<(), String
 
 pub fn prepare_restore(path: &Path, dir: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    crate::initialize_database(&conn)?;
     migrate(&conn, dir)?;
     refs(&conn, None)?;
     Ok(conn)
@@ -314,7 +315,7 @@ mod tests {
                 .unwrap(),
             123
         );
-        assert_eq!(refs(&db, Some(2)).unwrap()[0].source, "two");
+        assert_eq!(refs(&db, Some("2")).unwrap()[0].source, "two");
         let images = refs(&db, None).unwrap();
         assert_eq!(images.len(), 1);
         let image = &images[0];
@@ -322,7 +323,7 @@ mod tests {
         let bytes = fs::read(&file).unwrap();
         assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
         let html =
-            crate::markdown::render_refs("![alt](one)", &refs(&db, Some(1)).unwrap()).unwrap();
+            crate::markdown::render_refs("![alt](one)", &refs(&db, Some("1")).unwrap()).unwrap();
         assert!(html.contains(&format!("pagehub-image:{}", image.hash)));
         pack(&db, &dir).unwrap();
         assert_eq!(

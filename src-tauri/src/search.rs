@@ -21,7 +21,7 @@ pub(super) fn initialize_revisions(db: &Connection) -> Result<()> {
     // Random revisions survive restores and distinguish reused IDs and divergent libraries.
     let tx = db.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS search_revisions(id INTEGER PRIMARY KEY, rev BLOB NOT NULL);
+        "CREATE TABLE IF NOT EXISTS search_revisions(id TEXT PRIMARY KEY, rev BLOB NOT NULL) WITHOUT ROWID;
          INSERT OR IGNORE INTO search_revisions SELECT id, randomblob(16) FROM items;
          CREATE TRIGGER IF NOT EXISTS search_insert AFTER INSERT ON items BEGIN
             INSERT OR REPLACE INTO search_revisions VALUES(new.id, randomblob(16));
@@ -133,20 +133,21 @@ fn refresh_index(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS cache.docs USING fts5(
              title, tags, summary, url, body, tokenize='ascii', content='', contentless_delete=1
-         );
-         CREATE TABLE IF NOT EXISTS cache.versions(id INTEGER PRIMARY KEY, rev BLOB NOT NULL);",
+         );",
     )?;
-    // Version 3 indexes visible text across inline formatting boundaries.
-    if db.query_row("PRAGMA cache.user_version", [], |row| row.get::<_, i64>(0))? < 3 {
+    // FTS5 requires integer rowids. These are private to the disposable index.
+    // Version 4 rebuilds the cache using article UUIDs.
+    if db.query_row("PRAGMA cache.user_version", [], |row| row.get::<_, i64>(0))? < 4 {
         db.execute_batch(
             "INSERT INTO cache.docs(docs) VALUES('delete-all');
-            DELETE FROM cache.versions;
-            PRAGMA cache.user_version=3;",
+            DROP TABLE IF EXISTS cache.versions;
+            CREATE TABLE cache.versions(id TEXT PRIMARY KEY, rev BLOB NOT NULL);
+            PRAGMA cache.user_version=4;",
         )?;
     }
     db.execute_batch(
         "DELETE FROM cache.docs WHERE rowid IN (
-             SELECT v.id FROM cache.versions v LEFT JOIN main.search_revisions r ON r.id=v.id
+             SELECT v.rowid FROM cache.versions v LEFT JOIN main.search_revisions r ON r.id=v.id
              WHERE r.rev IS NOT v.rev
          );
          DELETE FROM cache.versions WHERE NOT EXISTS (
@@ -154,36 +155,27 @@ fn refresh_index(db: &Connection) -> Result<()> {
          );",
     )?;
     let mut changed = db.prepare(
-        "SELECT r.id, i.title, i.tags, i.summary, coalesce(i.url,''), i.body
-         FROM main.search_revisions r LEFT JOIN cache.versions v ON v.id=r.id
-         CROSS JOIN main.items i ON i.id=r.id WHERE v.id IS NULL",
+        "INSERT INTO cache.versions(id,rev)
+         SELECT r.id,r.rev FROM main.search_revisions r LEFT JOIN cache.versions v ON v.id=r.id
+         WHERE v.id IS NULL RETURNING rowid,id",
     )?;
-    let mut insert = db
-        .prepare("INSERT INTO cache.docs(rowid,title,tags,summary,url,body) VALUES(?,?,?,?,?,?)")?;
+    let mut fetch = db.prepare("SELECT title,tags,summary,coalesce(url,''),body FROM main.items WHERE id=?1")?;
+    let mut insert = db.prepare("INSERT INTO cache.docs(rowid,title,tags,summary,url,body) VALUES(?,?,?,?,?,?)")?;
     let mut rows = changed.query([])?;
-    let mut added = false;
-    while let Some(row) = rows.next()? {
-        let id = row.get::<_, i64>(0)?;
-        let tags: Vec<String> = serde_json::from_str(row.get_ref(2)?.as_str()?).unwrap_or_default();
-        insert.execute(params![
-            id,
-            tokens(row.get_ref(1)?.as_str()?),
-            tokens(&tags.join(" ")),
-            tokens(row.get_ref(3)?.as_str()?),
-            tokens(row.get_ref(4)?.as_str()?),
-            tokens(&crate::knowledge::index_text(
-                row.get_ref(5)?.as_str()?,
-                row.get_ref(4)?.as_str()?
-            ))
-        ])?;
-        added = true;
-    }
-    // Publish revisions only after the cursor reading cache.versions is exhausted.
-    if added {
-        db.execute(
-            "INSERT OR IGNORE INTO cache.versions SELECT id, rev FROM main.search_revisions",
-            [],
-        )?;
+    while let Some(entry) = rows.next()? {
+        let slot: i64 = entry.get(0)?;
+        fetch.query_row([entry.get_ref(1)?.as_str()?], |row| {
+            let tags: Vec<String> = serde_json::from_str(row.get_ref(1)?.as_str()?).unwrap_or_default();
+            insert.execute(params![
+                slot,
+                tokens(row.get_ref(0)?.as_str()?),
+                tokens(&tags.join(" ")),
+                tokens(row.get_ref(2)?.as_str()?),
+                tokens(row.get_ref(3)?.as_str()?),
+                tokens(&crate::knowledge::index_text(row.get_ref(4)?.as_str()?, row.get_ref(3)?.as_str()?))
+            ])?;
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -210,7 +202,7 @@ const FIELDS: &str = "i.id, coalesce(i.url,''), i.title, i.created_at, i.summary
 #[schemars(crate = "rmcp::schemars")]
 pub(super) struct Filters {
     /// Restrict results to a single saved item.
-    item_id: Option<i64>,
+    item_id: Option<String>,
     /// Exact tag names. Every listed tag must be present.
     tags: Option<Vec<String>>,
     /// Filter by favourite status. Omit to include both.
@@ -244,8 +236,8 @@ impl Filters {
                 .sql
                 .push_str(&predicate.replace('?', &format!("?{}", result.values.len() + 3)));
         };
-        if let Some(id) = self.item_id {
-            bind("i.id = ?", id.into());
+        if let Some(id) = &self.item_id {
+            bind("i.id = ?", id.clone().into());
         }
         if let Some(tags) = &self.tags {
             if tags.len() > 32 || tags.iter().any(|tag| tag.trim().is_empty()) {
@@ -314,19 +306,15 @@ fn collect(
 ) -> Result<Vec<Item>> {
     let conditions = &filters.sql;
     let sql = if query.expression.is_empty() {
-        format!("SELECT {FIELDS} FROM items i WHERE 1 {conditions} ORDER BY i.id DESC LIMIT ?1 OFFSET ?2")
+        format!("SELECT {FIELDS} FROM items i WHERE 1 {conditions} ORDER BY i.created_at DESC, i.id DESC LIMIT ?1 OFFSET ?2")
     } else {
         // Limit before fetching bodies. FTS5 returns more relevant matches first in ascending order.
-        let join = if conditions.is_empty() {
-            ""
-        } else {
-            "JOIN items i ON i.id=docs.rowid"
-        };
         format!(
             "WITH hits AS MATERIALIZED (
-            SELECT docs.rowid AS rowid, bm25(docs, 10.0, 6.0, 3.0, 2.0, 1.0) AS score FROM cache.docs {join}
-            WHERE docs MATCH ?3 {conditions} ORDER BY score, docs.rowid DESC LIMIT ?1 OFFSET ?2
-        ) SELECT {FIELDS} FROM hits JOIN items i ON i.id=hits.rowid ORDER BY hits.score, i.id DESC"
+            SELECT i.id, bm25(docs, 10.0, 6.0, 3.0, 2.0, 1.0) AS score FROM cache.docs
+            JOIN cache.versions v ON v.rowid=docs.rowid JOIN items i ON i.id=v.id
+            WHERE docs MATCH ?3 {conditions} ORDER BY score, i.created_at DESC, i.id DESC LIMIT ?1 OFFSET ?2
+        ) SELECT {FIELDS} FROM hits JOIN items i ON i.id=hits.id ORDER BY hits.score, i.created_at DESC, i.id DESC"
         )
     };
     let mut stmt = db.prepare(&sql)?;
@@ -343,12 +331,12 @@ fn collect(
     let mut body = db.prepare("SELECT body FROM items WHERE id=?1")?;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: i64 = row.get(0)?;
+        let id: String = row.get(0)?;
         let url = row.get::<_, String>(1)?;
         let content_type = ContentKind::from_stored(row.get_ref(9)?.as_str()?, &url);
         let (excerpt, inspiration) =
             if excerpts != Excerpts::None || content_type == ContentKind::Note {
-                body.query_row([id], |r| {
+                body.query_row([&id], |r| {
                     let source = r.get_ref(0)?.as_str()?;
                     let excerpt = match excerpts {
                         Excerpts::None => None,
@@ -497,8 +485,8 @@ pub(super) fn passages(
     }
     with_index(db, |tx| {
         let mut stmt = tx.prepare(&format!(
-            "SELECT docs.rowid FROM cache.docs JOIN items i ON i.id=docs.rowid
-             WHERE docs MATCH ?3 {} ORDER BY bm25(docs), docs.rowid DESC",
+            "SELECT i.id FROM cache.docs JOIN cache.versions v ON v.rowid=docs.rowid JOIN items i ON i.id=v.id
+             WHERE docs MATCH ?3 {} ORDER BY bm25(docs), i.created_at DESC, i.id DESC",
             filters.sql
         ))?;
         stmt.raw_bind_parameter(3, format!("body : ({})", query.expression))?;
@@ -510,9 +498,9 @@ pub(super) fn passages(
         let mut results = Vec::new();
         let mut skip = offset;
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
+            let id: String = row.get(0)?;
             let (title, url, body): (String, String, String) =
-                fetch.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                fetch.query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let md = crate::export::as_markdown(&body, &url)
                 .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
             let mut byte = 0;
@@ -556,6 +544,7 @@ pub(super) fn passages(
 
 #[cfg(test)]
 mod tests {
+    use crate::identity::{ID1, ID2, ID3};
     use super::*;
 
     fn items(
@@ -575,20 +564,20 @@ mod tests {
         (dir, db)
     }
 
-    fn ids(db: &Connection, query: &str) -> Vec<i64> {
+    fn ids(db: &Connection, query: &str) -> Vec<String> {
         crate::search_items(db, query)
             .unwrap()
             .iter()
-            .map(|i| i.id)
+            .map(|i| i.id.clone())
             .collect()
     }
 
     #[test]
     fn chinese_phrases_literals_and_mixed_keywords() {
         let (_dir, db) = library();
-        db.execute("INSERT INTO items(title, tags, summary, body) VALUES('Rust入门',?1,'简介','我用本地知识库管理收藏的文章 C++ 100% _ [a] 🐱')", [r#"["技术","教程"]"#]).unwrap();
+        db.execute("INSERT INTO items(id,title, tags, summary, body) VALUES('00000000-0000-4000-8000-000000000001','Rust入门',?1,'简介','我用本地知识库管理收藏的文章 C++ 100% _ [a] 🐱')", [r#"["技术","教程"]"#]).unwrap();
         db.execute(
-            "INSERT INTO items(title,body) VALUES('第二篇','知，识  知 识  知a识 C 100')",
+            "INSERT INTO items(id,title,body) VALUES('00000000-0000-4000-8000-000000000002','第二篇','知，识  知 识  知a识 C 100')",
             [],
         )
         .unwrap();
@@ -607,7 +596,7 @@ mod tests {
             "[a]",
             "🐱",
         ] {
-            assert_eq!(ids(&db, q), [1], "{q}");
+            assert_eq!(ids(&db, q), [ID1], "{q}");
         }
         for q in [
             "知识管理",
@@ -621,18 +610,18 @@ mod tests {
         ] {
             assert!(ids(&db, q).is_empty(), "{q}");
         }
-        assert_eq!(ids(&db, "知，识"), [2]);
+        assert_eq!(ids(&db, "知，识"), [ID2]);
     }
 
     #[test]
     fn jieba_recalls_separated_words_and_prefers_the_literal_phrase() {
         let (_dir, db) = library();
         db.execute_batch(
-            "INSERT INTO items(title,body) VALUES
-            ('第一篇','数据库性能优化'),
-            ('第二篇','优化数据库的查询性能'),
-            ('第三篇','数据库的性能测试'),
-            ('第四篇','优化过的数据库');",
+            "INSERT INTO items(id,title,body) VALUES
+            ('00000000-0000-4000-8000-000000000001','第一篇','数据库性能优化'),
+            ('00000000-0000-4000-8000-000000000002','第二篇','优化数据库的查询性能'),
+            ('00000000-0000-4000-8000-000000000003','第三篇','数据库的性能测试'),
+            ('00000000-0000-4000-8000-000000000004','第四篇','优化过的数据库');",
         )
         .unwrap();
         let results = search(&db, "数据库性能优化", 10, 0, true).unwrap();
@@ -641,15 +630,15 @@ mod tests {
             ["数据库性能优化", "数据库", "性能", "优化"]
         );
         assert_eq!(
-            results.items.iter().map(|i| i.id).collect::<Vec<_>>(),
-            [1, 2]
+            results.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+            [ID1, ID2]
         );
         assert_eq!(
             results.items[1].snippet.as_deref(),
             Some("优化数据库的查询性能")
         );
-        assert_eq!(ids(&db, "第二篇 数据库性能优化"), [2]);
-        assert_eq!(items(&db, "数据库性能优化", 1, 1, false).unwrap()[0].id, 2);
+        assert_eq!(ids(&db, "第二篇 数据库性能优化"), [ID2]);
+        assert_eq!(items(&db, "数据库性能优化", 1, 1, false).unwrap()[0].id, ID2);
         assert!(ids(&db, "数据库性能优化++").is_empty());
     }
 
@@ -657,7 +646,7 @@ mod tests {
     fn upgrades_character_only_cache_even_when_revisions_are_unchanged() {
         let (dir, db) = library();
         db.execute(
-            "INSERT INTO items(title) VALUES('优化数据库的查询性能')",
+            "INSERT INTO items(id,title) VALUES('00000000-0000-4000-8000-000000000001','优化数据库的查询性能')",
             [],
         )
         .unwrap();
@@ -668,14 +657,14 @@ mod tests {
             CREATE TABLE versions(id INTEGER PRIMARY KEY, rev BLOB NOT NULL);
             INSERT INTO docs(rowid,title) VALUES(1,'旧 索 引');").unwrap();
         let rev: Vec<u8> = db
-            .query_row("SELECT rev FROM search_revisions WHERE id=1", [], |r| {
+            .query_row("SELECT rev FROM search_revisions", [], |r| {
                 r.get(0)
             })
             .unwrap();
         old.execute("INSERT INTO versions VALUES(1,?1)", [rev])
             .unwrap();
         drop(old);
-        assert_eq!(ids(&db, "数据库性能优化"), [1]);
+        assert_eq!(ids(&db, "数据库性能优化"), [ID1]);
         assert!(ids(&db, "旧索引").is_empty());
     }
 
@@ -683,19 +672,19 @@ mod tests {
     fn bm25_order_pagination_and_excerpts() {
         let (_dir, db) = library();
         db.execute_batch(
-            "INSERT INTO items(title,body) VALUES ('同步','说明'),('说明','同步'),('说明','同步');",
+            "INSERT INTO items(id,title,body) VALUES ('00000000-0000-4000-8000-000000000001','同步','说明'),('00000000-0000-4000-8000-000000000002','说明','同步'),('00000000-0000-4000-8000-000000000003','说明','同步');",
         )
         .unwrap();
-        assert_eq!(ids(&db, "同步"), [1, 3, 2]);
-        assert_eq!(ids(&db, " "), [3, 2, 1]);
+        assert_eq!(ids(&db, "同步"), [ID1, ID3, ID2]);
+        assert_eq!(ids(&db, " "), [ID3, ID2, ID1]);
         let hits = items(&db, "同步", 1, 1, true).unwrap();
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].id, 3);
+        assert_eq!(hits[0].id, ID3);
         assert_eq!(hits[0].snippet.as_deref(), Some("同步"));
         assert!(items(&db, "同步", 1, 1, false).unwrap()[0]
             .snippet
             .is_none());
-        assert_eq!(items(&db, "", 1, 1, true).unwrap()[0].id, 2);
+        assert_eq!(items(&db, "", 1, 1, true).unwrap()[0].id, ID2);
         assert!(items(&db, "同步", 1, 3, true).unwrap().is_empty());
     }
 
@@ -703,11 +692,11 @@ mod tests {
     fn updates_sidecar_without_writing_library_and_recovers_after_restore() {
         let (dir, mut db) = library();
         let path = dir.path().join("indexes/fulltext-v1.db");
-        db.execute("INSERT INTO items(title, body) VALUES('测试','初稿')", [])
+        db.execute("INSERT INTO items(id,title, body) VALUES('00000000-0000-4000-8000-000000000001','测试','初稿')", [])
             .unwrap();
         let observer = Connection::open(dir.path().join("pagehub.sqlite3")).unwrap();
         let before = crate::database_version(&observer).unwrap();
-        assert_eq!(ids(&db, "初稿"), [1]);
+        assert_eq!(ids(&db, "初稿"), [ID1]);
         assert!(path.is_file());
         assert_eq!(crate::database_version(&observer).unwrap(), before);
         let backup = dir.path().join("snapshot.db");
@@ -715,19 +704,19 @@ mod tests {
         let index = Connection::open(&path).unwrap();
         let version = crate::database_version(&index).unwrap();
         db.execute("UPDATE items SET liked=1", []).unwrap();
-        assert_eq!(ids(&db, "初稿"), [1]);
+        assert_eq!(ids(&db, "初稿"), [ID1]);
         assert_eq!(crate::database_version(&index).unwrap(), version);
         observer
             .execute("UPDATE items SET body='改稿'", [])
             .unwrap();
         assert!(ids(&db, "初稿").is_empty());
-        assert_eq!(ids(&db, "改稿"), [1]);
+        assert_eq!(ids(&db, "改稿"), [ID1]);
         assert_ne!(crate::database_version(&index).unwrap(), version);
         db.execute("DELETE FROM items", []).unwrap();
         assert!(ids(&db, "改稿").is_empty());
-        db.execute("INSERT INTO items(title) VALUES('新文章')", [])
+        db.execute("INSERT INTO items(id,title) VALUES('00000000-0000-4000-8000-000000000001','新文章')", [])
             .unwrap();
-        assert_eq!(ids(&db, "新文章"), [1]);
+        assert_eq!(ids(&db, "新文章"), [ID1]);
         db.restore(
             rusqlite::DatabaseName::Main,
             backup,
@@ -735,11 +724,11 @@ mod tests {
         )
         .unwrap();
         assert!(ids(&db, "新文章").is_empty());
-        assert_eq!(ids(&db, "初稿"), [1]);
+        assert_eq!(ids(&db, "初稿"), [ID1]);
         drop(index);
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(ids(&db, "初稿"), [1]);
+        assert_eq!(ids(&db, "初稿"), [ID1]);
         std::fs::write(path, "invalid cache").unwrap();
-        assert_eq!(ids(&db, "初稿"), [1]);
+        assert_eq!(ids(&db, "初稿"), [ID1]);
     }
 }

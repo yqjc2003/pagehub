@@ -1,5 +1,5 @@
 // Windows end-to-end test: an isolated stdio server without the desktop app.
-import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -17,6 +17,10 @@ let child; let fixture;
 try {
   const bridge = join(temporary, 'pagehub-mcp.exe');
   copyFileSync(binary, bridge);
+  const oldDb = new DatabaseSync(join(temporary, 'pagehub.sqlite3'));
+  oldDb.exec(`CREATE TABLE items(id INTEGER PRIMARY KEY, url TEXT UNIQUE, title TEXT NOT NULL, created_at TEXT NOT NULL);
+    INSERT INTO items VALUES(42,NULL,'手写文章','2099-01-01 00:00:00');`);
+  oldDb.close();
   fixture = createServer((_req, res) => { res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end('<title>独立收录测试</title><article><h1>独立收录测试</h1><p>隔离测试正文。优化数据库的查询性能。</p></article>'); });
   await new Promise((resolvePromise) => fixture.listen(0, '127.0.0.1', resolvePromise));
   const address = fixture.address();
@@ -59,8 +63,20 @@ try {
   const db = new DatabaseSync(join(temporary, 'pagehub.sqlite3'));
   const row = db.prepare('SELECT id, title, body FROM items WHERE url = ?').get(url);
   if (save.structuredContent?.id !== row.id || duplicate.structuredContent?.id !== row.id || search.structuredContent?.items?.[0]?.id !== row.id) throw new Error('结构化结果缺少收藏 ID');
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const migrated = db.prepare('SELECT id FROM items WHERE url IS NULL').get();
+  if (!uuid.test(row.id) || !uuid.test(migrated.id) || row.id === migrated.id) throw new Error('UUID 迁移或生成失败');
+  const backups = readdirSync(join(temporary, 'backups')).filter(name => name.startsWith('pre-uuid-'));
+  if (backups.length !== 1) throw new Error('应仅生成一次升级前备份');
+  const backup = new DatabaseSync(join(temporary, 'backups', backups[0]), { readOnly: true });
+  if (backup.prepare('SELECT id FROM items').get().id !== 42) throw new Error('升级前备份未保留数字主键');
+  backup.close();
+  const journal = new DatabaseSync(join(temporary, 'sync-local.db'), { readOnly: true });
+  const changes = journal.prepare("SELECT entity_id, operation FROM sync_changes WHERE entity_type='article'").all();
+  journal.close();
+  if (changes.length !== 1 || changes[0].entity_id !== row.id || changes[0].operation !== 'create') throw new Error('迁移或重复收录产生了错误的变更记录');
   db.exec(`UPDATE items SET tags='["数据库","Rust"]', liked=1;
-    INSERT INTO items(title,content_type,tags) VALUES('手写文章','note','["rust"]');`);
+    UPDATE items SET content_type='note',tags='["rust"]' WHERE url IS NULL;`);
   const oldArticle = '<!--pagehub:html-->\n<!--pagehub:article-->\n<section style="background-color:white;font-size:16px"><p>📚旧版已收录的微信文章，测试跨越标签的文字和翻页边界。</p><h2><br></h2><blockquote><blockquote><section><p><strong><span style="color:white">引入依赖</span></strong></p></section></blockquote></blockquote><p>使用 Apache Tika 解析文档。</p><pre><code>第一行<br>&nbsp;&nbsp;第二行</code></pre><h2>下一节</h2><p>结束</p></section>';
   db.prepare('UPDATE items SET body=?,url=? WHERE content_type=?').run(oldArticle, 'https://mp.weixin.qq.com/s/test-fixture', 'note');
   db.prepare('INSERT INTO reader_notes (item_id, body, anchor_text) VALUES (?,?,?)').run(row.id, '私人测试批注', '查询性能');
@@ -132,7 +148,7 @@ try {
   const events = logText.trim().split('\n').map((line) => JSON.parse(line));
   if (!events.some((entry) => entry.event === 'process_started') || !events.some((entry) => entry.event === 'save_result' && entry.details.status === 'created') || !events.some((entry) => entry.event === 'save_result' && entry.details.status === 'exists') || !events.some((entry) => entry.event === 'tool_completed' && entry.details.tool === 'pagehub_search') || !events.some((entry) => entry.event === 'process_stopped')) throw new Error('stdio MCP 调用日志不完整');
   if (['test-sensitive-query','隔离测试正文','私人测试批注','私人 性能'].some(value => logText.includes(value))) throw new Error('stdio MCP 日志包含不应记录的数据');
-  process.stdout.write('stdio MCP 九个工具、结构化分页、只读声明、批注授权与撤销、同步时间和日志检查通过。\n');
+  process.stdout.write('升级前备份、UUID 迁移、本地变更记录、stdio MCP 九个工具、结构化分页、只读声明、批注授权与撤销、同步时间和日志检查通过。\n');
 } finally {
   if (child && child.exitCode === null) { child.kill(); await new Promise((resolvePromise) => child.once('exit', resolvePromise)); }
   if (fixture) await new Promise((resolvePromise) => fixture.close(resolvePromise));
