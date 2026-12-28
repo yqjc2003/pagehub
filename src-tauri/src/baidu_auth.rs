@@ -352,6 +352,7 @@ async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnaps
 /// Upload to unique temporary names first, then publish the database and its
 /// timestamp together. Existing files are renamed, never overwritten.
 async fn publish_cloud_snapshot(
+    state: &str,
     app: &tauri::AppHandle,
     client: &reqwest::Client,
     token: &str,
@@ -361,10 +362,11 @@ async fn publish_cloud_snapshot(
     old_db: Option<&CloudFile>,
     old_clock: Option<&CloudFile>,
 ) -> Result<(), String> {
-    publish_cloud_snapshot_at(Some(app), client, token, bytes, updated_ms, old_updated_ms, old_db, old_clock, FILE_API, UPLOAD_API).await
+    publish_cloud_snapshot_at(Some(state),Some(app), client, token, bytes, updated_ms, old_updated_ms, old_db, old_clock, FILE_API, UPLOAD_API).await
 }
 
 async fn publish_cloud_snapshot_at(
+    state: Option<&str>,
     app: Option<&tauri::AppHandle>,
     client: &reqwest::Client,
     token: &str,
@@ -411,7 +413,7 @@ async fn publish_cloud_snapshot_at(
             rename_cloud_file_at(client, token, CLOUD_PATH, path, file, file_api).await?;
         }
         let published = rename_cloud_file_at(client, token, &pending_db, CLOUD_PATH, &staged, file_api).await?;
-        let clock = serde_json::json!({"version": 2, "database_sha256":crate::sync_delta::hash(bytes), "database_fs_id": published.fs_id, "database_size": published.size, "database_server_mtime": published.server_mtime, "database_server_md5": published.md5, "updated_ms": updated_ms}).to_string();
+        let clock = serde_json::json!({"version": 2, "state_sha256":state, "database_sha256":crate::sync_delta::hash(bytes), "database_fs_id": published.fs_id, "database_size": published.size, "database_server_mtime": published.server_mtime, "database_server_md5": published.md5, "updated_ms": updated_ms}).to_string();
         report_optional(app, "正在更新云端时间文件", None);
         let clock_id = upload_bytes(app, client, token, &pending_clock, clock.as_bytes(), None, file_api, upload_api).await?;
         pending_clock_id = Some(clock_id);
@@ -602,7 +604,7 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
     crate::sync_decision::check_restore(&observer, version)?;
     let bytes = std::fs::read(&temp).map_err(|_| "无法读取恢复快照")?;
     let old_time = old_db.as_ref().map(|f| f.server_mtime.saturating_mul(1000));
-    publish_cloud_snapshot(&app, &client, token, &bytes, timestamp, old_time, old_db.as_ref(), old_clock.as_ref()).await?;
+    publish_cloud_snapshot(&crate::sync_pair::file_state(&temp)?, &app, &client, token, &bytes, timestamp, old_time, old_db.as_ref(), old_clock.as_ref()).await?;
     Ok("已使用本地快照重建云端同步文件，原有文件已保留。".into())
 }
 
@@ -650,6 +652,19 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
         if crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
         if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
         let batch=crate::sync_batch::Batch::parse(&metadata)?;
+        if let Some(time)=remote_time {
+            let state=if let Some(state)=crate::sync_pair::state(&metadata) {
+                state.to_owned()
+            } else {
+                let data=download_cloud(&download_client,&token,remote.as_ref().ok_or(crate::sync_pair::MISSING)?,Some(&app)).await?;
+                if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&data)) {return Err(crate::sync_pair::INVALID.into())}
+                std::fs::write(&temp,data).map_err(|e|e.to_string())?;
+                if let Some(active)=&batch {active.from_checkpoint(&temp)?;}
+                if snapshot_time(&temp)?!=time {return Err(crate::sync_pair::INVALID.into())}
+                crate::sync_pair::file_state(&temp)?
+            };
+            plan.inspect(&observer,local_time,time,state)?;
+        }
         let compact=remote_time==Some(local_time) && !plan.both_changed(local_time,local_time,&mode) && plan.compact(batch.as_ref());
         let decision=plan.decision(local_time, remote_time, &mode, legacy_remote || source.old_name || compact)?;
         match decision {
@@ -686,6 +701,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 upload_images(Some(&app),&dir,&client,&token,&local,FILE_API,UPLOAD_API).await?;
                 if !source.old_name && crate::sync_batch::candidate(plan,&mode,local_time,&metadata,batch.as_ref()) {
                     if let Some(next)=crate::sync_batch::prepare(&observer,plan,&local,&metadata) {
+                        plan.accepted=crate::sync_pair::state(&next).map(str::to_owned);
                         publish_batch_at(&client,&token,&source,next.to_string().as_bytes(),FILE_API,UPLOAD_API).await?;
                         return Ok(("已增量上传到百度网盘".into(),Some(local_time)))
                     }
@@ -702,7 +718,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 let bytes = std::fs::read(&local).map_err(|_| "读取本地快照失败")?;
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 let (old_db, old_clock) = if source.old_name { (None, None) } else { (remote.as_ref(), remote_clock.as_ref()) };
-                publish_cloud_snapshot(&app, &client, &token, &bytes, local_time, batch.as_ref().map(|b|b.base).or(remote_time), old_db, old_clock).await?;
+                publish_cloud_snapshot(&plan.upload_state(&local)?, &app, &client, &token, &bytes, local_time, batch.as_ref().map(|b|b.base).or(remote_time), old_db, old_clock).await?;
                 let hash=crate::sync_delta::hash(&bytes);
                 if old_db.is_some(){plan.archived=true;plan.checkpoint=Some(hash.clone());}
                 let mut message = "已同步到百度网盘".to_owned();
@@ -728,13 +744,14 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     let data = download_cloud(&client,&token,&packet,None).await.ok()?;
                     Some((time,hash,data))
                 }).await;
-                let incremental = if let Some(active)=&batch {
+                let downloaded=temp.exists();
+                let incremental = if downloaded { false } else if let Some(active)=&batch {
                     plan.staged_hash=Some(active.head.clone());
                     active.from_local(plan,&mode,&observer,&temp,local_time).is_ok()
                 } else {packet.is_some_and(|(time,hash,data)| {
                     crate::sync_delta::stage_incoming(plan,&observer,&temp,&data,local_time,time,hash).is_ok()
                 })};
-                if !incremental {
+                if !incremental && !downloaded {
                     let bytes = download_cloud(&download_client, &token, file, Some(&app)).await?;
                     report_progress(&app, "正在校验云端数据库", None);
                     if remote_hash.as_ref().is_some_and(|hash| *hash!=crate::sync_delta::hash(&bytes)) {
@@ -743,6 +760,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                     std::fs::write(&temp, bytes).map_err(|_| "无法保存云端临时数据库")?;
                     if let Some(active)=&batch { active.from_checkpoint(&temp)?; }
                 }
+                if Some(crate::sync_pair::file_state(&temp)?)!=plan.accepted {return Err(crate::sync_pair::INVALID.into())}
                 if Some(snapshot_time(&temp)?) != remote_time { return Err("云端数据库与更新时间不匹配，已停止同步".into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 if decision==Some(crate::sync_decision::SyncDecision::Merge) {
@@ -1021,7 +1039,7 @@ mod cloud_publication_tests {
             let old_clock = initial.files[CLOCK_PATH].file.clone();
             let state = Arc::new(Mutex::new(initial));
             let (file_api, upload_api, server) = fake_server(state.clone()).await;
-            publish_cloud_snapshot_at(None, &reqwest::Client::new(), "test", b"new database", timestamp + 1000, Some(timestamp), Some(&old_db), Some(&old_clock), &file_api, &upload_api).await.unwrap();
+            publish_cloud_snapshot_at(None, None, &reqwest::Client::new(), "test", b"new database", timestamp + 1000, Some(timestamp), Some(&old_db), Some(&old_clock), &file_api, &upload_api).await.unwrap();
             let cloud = state.lock().unwrap();
             assert_eq!(cloud.files[CLOUD_PATH].bytes, b"new database");
             let clock:serde_json::Value=serde_json::from_slice(&cloud.files[CLOCK_PATH].bytes).unwrap();
@@ -1049,7 +1067,7 @@ mod cloud_publication_tests {
                 let old_clock = initial.files.get(CLOCK_PATH).map(|entry| entry.file.clone());
                 let state = Arc::new(Mutex::new(initial));
                 let (file_api, upload_api, server) = fake_server(state.clone()).await;
-                publish_cloud_snapshot_at(None, &reqwest::Client::new(), "test", b"recovered database", 1_700_000_124_000, old_db.as_ref().map(|file| file.server_mtime * 1000), old_db.as_ref(), old_clock.as_ref(), &file_api, &upload_api).await.unwrap();
+                publish_cloud_snapshot_at(None, None, &reqwest::Client::new(), "test", b"recovered database", 1_700_000_124_000, old_db.as_ref().map(|file| file.server_mtime * 1000), old_db.as_ref(), old_clock.as_ref(), &file_api, &upload_api).await.unwrap();
                 let cloud = state.lock().unwrap();
                 assert_eq!(cloud.files[CLOUD_PATH].bytes, b"recovered database");
                 assert_eq!(parse_remote_clock(&cloud.files[CLOCK_PATH].bytes, &cloud.files[CLOUD_PATH].file).unwrap(), 1_700_000_124_000);
@@ -1075,7 +1093,7 @@ mod cloud_publication_tests {
             let old_clock = initial.files[CLOCK_PATH].file.clone();
             let state = Arc::new(Mutex::new(initial));
             let (file_api, upload_api, server) = fake_server(state.clone()).await;
-            let result = publish_cloud_snapshot_at(None, &reqwest::Client::new(), "test", b"new database", 1_700_000_124_000, Some(1_700_000_123_000), Some(&old_db), Some(&old_clock), &file_api, &upload_api).await;
+            let result = publish_cloud_snapshot_at(None, None, &reqwest::Client::new(), "test", b"new database", 1_700_000_124_000, Some(1_700_000_123_000), Some(&old_db), Some(&old_clock), &file_api, &upload_api).await;
             assert!(result.is_err());
             let cloud = state.lock().unwrap();
             assert_eq!(cloud.files[CLOUD_PATH].file.fs_id, old_db.fs_id);

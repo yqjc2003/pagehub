@@ -44,6 +44,77 @@ fn titles(db: &Connection) -> String {
 }
 
 #[test]
+fn replaced_checkpoint_at_the_base_time_blocks_delta_and_full_upload() {
+    tauri::async_runtime::block_on(async {
+        let (files, config, server) = fixture().await;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let db = seed(a.path(), "base", 100);
+        let mut first = SyncPlan::default();
+        sync(a.path(), &config, &mut first).await.unwrap();
+        let base = accept(&db, a.path());
+        files.lock().unwrap().clear();
+        seed(b.path(), "other", 100);
+        sync(b.path(), &config, &mut SyncPlan::default())
+            .await
+            .unwrap();
+        let prior = files.lock().unwrap().clone();
+        db.execute_batch("UPDATE items SET liked=1").unwrap();
+        let mut next = automatic(&db, a.path(), base);
+        next.base_state = first.accepted;
+        let result = sync(a.path(), &config, &mut next).await.unwrap();
+        assert_eq!(result.1, None);
+        assert!(next.conflict.is_some());
+        assert_eq!(*files.lock().unwrap(), prior);
+        server.abort();
+    });
+}
+
+#[test]
+fn same_millisecond_requires_matching_content_and_a_fresh_choice() {
+    use crate::sync_decision::Resolution;
+    tauri::async_runtime::block_on(async {
+        let (files, config, server) = fixture().await;
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        seed(a.path(), "only A", 100);
+        let db = seed(b.path(), "only B", 100);
+        sync(a.path(), &config, &mut SyncPlan::default())
+            .await
+            .unwrap();
+        let prior = files.lock().unwrap().clone();
+        let mut plan = SyncPlan::default();
+        assert_eq!(sync(b.path(), &config, &mut plan).await.unwrap().1, None);
+        let versions = plan.conflict.unwrap();
+        let choice = || SyncPlan {
+            resolution: Some(Resolution {
+                id: "main".into(),
+                versions,
+                keep_local: false,
+            }),
+            ..Default::default()
+        };
+        db.execute_batch("UPDATE items SET title='edited'; UPDATE sync_clock SET updated_ms=100")
+            .unwrap();
+        assert!(sync(b.path(), &config, &mut choice()).await.is_err());
+        assert_eq!(titles(&db), "edited");
+        assert_eq!(*files.lock().unwrap(), prior);
+        db.execute_batch("UPDATE items SET title='only B'; UPDATE sync_clock SET updated_ms=100")
+            .unwrap();
+        sync(b.path(), &config, &mut choice()).await.unwrap();
+        assert_eq!(titles(&db), "only A");
+        assert_eq!(
+            sync(b.path(), &config, &mut SyncPlan::default())
+                .await
+                .unwrap()
+                .1,
+            Some(100)
+        );
+        server.abort();
+    });
+}
+
+#[test]
 fn interrupted_initial_upload_only_resumes_the_reserved_snapshot() {
     tauri::async_runtime::block_on(async {
         let (files, config, server) = fixture().await;

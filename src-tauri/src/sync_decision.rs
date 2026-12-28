@@ -27,6 +27,8 @@ pub fn check_restore(observer: &rusqlite::Connection, version: i64) -> Result<()
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Conflict {
+    #[serde(default)]
+    pub proof: Option<[u8;32]>,
     pub local: i64,
     pub remote: i64,
     pub base: Option<i64>,
@@ -41,6 +43,12 @@ pub struct Resolution {
 
 #[derive(Default)]
 pub struct SyncPlan {
+    pub base_state: Option<String>,
+    pub accepted: Option<String>,
+    pub retry: Option<std::path::PathBuf>,
+    pub retry_result: Option<(i64,String)>,
+    pub proof: Option<[u8;32]>,
+    pub mismatch: bool,
     pub cut: Option<crate::sync_delta::Cut>,
     pub ancestor: Option<std::path::PathBuf>,
     pub merged: Option<(i64,String)>,
@@ -60,6 +68,38 @@ pub struct SyncPlan {
 }
 
 impl SyncPlan {
+    pub fn can_skip(&self, db:&rusqlite::Connection, record:&serde_json::Value) -> bool {
+        self.resolution.is_none() && self.retry.is_none() &&
+            crate::sync_pair::state(record).is_some_and(|state|
+                crate::sync_delta::fingerprint(db).is_ok_and(|v|v==state))
+    }
+
+    pub fn inspect(&mut self, db:&rusqlite::Connection, local:i64, remote:i64, state:String) -> Result<(),String> {
+        let ours=crate::sync_delta::fingerprint(db).map_err(|e|e.to_string())?;
+        let proof=ring::digest::digest(&ring::digest::SHA256,format!("{ours}:{state}").as_bytes());
+        self.proof=Some(proof.as_ref().try_into().unwrap());
+        if self.resolution.as_ref().is_some_and(|r| r.versions.proof!=self.proof) {
+            return Err("同步内容已变化，请重新检查后再选择".into());
+        }
+        // A lost response may have hidden a successful publication. Edits
+        // made after that publication now have a confirmed cloud base.
+        if self.retry_result.as_ref().is_some_and(|(t,s)| *t==remote && *s==state) {
+            self.base=Some(remote);
+            self.base_state=Some(state.clone());
+        }
+        self.mismatch=if local==remote {ours!=state} else {
+            self.base_state.as_ref().is_some_and(|base|
+                (self.base==Some(remote) && *base!=state) || (self.base==Some(local) && *base!=ours))
+        };
+        self.accepted=Some(state);
+        Ok(())
+    }
+
+    pub fn upload_state(&mut self, path:&std::path::Path)->Result<String,String>{
+        let state=crate::sync_pair::file_state(path)?;
+        self.accepted=Some(state.clone());
+        Ok(state)
+    }
     pub fn replica(time: i64) -> Self {
         Self {
             replica: Some(time),
@@ -70,11 +110,12 @@ impl SyncPlan {
     // Two different machines can make edits in the same millisecond.
     pub fn both_changed(&self, local: i64, remote: i64, mode: &str) -> bool {
         self.replica.is_none() && mode == "bidirectional"
+            && !(local==remote && self.proof.is_some() && !self.mismatch)
             && self.base.is_some_and(|base| local > base && remote > base)
     }
 
     pub fn delta_base(&self, mode:&str, local:i64) -> Option<i64> {
-        if mode=="push" || self.replica.is_some() || self.resolution.is_some() || self.publishing.is_some() {
+        if mode=="push" || self.replica.is_some() || self.resolution.is_some() || self.publishing.is_some() || self.retry.is_some() {
             return None;
         }
         self.base.filter(|base| *base==local || (mode=="bidirectional" && self.ancestor.is_some() && !self.startup && *base<local))
@@ -109,15 +150,19 @@ impl SyncPlan {
             return Err(LOCAL_CHANGED.into());
         }
         let mut action = decide(local, remote, remote.is_some())?;
+        if self.mismatch && self.replica.is_some() {
+            return Err("从库版本内容不同，已停止覆盖，请检查从库".into());
+        }
         // A first sync between two populated libraries has no common ancestor.
         // A replica, by contrast, is a one-way backup and never restores locally.
-        if let Some(remote) = remote.filter(|&t| self.replica.is_none() && (t != local || self.both_changed(local,t,mode))) {
+        if let Some(remote) = remote.filter(|&t| self.replica.is_none() && (t != local || self.mismatch || self.both_changed(local,t,mode))) {
             let versions = Conflict {
+                proof:self.proof,
                 local,
                 remote,
                 base: self.base,
             };
-            let diverged = match self.base {
+            let diverged = self.mismatch || match self.base {
                 Some(base) => (local != base && remote != base) || remote < base || local < base,
                 None => local != 0 && remote != 0,
             };
@@ -139,6 +184,9 @@ impl SyncPlan {
                         return Ok(Some(SyncDecision::Merge));
                     }
                     _ => {
+                        if self.mismatch {
+                            self.conflict_reason=Some("更新时间相同但资料库内容不同".into());
+                        }
                         self.conflict = Some(versions);
                         return Ok(None);
                     }

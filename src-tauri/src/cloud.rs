@@ -18,6 +18,8 @@ pub struct Location {
     #[serde(default)]
     synced_ms: Option<i64>,
     #[serde(default)]
+    synced_state: Option<String>,
+    #[serde(default)]
     needs_verification: bool,
     #[serde(default)]
     backup: BackupSchedule,
@@ -77,6 +79,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            synced_state: None,
             needs_verification: false,
             backup: BackupSchedule::default(),
             retention: Policy::default(),
@@ -97,6 +100,7 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            synced_state: None,
             needs_verification: false,
             backup: BackupSchedule::default(),
             retention: Policy::default(),
@@ -167,6 +171,7 @@ fn upsert(
     }
     let mut item = Location {
         synced_ms: None,
+        synced_state: None,
         needs_verification: false,
         backup: BackupSchedule::default(),
         retention: Policy::default(),
@@ -216,6 +221,7 @@ fn upsert(
         };
         if same_target {
             item.synced_ms = old.synced_ms;
+            item.synced_state = old.synced_state.clone();
             item.needs_verification = old.needs_verification;
             item.backup = old.backup;
             item.retention = old.retention;
@@ -369,16 +375,26 @@ async fn sync(
     };
     // Capture the upper sequence before networking. Edits during transfer
     // must stay pending even when the frozen snapshot uploads successfully.
-    plan.cut = crate::database(app)
-        .ok()
-        .and_then(|db| crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok());
-    if mode == "bidirectional" && plan.resolution.is_none() && plan.publishing.is_none() {
+    let db = crate::database(app)?;
+    plan.cut = crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok();
+    if mode == "bidirectional" && plan.publishing.is_none() {
         let dir = crate::data_dir(app)?;
         plan.ancestor = plan
             .cut
             .as_ref()
             .and_then(|cut| crate::sync_merge::ancestor(&dir, cut));
     }
+    if plan.publishing.is_none() {
+        plan.base_state = item.synced_state.clone().or_else(|| {
+            plan.ancestor
+                .as_deref()
+                .and_then(crate::sync_merge::origin_state)
+        });
+        if plan.replica.is_none() && item.synced_ms.is_some() {
+            crate::sync_merge::resume(&crate::data_dir(app)?, &db, &item.id, plan)?;
+        }
+    }
+    drop(db);
     let mut result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
@@ -405,7 +421,7 @@ async fn sync(
     {
         // Keep the last common version for reconciliation, but don't let a
         // separate backup timer propagate it until this primary is verified.
-        record_sync(&crate::data_dir(app)?, item, None).await?;
+        record_sync(&crate::data_dir(app)?, item, None, None).await?;
     }
     if let Ok((_, Some(time))) = &result {
         // Reopen after a restore to let the journal establish the new baseline.
@@ -438,9 +454,17 @@ async fn sync(
     result
 }
 // Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
-async fn record_sync(dir: &Path, item: &Location, time: Option<i64>) -> Result<(), String> {
+async fn record_sync(
+    dir: &Path,
+    item: &Location,
+    time: Option<i64>,
+    state: Option<String>,
+) -> Result<(), String> {
     if (time.is_none() && item.needs_verification)
-        || (time.is_some() && item.synced_ms == time && !item.needs_verification)
+        || (time.is_some()
+            && item.synced_ms == time
+            && item.synced_state == state
+            && !item.needs_verification)
     {
         return Ok(());
     }
@@ -453,6 +477,7 @@ async fn record_sync(dir: &Path, item: &Location, time: Option<i64>) -> Result<(
     current.needs_verification = time.is_none();
     if time.is_some() {
         current.synced_ms = time;
+        current.synced_state = state;
     }
     save(dir, &items)
 }
@@ -525,6 +550,7 @@ async fn record_backup(dir: &Path, item: &Location) -> Result<(), String> {
         .find(|i| i.id == item.id)
         .ok_or("从库已变化")?;
     current.synced_ms = item.synced_ms;
+    current.synced_state = item.synced_state.clone();
     current.backup = item.backup;
     save(dir, &locations)
 }
@@ -554,6 +580,7 @@ async fn backup_replicas(
             let msg = match result {
                 Ok((msg, Some(t))) => {
                     item.synced_ms = Some(t);
+                    item.synced_state = plan.accepted;
                     msg
                 }
                 Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
@@ -712,6 +739,7 @@ pub async fn cloud_sync(
             Ok((msg, Some(sent))) if sent == clock => {
                 report.messages.push(format!("{}：{msg}", primary.name));
                 time = Some(sent);
+                plan.accepted = publish.accepted;
             }
             other => {
                 report.pending = true;
@@ -727,9 +755,13 @@ pub async fn cloud_sync(
         }
     }
     if let Some(time) = time {
-        record_sync(&dir, primary, Some(time)).await?;
+        record_sync(&dir, primary, Some(time), plan.accepted).await?;
+        if let Some(path) = plan.retry.as_deref() {
+            crate::sync_merge::finish(&crate::database(&app)?, &primary.id, path)?;
+        }
         report.synced = Some(time);
-        report.restored = time != started;
+        // A conflict can replace the entire library without changing its clock.
+        report.restored = time != started || plan.resolution.as_ref().is_some_and(|r| !r.keep_local);
         if let Ok(db) = crate::database(&app) {
             // Maintenance never changes the outcome of a completed transfer.
             let _ = crate::sync_journal::prune(&db, &primary.id, time);
@@ -1415,14 +1447,14 @@ mod tests {
             .unwrap();
             assert_eq!(result.1, Some(200));
             assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 201);
-            record_sync(&dir, &items[0], Some(200)).await.unwrap();
+            record_sync(&dir, &items[0], Some(200), None).await.unwrap();
             let recorded = load(&dir).unwrap().remove(0);
             assert_eq!(recorded.synced_ms, Some(200));
-            record_sync(&dir, &recorded, None).await.unwrap();
+            record_sync(&dir, &recorded, None, None).await.unwrap();
             let blocked = load(&dir).unwrap().remove(0);
             assert_eq!(blocked.synced_ms, Some(200));
             assert!(blocked.needs_verification);
-            record_sync(&dir, &blocked, Some(200)).await.unwrap();
+            record_sync(&dir, &blocked, Some(200), None).await.unwrap();
             assert!(!load(&dir).unwrap()[0].needs_verification);
             let clock: serde_json::Value = serde_json::from_slice(
                 &files.lock().unwrap()["/second/app/pagehub/pagehub.sync.json"],

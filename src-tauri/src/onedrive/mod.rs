@@ -538,6 +538,7 @@ async fn sync_location(
             let fast = temp.path().join("fast.db");
             crate::local_backup::snapshot(&observer, &fast)?;
             if let Some(next) = crate::sync_batch::prepare(&observer, plan, &fast, value) {
+                plan.accepted = crate::sync_pair::state(&next).map(str::to_owned);
                 backup(Some(&fast))?;
                 drive
                     .upload_images(dir, image_store::snapshot_refs(&fast)?)
@@ -557,6 +558,7 @@ async fn sync_location(
     } else if let Some(active) = batch.as_ref() {
         let db = file.as_ref().ok_or(crate::sync_batch::INVALID)?;
         let unchanged = active.time == local
+            && plan.can_skip(&observer, previous.as_ref().unwrap())
             && !plan.both_changed(local, local, mode)
             && (!plan.compact(batch.as_ref()) || mode == "pull");
         if !unchanged {
@@ -611,7 +613,7 @@ async fn sync_location(
         if staged.is_some() {
             incremental = true;
             staged
-        } else if cached.is_some_and(|v| v["updated_ms"] == local)
+        } else if cached.is_some_and(|v| v["updated_ms"] == local && plan.can_skip(&observer, v))
             && !plan.both_changed(local, local, mode)
         {
             Some(local)
@@ -620,7 +622,10 @@ async fn sync_location(
             let bytes = drive.download(db, MAX_DB).await?;
             fs::write(&remote_path, &bytes).map_err(|_| "无法保存 OneDrive 临时快照")?;
             let time = crate::local_backup::snapshot_time(&remote_path)?;
-            let value = clock(db, time, &bytes);
+            let mut value = clock(db, time, &bytes);
+            if let Some(state) = cached.and_then(crate::sync_pair::state) {
+                value["state_sha256"] = state.into();
+            }
             if cached != Some(&value) {
                 return Err(crate::sync_pair::INVALID.into());
             }
@@ -631,6 +636,14 @@ async fn sync_location(
     };
     if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
         return Err(LOCAL_CHANGED.into());
+    }
+    if let (Some(time), Some(record)) = (remote, previous.as_ref()) {
+        let state =
+            crate::sync_pair::verified_state(repaired.as_ref().unwrap_or(record), &remote_path)?;
+        if let Some(clock) = &mut repaired {
+            clock["state_sha256"] = json!(state);
+        }
+        plan.inspect(&observer, local, time, state)?;
     }
     let decision = plan.decision(
         local,
@@ -699,6 +712,7 @@ async fn sync_location(
                     .await
                     .map_err(|e| format!("OneDrive 历史备份失败，已停止覆盖：{e}"))?;
             }
+            plan.upload_state(&local_path)?;
             let bytes = Bytes::from(fs::read(&local_path).map_err(|_| "无法读取本地快照")?);
             drive.check(CLOCK, record.as_ref()).await?;
             let mut record = record;
@@ -730,7 +744,8 @@ async fn sync_location(
             }
             progress("正在上传 OneDrive 数据库");
             let uploaded = drive.upload(DB, bytes.clone(), file.as_ref()).await?;
-            let value = clock(&uploaded, local, &bytes);
+            let mut value = clock(&uploaded, local, &bytes);
+            value["state_sha256"] = json!(plan.accepted);
             drive.check(DB, Some(&uploaded)).await?;
             drive
                 .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())

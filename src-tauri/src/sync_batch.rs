@@ -190,6 +190,8 @@ pub fn candidate(
     batch: Option<&Batch>,
 ) -> bool {
     plan.automatic
+        && plan.retry.is_none()
+        && crate::sync_pair::state(record).is_some()
         && !plan.startup
         && plan.replica.is_none()
         && mode == "bidirectional"
@@ -247,10 +249,11 @@ pub fn prepare(db: &Connection, plan: &SyncPlan, path: &Path, record: &Value) ->
         .query_row("SELECT state FROM merge_origin", [], |row| row.get(0))
         .ok()?;
     if sync_delta::fingerprint(&cache).ok()? != origin
-        || record["updates"]
-            .as_array()
-            .and_then(|steps| steps.last())
-            .is_some_and(|last| last["state_sha256"] != origin)
+        || crate::sync_pair::state(record) != Some(origin.as_str())
+        || plan
+            .base_state
+            .as_ref()
+            .is_some_and(|state| *state != origin)
     {
         return None;
     }
@@ -294,7 +297,7 @@ pub(crate) mod tests {
         let base = accept(&db, root);
         let original = root.join("first.db");
         crate::local_backup::snapshot(&db, &original).unwrap();
-        let record = json!({"version":2,"database_sha256":crate::sync_merge::file_hash(&original).unwrap(),"updated_ms":base});
+        let record = json!({"version":2,"database_sha256":crate::sync_merge::file_hash(&original).unwrap(),"updated_ms":base,"state_sha256":crate::sync_pair::file_state(&original).unwrap()});
         db.execute_batch("UPDATE journal.sync_changes SET created_at='2000-01-01'")
             .unwrap();
         assert_eq!(crate::sync_journal::prune(&db, "main", base).unwrap(), 1);
@@ -330,7 +333,7 @@ pub(crate) mod tests {
         let base = accept(&db, root);
         let original = root.join("first.db");
         crate::local_backup::snapshot(&db, &original).unwrap();
-        let record = json!({"version":2,"database_sha256":crate::sync_merge::file_hash(&original).unwrap(),"updated_ms":base});
+        let record = json!({"version":2,"database_sha256":crate::sync_merge::file_hash(&original).unwrap(),"updated_ms":base,"state_sha256":crate::sync_pair::file_state(&original).unwrap()});
         db.execute_batch("UPDATE items SET title='new'").unwrap();
         let plan = automatic(&db, root, base);
         let file = root.join("next.db");

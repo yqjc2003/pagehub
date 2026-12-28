@@ -7,6 +7,35 @@ pub const INVALID: &str = "云端同步记录与数据库校验不一致，已�
 pub const MISSING: &str = "云端同步文件缺失，已停止同步。请从网盘版本历史或回收站找回配套的 pagehub.db 和 pagehub.sync.json。";
 pub const BAIDU_INCOMPLETE: &str = "云端数据库和时间文件不完整，已停止同步";
 
+pub fn state(record: &Value) -> Option<&str> {
+    let entry = if record["version"] == 3 {
+        record["updates"].as_array()?.last()?
+    } else {
+        record
+    };
+    entry["state_sha256"].as_str().filter(|s| valid_hash(s))
+}
+
+pub fn file_state(path: &std::path::Path) -> Result<String, String> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    crate::sync_delta::fingerprint(&db).map_err(|e| e.to_string())
+}
+
+pub fn verified_state(record: &Value, path: &std::path::Path) -> Result<String, String> {
+    if !path.exists() {
+        return state(record)
+            .map(str::to_owned)
+            .ok_or_else(|| INVALID.into());
+    }
+    let actual = file_state(path)?;
+    if state(record).is_some_and(|s| s != actual) {
+        return Err(INVALID.into());
+    }
+    Ok(actual)
+}
+
 pub fn blocks_replication(error: &str) -> bool {
     error.ends_with(MISSING)
         || matches!(

@@ -11,7 +11,7 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 const DB: &str = "pagehub.db";
 const CLOCK: &str = "pagehub.sync.json";
 
-const AI_KEYS: [&str; 4] = [
+pub(crate) const AI_KEYS: [&str; 4] = [
     "deepseek_model",
     "ai_api_url",
     "ai_key_url",
