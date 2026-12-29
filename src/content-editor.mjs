@@ -8,7 +8,7 @@ const contentHints = {
   repo: '代码仓库会根据公开资料生成简介。',
   github_repo: '代码仓库会保存可读取的 README 和简介。',
   profile: '网站简介会根据 GitHub 公开资料生成。',
-  video: '视频会保存简介和观看链接。',
+  video: '视频会保存简介和观看链接，并尝试获取封面。',
 };
 
 function parsedTags(value) {

@@ -239,6 +239,9 @@ fn page_kind(document: &Html, url: &str) -> ContentKind {
     {
         return ContentKind::Article;
     }
+    if document.select(&select("meta[property='og:type'][content='video' i], meta[property='og:type'][content^='video.' i]")).next().is_some() {
+        return ContentKind::Video;
+    }
     if document.select(&select("article")).take(2).count() > 1 {
         return ContentKind::Website;
     }
@@ -758,11 +761,54 @@ pub async fn source_from_page(page: crate::browser_capture::Page) -> Result<Sour
     Ok(source)
 }
 
-fn video_cover_url(html: &str) -> Option<String> {
+fn video_thumbnails(value: &serde_json::Value, add: &mut impl FnMut(&str)) {
+    if let Some(list) = value.as_array() {
+        for child in list { video_thumbnails(child, add); }
+        return;
+    }
+    if value.get("@type").and_then(|v| v.as_str()) == Some("VideoObject") {
+        if let Some(thumbnail) = value.get("thumbnailUrl") {
+            if let Some(url) = thumbnail.as_str() { add(url); }
+            if let Some(urls) = thumbnail.as_array() {
+                for url in urls.iter().filter_map(|v| v.as_str()) { add(url); }
+            }
+        }
+    }
+    for key in ["@graph", "mainEntity", "video"] {
+        if let Some(child) = value.get(key) { video_thumbnails(child, add); }
+    }
+}
+
+fn video_cover_urls(html: &str, page_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(page_url) else { return vec![] };
     let document = Html::parse_document(html);
-    let selector = Selector::parse("meta[property='og:image'], meta[name='twitter:image'], meta[property='twitter:image']").unwrap();
-    document.select(&selector).filter_map(|node| node.value().attr("content"))
-        .map(str::trim).find(|value| !value.is_empty()).map(str::to_owned)
+    let mut urls = Vec::new();
+    let mut add = |raw: &str| {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.len() > 4096 || urls.len() >= 4 { return; }
+        let Ok(mut url) = base.join(raw) else { return };
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() { return; }
+        url.set_fragment(None);
+        if url.as_str().len() <= 4096 && !urls.iter().any(|v| v == url.as_str()) {
+            urls.push(url.to_string());
+        }
+    };
+    for (selector, attr) in [
+        ("meta[property='og:image:secure_url'], meta[property='og:image'], meta[property='og:image:url']", "content"),
+        ("meta[name='twitter:image'], meta[property='twitter:image'], meta[name='twitter:image:src'], meta[itemprop='thumbnailUrl']", "content"),
+        ("link[itemprop='thumbnailUrl'], link[rel='image_src']", "href"),
+        ("video[poster]", "poster"),
+    ] {
+        for node in document.select(&Selector::parse(selector).unwrap()) {
+            if let Some(value) = node.value().attr(attr) { add(value); }
+        }
+    }
+    for node in document.select(&Selector::parse("script[type='application/ld+json']").unwrap()) {
+        if let Ok(value) = serde_json::from_str(&node.text().collect::<String>()) {
+            video_thumbnails(&value, &mut add);
+        }
+    }
+    urls
 }
 
 fn bilibili_video_id(raw_url: &str) -> Option<(&'static str, String)> {
@@ -794,13 +840,35 @@ async fn bilibili_api_cover(url: &str) -> Option<String> {
     (!cover.is_empty()).then(|| cover.to_owned())
 }
 
+pub(crate) async fn fetch_video_cover(html: Option<&str>, url: &str) -> Option<crate::assets::LocalImage> {
+    // A saved video may predate cover capture. Only read page metadata in that case.
+    let preview = if html.is_none() {
+        tokio::time::timeout(Duration::from_secs(6), crate::assets::video_page_preview(url))
+            .await.ok().flatten()
+    } else { None };
+    let (html, url) = match &preview {
+        Some((page, final_url)) => (page.as_str(), final_url.as_str()),
+        None => (html.unwrap_or_default(), url),
+    };
+    let candidates = video_cover_urls(html, url);
+    for cover in &candidates {
+        if let Ok(Ok(image)) = tokio::time::timeout(
+            Duration::from_secs(5), crate::assets::download_one(cover, url)
+        ).await {
+            return Some(image);
+        }
+    }
+    let cover = bilibili_api_cover(url).await?;
+    if candidates.contains(&cover) { return None; }
+    crate::assets::download_one(&cover, url).await.ok()
+}
+
 async fn archive_video_cover(source: &mut Source, html: &str, url: &str) {
     if source.content_type != ContentKind::Video { return; }
-    if let Some(cover) = video_cover_url(html) {
-        if let Ok(image) = crate::assets::download_one(&cover, url).await { source.images = vec![image]; return; }
-    }
-    if let Some(cover) = bilibili_api_cover(url).await {
-        if let Ok(image) = crate::assets::download_one(&cover, url).await { source.images = vec![image]; }
+    if let Ok(Some(image)) = tokio::time::timeout(
+        Duration::from_secs(12), fetch_video_cover(Some(html), url)
+    ).await {
+        source.images = vec![image];
     }
 }
 
@@ -1515,10 +1583,30 @@ mod tests {
         assert_eq!(super::bilibili_video_id("https://www.bilibili.com/video/av123x"), None);
     }
     #[test]
-    fn video_cover_metadata_accepts_open_graph_and_twitter_images() {
-        assert_eq!(super::video_cover_url("<meta property='og:image' content=' //i0.hdslb.com/bfs/archive/cover.jpg '>").as_deref(), Some("//i0.hdslb.com/bfs/archive/cover.jpg"));
-        assert_eq!(super::video_cover_url("<meta name='twitter:image' content='https://example.com/cover.jpg'>").as_deref(), Some("https://example.com/cover.jpg"));
-        assert_eq!(super::video_cover_url("<meta property='og:image' content='  '>"), None);
+    fn video_cover_metadata_resolves_and_deduplicates_candidates() {
+        let html = r#"<meta property="og:image" content="  ">
+            <meta property="og:image" content=" //i0.hdslb.com/bfs/archive/cover.jpg ">
+            <meta name="twitter:image" content="https://i0.hdslb.com/bfs/archive/cover.jpg#copy">
+            <meta name="twitter:image" content="/social.jpg?a=1&amp;b=2">
+            <link itemprop="thumbnailUrl" href="thumb.jpg">
+            <video poster="blob:private"></video><video poster="poster.png"></video>
+            <video poster="ignored.jpg"></video>"#;
+        assert_eq!(video_cover_urls(html, "https://example.com/video/42"), [
+            "https://i0.hdslb.com/bfs/archive/cover.jpg", "https://example.com/social.jpg?a=1&b=2",
+            "https://example.com/video/thumb.jpg", "https://example.com/video/poster.png",
+        ]);
+    }
+
+    #[test]
+    fn video_page_uses_structured_thumbnails_without_reclassifying_articles() {
+        let html = r#"<meta property="og:type" content="video.other">
+          <script type="application/ld+json">{"@graph":[{"@type":"Person","thumbnailUrl":"avatar"},
+            {"@type":"VideoObject","thumbnailUrl":["first.jpg","second.jpg"]}]}</script>"#;
+        let url = "https://example.org/watch";
+        assert_eq!(page_kind(&Html::parse_document(html), url), ContentKind::Video);
+        assert_eq!(video_cover_urls(html, url), ["https://example.org/first.jpg", "https://example.org/second.jpg"]);
+        let article = format!("<meta property='og:type' content='article'>{html}");
+        assert_eq!(page_kind(&Html::parse_document(&article), url), ContentKind::Article);
     }
     use super::*;
 

@@ -1172,7 +1172,7 @@ fn save_item_in_db_with_note(
         "INSERT INTO items (url, title, summary, tags, body, source_note, content_type) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(url) DO UPDATE SET title=excluded.title, summary=excluded.summary, tags=excluded.tags, content_type=CASE WHEN ?8 THEN excluded.content_type ELSE items.content_type END, body=CASE WHEN ?8 THEN excluded.body ELSE items.body END, source_note=CASE WHEN ?8 THEN excluded.source_note ELSE items.source_note END",
         params![parsed.as_str(), title, item.summary.trim(), tags, body, source_note, content_type.as_str(), replace_source],
     ).map_err(|e| e.to_string())?;
-    if replace_source {
+    if replace_source && !(content_type == content_kind::ContentKind::Video && decoded.is_empty()) {
         let id: String = tx
             .query_row(
                 "SELECT id FROM items WHERE url = ?1",
@@ -1812,6 +1812,44 @@ async fn load_reader_image(app: tauri::AppHandle, id: String, hash: String) -> R
     ))
 }
 
+fn store_video_cover(
+    conn: &mut Connection,
+    previous: &ReaderItem,
+    cover: assets::LocalImage,
+) -> Result<image_store::ImageRef, String> {
+    let bytes = assets::validate(&cover)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let current = get_reader_item_in_db(&tx, &previous.id)?;
+    if current.content_type != content_kind::ContentKind::Video
+        || current.url != previous.url || current.images != previous.images
+    {
+        return Err("视频已更新".into());
+    }
+    replace_images(&tx, &current.id, &[(cover.source, cover.mime, bytes)], "", &current.url)?;
+    let image = image_store::refs(&tx, Some(&current.id))?.into_iter().next().ok_or("封面未保存")?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(image)
+}
+
+#[tauri::command]
+async fn repair_video_cover(
+    app: tauri::AppHandle,
+    id: String,
+    failed_hash: Option<String>,
+) -> Result<image_store::ImageRef, String> {
+    let item = get_reader_item_in_db(&database(&app)?, &id)?;
+    if item.content_type != content_kind::ContentKind::Video
+        || item.images.len() > 1 || item.images.first().map(|i| &i.hash) != failed_hash.as_ref()
+    {
+        return Err("视频或封面已更新".into());
+    }
+    let cover = tokio::time::timeout(
+        std::time::Duration::from_secs(18), analysis::fetch_video_cover(None, &item.url)
+    ).await.ok().flatten().ok_or("未能获取视频封面")?;
+    store_video_cover(&mut database(&app)?, &item, cover)
+}
+
 #[tauri::command]
 fn render_markdown(body: String, images: Vec<image_store::ImageRef>, url: Option<String>) -> Result<String, String> {
     if body.len() > 2 * 1024 * 1024 {
@@ -2179,6 +2217,7 @@ fn main() {
             open_original,
             render_markdown,
             load_reader_image,
+            repair_video_cover,
             set_item_state,
             list_reader_notes,
             list_all_reader_notes,
@@ -3323,6 +3362,33 @@ mod tests {
         assert_eq!(html.matches("pagehub-image:").count(), 61);
         drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn video_cover_repair_preserves_metadata_and_respects_newer_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = Connection::open(dir.path().join("db")).unwrap();
+        initialize_database(&conn).unwrap();
+        let video = || SaveItem {
+            url: "https://example.org/watch".into(), title: "视频".into(), summary: "手写简介".into(),
+            tags: vec![], body: None, source_note: None, images: None,
+            source_incomplete: None, content_type: Some(content_kind::ContentKind::Video),
+        };
+        save_item_in_db(&conn, video()).unwrap();
+        let id = only_article_id(&conn);
+        let old = get_reader_item_in_db(&conn, &id).unwrap();
+        let cover = assets::LocalImage {
+            source: "https://example.org/cover.png".into(),
+            mime: "image/png".into(),
+            data: "iVBORw0KGgo=".into(),
+        };
+        let saved = store_video_cover(&mut conn, &old, cover.clone()).unwrap();
+        assert!(store_video_cover(&mut conn, &old, cover).is_err());
+        save_item_in_db(&conn, video()).unwrap();
+        let result = get_reader_item_in_db(&conn, &id).unwrap();
+        assert_eq!(result.summary, "手写简介");
+        assert_eq!(result.images, vec![saved]);
+        assert!(result.images[0].cached(dir.path()).is_ok());
     }
 
     #[test]

@@ -30,6 +30,32 @@ function capture(path: string, loginButton = false, hasPost = false) {
 }
 
 describe('收录窗口', () => {
+  it.each(['src-tauri/src/browser_capture.js', 'extension/capture-page.js'])('%s 保留正文外的封面，排除播放器地址', (file) => {
+    const description = {
+      innerText: '视频简介', querySelectorAll: () => [],
+      cloneNode: () => ({ outerHTML: '<div>视频简介</div>', querySelectorAll: () => [] }),
+    };
+    const document = {
+      readyState: 'complete', title: '视频',
+      querySelector: (selector: string) => selector.includes('#v_desc') ? description : null,
+      querySelectorAll: (selector: string) => [
+        { match: 'meta[property="og:image"]', outerHTML: '<meta property="og:image" content="//cdn.example/cover.jpg">' },
+        { match: 'meta[name="twitter:image"]', outerHTML: '<meta name="twitter:image" content="/social.jpg">' },
+        { match: 'video[poster]', tagName: 'VIDEO', poster: 'https://example.org/poster.jpg', outerHTML: '<video src="private.mp4"></video>' },
+      ].filter(el => selector.includes(el.match)),
+      createElement: () => ({
+        content: '', setAttribute() {},
+        get outerHTML() { return `<meta itemprop="thumbnailUrl" content="${this.content}">`; },
+      }),
+    };
+    const location = new URL('https://www.bilibili.com/video/BV1xf4y1J7eN?p=8');
+    const result = runInNewContext(readFileSync(file, 'utf8'), { location, document, URL });
+    expect(result.metadata).toContain('//cdn.example/cover.jpg');
+    expect(result.metadata).toContain('/social.jpg');
+    expect(result.metadata).toContain('https://example.org/poster.jpg');
+    expect(result.metadata).not.toContain('private.mp4');
+  });
+
   it('滚动到动态增长的微信正文末尾，忽略正文后的无限列表', () => {
     const viewport = {
       scrollHeight: 50000, scrollTop: 0,

@@ -181,7 +181,8 @@ fn bilibili_original(url: &Url) -> Option<Url> {
     Some(original)
 }
 
-async fn download(mut url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>), String> {
+// Also used for background cover discovery. Validate and pin every redirect.
+async fn public_response(mut url: Url, bilibili_page: bool) -> Result<reqwest::Response, String> {
     for _ in 0..4 {
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -204,7 +205,7 @@ async fn download(mut url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>)
         if bilibili_page && bilibili_image(&url) {
             request = request.header(reqwest::header::REFERER, "https://www.bilibili.com/");
         }
-        let mut response = request
+        let response = request
             .send()
             .await
             .map_err(|_| "图片下载失败")?;
@@ -220,17 +221,34 @@ async fn download(mut url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>)
         if !response.status().is_success() {
             return Err("图片请求失败".into());
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "图片下载失败")? {
-            if bytes.len() + chunk.len() > MAX_IMAGE {
-                return Err(format!("超出单张 {} MiB 上限", MAX_IMAGE >> 20));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let mime = image_mime(&bytes).ok_or("图片格式不受支持")?;
-        return Ok((mime.to_string(), bytes));
+        return Ok(response);
     }
     Err("图片跳转次数过多".into())
+}
+
+pub(crate) async fn video_page_preview(page_url: &str) -> Option<(String, String)> {
+    let mut response = public_response(Url::parse(page_url).ok()?, false).await.ok()?;
+    let final_url = response.url().to_string();
+    let mut bytes = Vec::new();
+    const LIMIT: usize = 1024 * 1024;
+    while let Some(chunk) = response.chunk().await.ok()? {
+        bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
+        if bytes.len() == LIMIT { break; }
+    }
+    Some((String::from_utf8_lossy(&bytes).into_owned(), final_url))
+}
+
+async fn download(url: Url, bilibili_page: bool) -> Result<(String, Vec<u8>), String> {
+    let mut response = public_response(url, bilibili_page).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "图片下载失败")? {
+        if bytes.len() + chunk.len() > MAX_IMAGE {
+            return Err(format!("超出单张 {} MiB 上限", MAX_IMAGE >> 20));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let mime = image_mime(&bytes).ok_or("图片格式不受支持")?;
+    Ok((mime.to_string(), bytes))
 }
 
 pub async fn download_one(source: &str, page_url: &str) -> Result<LocalImage, String> {

@@ -128,7 +128,10 @@
       </section>
       <div class="reader-columns"><article class="reading-page" id="reading-page" aria-labelledby="reader-title">
         <div id="reader-kind" class="reader-kind" hidden></div><h1 id="reader-title"></h1><p id="reader-url-container" class="reader-url"><span id="reader-host"></span><span id="reader-date"></span><a id="reader-url" href="#"></a></p>
-        <div id="video-cover" class="video-cover" hidden><img id="video-cover-image" alt="视频封面" hidden><span id="video-cover-fallback" aria-label="视频">▶ 视频</span></div>
+        <button id="video-cover" class="video-cover" type="button" aria-label="在原站打开视频" title="在原站打开视频" hidden>
+          <img id="video-cover-image" alt="" hidden>
+          <svg viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="31"/><path d="M26 21.5a2 2 0 0 1 3-1.7l17 10.5a2 2 0 0 1 0 3.4L29 44.2a2 2 0 0 1-3-1.7Z"/></svg>
+        </button>
         <section id="reader-summary" class="reader-summary" aria-labelledby="reader-summary-heading" hidden><h2 id="reader-summary-heading">简介</h2><p id="reader-summary-text"></p></section>
         <div id="reader-link-actions" class="reader-link-actions" hidden><button id="open-reader-link" class="reader-link" type="button">打开原网页 ↗</button><button id="reader-add-note" class="text-button" type="button">新增笔记</button></div>
         <form id="reader-editor" class="reader-editor" hidden><div class="reader-editor-heading"><label for="reader-editor-input">编辑原文</label><select id="reader-format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select><span id="reader-edit-dirty" role="status">没有未保存的修改</span></div><textarea id="reader-editor-input" rows="20" spellcheck="false"></textarea><p class="hint">切换格式只改变解析方式。保存时会下载新增图片，保留源码中的原始地址和已有批注。</p><div class="reader-editor-actions"><button id="cancel-reader-edit" type="button">取消</button><button id="save-reader-edit" type="submit">保存修改</button></div><p id="reader-edit-message" role="status"></p></form><div id="reader-body" class="reader-body"></div>

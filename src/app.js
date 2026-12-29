@@ -1712,6 +1712,8 @@ const refreshReaderContent = document.querySelector('#refresh-reader-content');
 const readerTitle = document.querySelector('#reader-title');
 const readerUrl = document.querySelector('#reader-url');
 const openReaderLink = document.querySelector('#open-reader-link');
+const videoCover = document.querySelector('#video-cover');
+const coverImage = document.querySelector('#video-cover-image');
 const readerSummary = document.querySelector('#reader-summary');
 const readerSummaryText = document.querySelector('#reader-summary-text');
 const annotationMenu = document.querySelector('#annotation-context-menu');
@@ -2053,7 +2055,7 @@ async function openReader(item, annotation = null) {
   if (item.url) readerUrl.href = item.url;
   else readerUrl.removeAttribute('href');
   showReaderKind(item);
-  document.querySelector('#video-cover').hidden = true;
+  videoCover.hidden = true;
   document.querySelector('#reader-empty p').textContent = !item.url ? '暂无正文，可通过“编辑文章”填写文章内容。' : '暂无保存的正文，请通过标题下的链接访问原网页。';
   retryReaderContent.hidden = !item.url;
   readerBody.textContent = '正在读取正文……';
@@ -2075,6 +2077,28 @@ async function openReader(item, annotation = null) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
+async function loadVideoCover(data, version, retryMissing) {
+  const current = () => version === readerVersion && data === currentReaderData && !videoCover.hidden;
+  const display = async (image) => {
+    const src = await invoke('load_reader_image', { id: data.id, hash: image.hash });
+    if (!current()) return;
+    coverImage.src = src;
+    await coverImage.decode();
+    if (current()) coverImage.hidden = false;
+  };
+  const cached = data.images?.[0];
+  if (cached) {
+    try { return await display(cached); } catch { /* 缓存缺失或无法解码 */ }
+  }
+  if (!retryMissing || !current()) return;
+  try {
+    const image = await invoke('repair_video_cover', { id: data.id, failedHash: cached?.hash ?? null });
+    if (!current()) return;
+    data.images = [image];
+    await display(image);
+  } catch { /* 保留本地占位图，仍可打开原视频 */ }
+}
+
 async function refreshPendingCapture(item, version) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
@@ -2103,6 +2127,9 @@ async function showReaderContent(result, item, version, annotation = null, retry
   showReaderKind(item);
   setReaderStatus(isLinkOnly(item) ? '' : result.source_note, 'warning', true);
   showReaderFetchStatus(item);
+  videoCover.hidden = item.content_type !== 'video' || !isLinkOnly(item);
+  coverImage.hidden = true;
+  coverImage.removeAttribute('src');
   if (result.capture_pending) {
     setReaderStatus('网页已保存，正在后台整理正文和简介…', 'info');
     readerEmpty.hidden = true;
@@ -2110,19 +2137,9 @@ async function showReaderContent(result, item, version, annotation = null, retry
     await refreshNotes(item.id);
     return;
   }
+  if (!videoCover.hidden) void loadVideoCover(result, version, retryMissing);
   if (isLinkOnly(item)) {
     readerEmpty.hidden = true;
-    const cover = document.querySelector('#video-cover');
-    const coverImage = document.querySelector('#video-cover-image');
-    const fallback = document.querySelector('#video-cover-fallback');
-    cover.hidden = item.content_type !== 'video'; coverImage.hidden = true; fallback.hidden = false; coverImage.removeAttribute('src');
-    if (!cover.hidden && result.images?.length) {
-      try {
-        const data = await invoke('load_reader_image', { id: item.id, hash: result.images[0].hash });
-        if (version !== readerVersion) return;
-        coverImage.src = data; coverImage.hidden = false; fallback.hidden = true;
-      } catch { /* 使用兜底封面 */ }
-    }
     await refreshNotes(item.id);
     if (version === readerVersion && annotation) jumpToAnnotation(annotation);
     return;
@@ -2330,6 +2347,7 @@ readerUrl.addEventListener('click', async (event) => {
   try { await invoke('open_original', { url: currentItem.url }); }
   catch (error) { setReaderStatus(error); }
 });
+videoCover.addEventListener('click', () => openReaderLink.click());
 openReaderLink.addEventListener('click', async () => {
   try { await invoke('open_original', { url: currentItem.url }); }
   catch (error) { setReaderStatus(error); }
