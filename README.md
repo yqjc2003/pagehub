@@ -107,9 +107,11 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 
 - 用 Google Chrome 打开 [Chrome 应用商店](https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj)，点击「添加至 Chrome」。
 - 用 Microsoft Edge 打开 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk)，点击「获取」。
-- Firefox 版暂未上架。
+- 用 Mozilla Firefox 打开 [Firefox 附加组件页面](https://addons.mozilla.org/firefox/addon/pagehub/)，点击「添加到 Firefox」。
 
 无法访问商店时，可在「设置 → 浏览器插件 → 手动安装」中导出 ZIP，按提示在 Chrome 或 Edge 中加载。安装后，点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
+
+配套使用新版客户端和 0.5.0 及以上扩展时，网页链接、标题和抓取内容在本机保存后，扩展就会显示 ✓。正文整理、离线图片下载和已配置的 AI 简介及标签生成在后台依次完成。此时可以关闭网页。若退出浏览器导致处理暂停，下次打开客户端或再次收录网页时会继续。重复收录同一网址不会覆盖已有收藏。
 
 如需收录文字灵感，安装包含灵感功能的配套客户端和扩展，在 HTTP(S) 网页选中文字（最多 10000 字），右键选择「收录为灵感」。只保存选中文字、页面标题及来源链接，不读取或收录整页，也不调用 AI；可对同一页面收录多个不同片段。随后在「灵感」中编辑标签，或打开来源链接。
 

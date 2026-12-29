@@ -95,20 +95,45 @@ async function capture(tab) {
     if (page.state === 'deleted') throw Error(message('deleted'));
     if (page.error) throw Error(page.error);
     if (page.url !== url.href) throw Error(message('urlChanged'));
-    const [{ result: preparation }] = await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
-    if (!preparation || preparation.changed) throw Error(message('urlChanged'));
-    page = await readPage();
-    if (!page || page.state || page.error || page.url !== url.href) throw Error(page?.error || message('pageChanged'));
-    page.incomplete = preparation.incomplete;
+    if (!page.readyToSave) {
+      const [prepared] = await api.scripting.executeScript({ target: { tabId: tab.id }, files: ['prepare-page.js'] });
+      const preparation = prepared?.result;
+      if (!preparation || preparation.changed) throw Error(message('urlChanged'));
+      page = await readPage();
+      if (!page || page.state || page.error || page.url !== url.href) throw Error(page?.error || message('pageChanged'));
+      page.incomplete = preparation.incomplete;
+    }
+    delete page.readyToSave;
   }
   return savePage(url.href, page);
+}
+
+// A one-shot native message can kill its host after the first reply. Keep
+// the port until the host exits, but resolve as soon as the capture is durable.
+const capturePorts = new Set();
+function sendCapture(payload) {
+  return new Promise((resolve, reject) => {
+    const port = api.runtime.connectNative('tech.sxyicheng.pagehub');
+    capturePorts.add(port);
+    port.onMessage.addListener(resolve);
+    port.onDisconnect.addListener(() => {
+      capturePorts.delete(port);
+      reject(api.runtime.lastError || port.error);
+    });
+    try { port.postMessage(payload); }
+    catch (error) {
+      capturePorts.delete(port);
+      port.disconnect();
+      reject(error);
+    }
+  });
 }
 
 async function savePage(url, page) {
   const payload = { url, page };
   if (new TextEncoder().encode(JSON.stringify(payload)).length > 32 * 1024 * 1024) throw Error(message('tooLarge'));
   let result;
-  try { result = await api.runtime.sendNativeMessage('tech.sxyicheng.pagehub', payload); }
+  try { result = await sendCapture(payload); }
   catch { throw Error(message('unavailable')); }
   if (!result?.ok) throw Error(result?.error || message('failed'));
   const data = result.data;

@@ -72,6 +72,10 @@ pub fn attach(db: &Connection, dir: &Path) -> Result<()> {
         )?;
         tx.commit()?;
     }
+    // Raw browser captures must stay local, outside snapshots and sync payloads.
+    db.execute_batch("CREATE TABLE IF NOT EXISTS journal.capture_queue (
+        item_id TEXT PRIMARY KEY NOT NULL, page TEXT NOT NULL
+    );")?;
     // Trigger DML uses unqualified names in SQLite. Never allow a restored
     // snapshot to redirect these writes to the main database.
     if db.query_row(

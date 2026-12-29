@@ -4,7 +4,7 @@ use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 use rmcp::schemars;
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
 pub struct Page {
     pub title: String,
     pub html: String,
@@ -17,6 +17,18 @@ pub struct Page {
     pub selected_element: bool,
     #[serde(default)]
     pub incomplete: bool,
+}
+
+impl Page {
+    pub fn validate_size(&self) -> Result<(), String> {
+        if self.html.len() > 2 * 1024 * 1024 || self.metadata.len() > 384_000 || self.text.len() > 24_000 {
+            return Err("页面内容超过大小限制".into());
+        }
+        if self.readme.as_ref().is_some_and(|s| s.len() > 2 * 1024 * 1024) {
+            return Err("README 超过 2 MB".into());
+        }
+        Ok(())
+    }
 }
 
 pub enum Capture {

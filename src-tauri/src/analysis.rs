@@ -694,12 +694,7 @@ pub async fn fetch_source(
 }
 
 pub async fn source_from_page(page: crate::browser_capture::Page) -> Result<Source, String> {
-    if page.html.len() > 2 * 1024 * 1024
-        || page.metadata.len() > 384_000
-        || page.text.len() > 24_000
-    {
-        return Err("页面内容超过大小限制".into());
-    }
+    page.validate_size()?;
     // A deliberate selection can be a single paragraph, a table, or part of a
     // repository page. Never reclassify it or replace it with fetched content.
     if page.selected_element {
@@ -716,9 +711,6 @@ pub async fn source_from_page(page: crate::browser_capture::Page) -> Result<Sour
         return Ok(source);
     }
     if let Some(readme) = page.readme {
-        if readme.len() > 2 * 1024 * 1024 {
-            return Err("README 超过 2 MB".into());
-        }
         let body = if readme.is_empty() {
             crate::markdown::from_html(&page.html)?
         } else {
