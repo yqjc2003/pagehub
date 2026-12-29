@@ -1,15 +1,13 @@
 //! Retention only applies to dated archives created by PageHub. The current
 //! checkpoint, inline updates and files used for recovery never enter a plan.
-use crate::image_store::ImageRef;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
-use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-pub const CHANGED: &str = "云端快照或保留规则已变化，请重新预览";
+pub const CHANGED: &str = "云端快照已变化，已停止清理";
 pub const INVALID: &str = "无法确认云端数据库和同步记录完整，已停止清理";
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy)]
 struct Policy {
     recent: u16,
     days: u16,
@@ -24,33 +22,22 @@ const POLICY: Policy = Policy {
     months: 6,
 };
 
-pub enum Action<'a> {
-    Preview,
-    Confirm(&'a str),
-    Automatic(&'a str),
-}
-
-#[derive(Serialize)]
 pub struct File {
     pub name: String,
     pub size: u64,
 }
 
-#[derive(Serialize)]
-pub struct Preview {
-    kept: usize,
-    #[serde(skip)]
+pub struct Plan {
     pub retained: Vec<String>,
     pub files: Vec<File>,
-    pub token: String,
-    pub deleted: usize,
-    pub verified_images: usize,
 }
 
-pub struct Job<'a> {
-    pub repair_dir: Option<&'a std::path::Path>,
-    pub location: &'a str,
-    pub action: Action<'a>,
+// Bind cleanup to the exact version accepted by sync. A version 3 record
+// can advance without replacing the underlying database checkpoint.
+pub struct Job {
+    pub time: i64,
+    pub state: String,
+    pub checkpoint: Option<String>,
 }
 
 pub fn archive_name(name: &str) -> Option<(NaiveDateTime, u32)> {
@@ -117,28 +104,22 @@ fn selected(
     keep
 }
 
-impl Job<'_> {
-    pub fn plan(
-        &self,
-        clock: &Value,
-        head: &str,
-        mut entries: Vec<(File, String)>,
-    ) -> Result<Preview, String> {
-        let hash = clock["database_sha256"]
-            .as_str()
-            .filter(|s| crate::image_store::valid_hash(s))
-            .ok_or(INVALID)?;
-        if !matches!(clock["version"].as_u64(), Some(2 | 3))
-            || clock.get("checkpoint_pending").is_some()
-            || clock.get("initializing").is_some()
-        {
+impl Job {
+    pub fn plan(&self, clock: &Value, mut files: Vec<File>) -> Result<Plan, String> {
+        let batch = crate::sync_pair::parse(clock)?;
+        if clock.get("checkpoint_pending").is_some() || clock.get("initializing").is_some() {
             return Err(INVALID.into());
         }
-        let batch = crate::sync_batch::Batch::parse(clock)?;
-        let ms = batch
-            .map(|b| b.base)
-            .or_else(|| clock["updated_ms"].as_i64())
-            .ok_or(INVALID)?;
+        if clock["updated_ms"] != self.time
+            || crate::sync_pair::state(clock).is_some_and(|state| state != self.state)
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|hash| clock["database_sha256"] != *hash)
+        {
+            return Err(CHANGED.into());
+        }
+        let ms = batch.map_or(self.time, |b| b.base);
         if !(0..=253_402_214_399_999).contains(&ms) {
             return Err(INVALID.into());
         }
@@ -146,118 +127,30 @@ impl Job<'_> {
             .ok_or(INVALID)?
             .with_timezone(&Local)
             .naive_local();
-        if let Action::Automatic(expected) = self.action {
-            if expected != hash || clock["version"] != 2 {
-                return Err(CHANGED.into());
-            }
-        }
-        entries.sort_unstable_by(|a, b| a.0.name.cmp(&b.0.name));
-        if entries.windows(2).any(|w| w[0].0.name == w[1].0.name) {
+        files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        if files.windows(2).any(|w| w[0].name == w[1].name) {
             return Err(CHANGED.into());
         }
-        let today = Local::now().date_naive();
-        // The webview supplies no deletion paths. Recompute from fresh metadata,
-        // including the retained set, before honoring a preview token.
-        let token = crate::sync_delta::hash(
-            &serde_json::to_vec(&(
-                self.location,
-                POLICY,
-                head,
-                clock,
-                today.to_string(),
-                checkpoint.to_string(),
-                &entries,
-            ))
-            .map_err(|e| e.to_string())?,
-        );
-        if let Action::Confirm(expected) = self.action {
-            if expected != token {
-                return Err(CHANGED.into());
-            }
-        }
-        let mut files: Vec<_> = entries
-            .into_iter()
-            .map(|(f, _)| f)
-            .filter(|f| archive_name(&f.name).is_some() && f.size >= 512 && f.size % 512 == 0)
-            .collect();
-        let keep = selected(POLICY, &files, today, checkpoint);
+        files.retain(|f| archive_name(&f.name).is_some() && f.size >= 512 && f.size % 512 == 0);
+        let keep = selected(POLICY, &files, Local::now().date_naive(), checkpoint);
         files.retain(|f| !keep.contains(&f.name));
-        Ok(Preview {
-            kept: keep.len(),
+        files.truncate(crate::sync_cleanup::LIMIT);
+        if !files.is_empty() && keep.is_empty() {
+            return Err(INVALID.into());
+        }
+        Ok(Plan {
             retained: keep.into_iter().collect(),
             files,
-            token,
-            deleted: 0,
-            verified_images: 0,
         })
-    }
-
-    pub fn limit(&self) -> usize {
-        match self.action {
-            Action::Preview => 0,
-            Action::Confirm(_) => usize::MAX,
-            Action::Automatic(_) => crate::sync_cleanup::LIMIT,
-        }
-    }
-}
-
-// Collect references from the restored head and retained archives. Only the
-// selected provider may satisfy them. A cached copy can hide a missing asset.
-#[derive(Default)]
-pub struct Images(HashMap<String, ImageRef>);
-
-impl Images {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn contains(&self, hash: &str) -> bool {
-        self.0.contains_key(hash)
-    }
-
-    pub fn add(&mut self, refs: Vec<ImageRef>) -> Result<(), String> {
-        for image in refs {
-            if let Some(prev) = self.0.get(&image.hash) {
-                if prev.mime != image.mime || prev.size != image.size {
-                    return Err(format!("快照中的图片索引不一致：{}", image.hash));
-                }
-            } else {
-                self.0.insert(image.hash.clone(), image);
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn verify<F, Fut>(self, fetch: F) -> Result<usize, String>
-    where
-        F: Fn(ImageRef) -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<u8>, String>>,
-    {
-        use futures_util::{stream, TryStreamExt};
-        let count = self.0.len();
-        stream::iter(self.0.into_values().map(Ok::<_, String>))
-            .try_for_each_concurrent(4, |image| {
-                let download = fetch(image.clone());
-                async move {
-                    let data = download
-                        .await
-                        .map_err(|e| format!("无法读取云端图片 {}，已停止清理：{e}", image.hash))?;
-                    image
-                        .verify(&data)
-                        .map_err(|e| format!("已停止清理，云端{e}"))
-                }
-            })
-            .await?;
-        Ok(count)
     }
 }
 
 // Exercise the same offline restore path as a manual recovery. Nothing is
 // opened in the user's library, including embedded legacy image extraction.
-pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<Vec<ImageRef>, String> {
+pub fn verify_snapshot(data: Vec<u8>, head: Option<(&Value, &Job)>) -> Result<(), String> {
     let work = tempfile::tempdir().map_err(|e| e.to_string())?;
     let path = work.path().join("source.db");
-    if let Some(record) = clock {
+    if let Some((record, _)) = head {
         if record["database_size"] != data.len()
             || record["database_sha256"] != crate::sync_delta::hash(&data)
         {
@@ -266,14 +159,16 @@ pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<Vec<Image
     }
     std::fs::write(&path, data).map_err(|e| e.to_string())?;
     crate::local_backup::snapshot_time(&path)?;
-    if let Some(record) = clock {
+    if let Some((record, job)) = head {
         if let Some(batch) = crate::sync_pair::parse(record)? {
             batch.from_checkpoint(&path)?;
         }
         if record["updated_ms"] != crate::local_backup::snapshot_time(&path)? {
             return Err(INVALID.into());
         }
-        crate::sync_pair::verified_state(record, &path)?;
+        if crate::sync_pair::verified_state(record, &path)? != job.state {
+            return Err(CHANGED.into());
+        }
     }
     let (db, _) =
         crate::local_backup::restore_database(&path, work.path(), &work.path().join("trial.db"))?;
@@ -282,13 +177,19 @@ pub fn verify_snapshot(data: Vec<u8>, clock: Option<&Value>) -> Result<Vec<Image
     if orphan {
         return Err("批注或图片引用缺少所属文章".into());
     }
-    let mut refs = crate::image_store::refs(&db, None)?;
-    // Embedded legacy images were already extracted and verified in this
-    // isolated directory and do not depend on any external copy.
-    if work.path().join("assets").is_dir() {
-        refs.retain(|image| image.cached(work.path()).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+pub fn fixture_job(data: &[u8]) -> Job {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fixture.db");
+    std::fs::write(&path, data).unwrap();
+    Job {
+        time: crate::local_backup::snapshot_time(&path).unwrap(),
+        state: crate::sync_pair::file_state(&path).unwrap(),
+        checkpoint: Some(crate::sync_delta::hash(data)),
     }
-    Ok(refs)
 }
 
 #[cfg(test)]
@@ -330,29 +231,13 @@ mod tests {
     }
 
     #[test]
-    fn images_reject_conflicting_metadata_for_a_shared_hash() {
-        let mut images = Images::default();
-        let mut image = ImageRef {
-            source: String::new(),
-            hash: "a".repeat(64),
-            mime: "image/png".into(),
-            size: 100,
-        };
-        images.add(vec![image.clone()]).unwrap();
-        image.size += 1;
-        assert!(images.add(vec![image.clone()]).is_err());
-        image.size -= 1;
-        image.mime = "image/jpeg".into();
-        assert!(images.add(vec![image]).is_err());
-    }
-
-    #[test]
     fn recovery_trial_rejects_corrupt_content_and_mismatched_checkpoint() {
         let data = fixture();
+        let job = fixture_job(&data);
         let mut record = serde_json::json!({"version":2,"updated_ms":1735689600000i64,"database_size":data.len(),"database_sha256":crate::sync_delta::hash(&data)});
-        verify_snapshot(data.clone(), Some(&record)).unwrap();
+        verify_snapshot(data.clone(), Some((&record, &job))).unwrap();
         record["updated_ms"] = 0.into();
-        assert!(verify_snapshot(data.clone(), Some(&record)).is_err());
+        assert!(verify_snapshot(data.clone(), Some((&record, &job))).is_err());
         assert!(verify_snapshot(vec![0; data.len()], None).is_err());
     }
 
@@ -419,38 +304,31 @@ mod tests {
     }
 
     #[test]
-    fn confirmation_bound_to_inventory_and_checkpoint() {
+    fn cleanup_requires_the_accepted_version_and_skips_incomplete_publications() {
+        let state = "a".repeat(64);
+        let hash = "b".repeat(64);
         let job = Job {
-            repair_dir: None,
-            location: "a",
-            action: Action::Preview,
+            time: 1735689600000,
+            state: state.clone(),
+            checkpoint: None,
         };
-        let hash = "a".repeat(64);
-        let mut clock =
-            serde_json::json!({"version":2,"database_sha256":hash,"updated_ms":1735689600000i64});
+        let mut clock = serde_json::json!({"version":2, "database_sha256":hash,
+            "database_size":4096, "updated_ms":job.time, "state_sha256":state});
         let inventory = || {
-            (1..=6).map(|i| (file(&format!("20221231_12000{i}")), i.to_string())).collect()
+            (1..=6)
+                .map(|i| file(&format!("20221231_12000{i}")))
+                .collect()
         };
-        let preview = job.plan(&clock, "head", inventory()).unwrap();
-        assert_eq!(preview.files.len(), 1);
-        assert_eq!(preview.kept, 5);
-        assert_eq!(job.limit(), 0);
-        let confirm = Job {
-            action: Action::Confirm(&preview.token),
-            ..job
-        };
-        assert!(confirm.plan(&clock, "head", inventory()).is_ok());
-        let mut changed = inventory();
-        changed[0].1.push('x');
-        assert!(confirm.plan(&clock, "head", changed).is_err());
-        assert!(confirm.plan(&clock, "other", inventory()).is_err());
-        let auto = Job {
-            action: Action::Automatic(&hash),
-            ..job
-        };
-        assert!(auto.plan(&clock, "head", inventory()).is_ok());
-        assert_eq!(auto.limit(), 12);
-        clock["checkpoint_pending"] = serde_json::json!(hash);
-        assert!(auto.plan(&clock, "head", inventory()).is_err());
+        let plan = job.plan(&clock, inventory()).unwrap();
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.retained.len(), 5);
+        clock["updated_ms"] = (job.time + 1).into();
+        assert!(job.plan(&clock, inventory()).is_err());
+        clock["updated_ms"] = job.time.into();
+        clock["state_sha256"] = "c".repeat(64).into();
+        assert!(job.plan(&clock, inventory()).is_err());
+        clock["state_sha256"] = state.into();
+        clock["checkpoint_pending"] = hash.into();
+        assert!(job.plan(&clock, inventory()).is_err());
     }
 }

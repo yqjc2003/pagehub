@@ -2098,7 +2098,6 @@ fn main() {
             cloud::cloud_save,
             cloud::cloud_change,
             cloud::cloud_sync,
-            cloud::manage_archives,
             cloud::cloud_replicas,
             onedrive::auth::onedrive_client_id,
             onedrive::auth::onedrive_authorize,

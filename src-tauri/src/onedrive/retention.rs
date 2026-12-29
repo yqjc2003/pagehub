@@ -1,15 +1,24 @@
 use super::*;
-use crate::retention::{archive_name, File, Job, Preview, INVALID};
+use crate::retention::{archive_name, verify_snapshot, File, Job, INVALID};
 
-pub(crate) async fn run(dir: &Path, job: &Job<'_>) -> Result<Preview, String> {
-    Drive::connect(dir, job.location)
+pub(crate) async fn run(
+    dir: &Path,
+    id: &str,
+    job: &Job,
+    still_writable: impl Fn() -> Result<(), String>,
+) -> Result<usize, String> {
+    Drive::connect(dir, id)
         .await?
-        .retain_archives(job)
+        .retain_archives(job, still_writable)
         .await
 }
 
 impl Drive {
-    pub(super) async fn retain_archives(&self, job: &Job<'_>) -> Result<Preview, String> {
+    pub(super) async fn retain_archives(
+        &self,
+        job: &Job,
+        still_writable: impl Fn() -> Result<(), String>,
+    ) -> Result<usize, String> {
         let record = self.metadata(CLOCK).await?.ok_or(INVALID)?;
         let db = self.metadata(DB).await?.ok_or(INVALID)?;
         let clock: Value =
@@ -53,13 +62,10 @@ impl Drive {
                 {
                     return Err(CHANGED.into());
                 }
-                entries.push((
-                    File {
-                        name: name.into(),
-                        size: item.size as u64,
-                    },
-                    format!("{item:?}"),
-                ));
+                entries.push(File {
+                    name: name.into(),
+                    size: item.size as u64,
+                });
                 items.insert(name.to_owned(), item);
             }
             let Some(next) = page.get("@odata.nextLink") else {
@@ -82,44 +88,32 @@ impl Drive {
         }
         self.check(DB, Some(&db)).await?;
         self.check(CLOCK, Some(&record)).await?;
-        let mut preview = job.plan(&clock, &format!("{db:?}{record:?}"), entries)?;
-        if !preview.files.is_empty() || matches!(job.action, crate::retention::Action::Preview) {
-            if !preview.files.is_empty() && preview.retained.is_empty() {
-                return Err(INVALID.into());
-            }
-            let mut images = crate::retention::Images::default();
-            images.add(crate::retention::verify_snapshot(
-                self.download(&db, MAX_DB).await?,
-                Some(&clock),
-            )?)?;
-            for name in &preview.retained {
-                let item = items.get(name).ok_or(CHANGED)?;
-                images.add(
-                    crate::retention::verify_snapshot(self.download(item, MAX_DB).await?, None)
-                        .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?,
-                )?;
-            }
-            for file in preview.files.iter().take(job.limit()) {
-                let item = items.get(&file.name).ok_or(CHANGED)?;
-                crate::retention::verify_snapshot(self.download(item, MAX_DB).await?, None)
-                    .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
-            }
-            preview.verified_images = images
-                .verify(|image| async move { self.verified_image(job.repair_dir, &image).await })
-                .await?;
-            self.check(DB, Some(&db)).await?;
-            self.check(CLOCK, Some(&record)).await?;
-            for name in &preview.retained {
-                self.check(name, items.get(name)).await?;
-            }
+        let plan = job.plan(&clock, entries)?;
+        if plan.files.is_empty() {
+            return Ok(0);
         }
-        for file in preview.files.iter().take(job.limit()) {
+        verify_snapshot(self.download(&db, MAX_DB).await?, Some((&clock, job)))?;
+        for name in &plan.retained {
+            let item = items.get(name).ok_or(CHANGED)?;
+            verify_snapshot(self.download(item, MAX_DB).await?, None)
+                .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?;
+        }
+        for file in &plan.files {
             let item = items.get(&file.name).ok_or(CHANGED)?;
-            let anchor = preview.retained.first().ok_or(INVALID)?;
+            verify_snapshot(self.download(item, MAX_DB).await?, None)
+                .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
+        }
+        for name in &plan.retained {
+            self.check(name, items.get(name)).await?;
+        }
+        for file in &plan.files {
+            let item = items.get(&file.name).ok_or(CHANGED)?;
+            let anchor = plan.retained.first().ok_or(INVALID)?;
             self.check(anchor, items.get(anchor)).await?;
             self.check(DB, Some(&db)).await?;
             self.check(CLOCK, Some(&record)).await?;
             self.check(&file.name, Some(item)).await?;
+            still_writable()?;
             checked(
                 self.client
                     .delete(format!("{}:/{}", self.item(&self.root), file.name))
@@ -129,8 +123,7 @@ impl Drive {
                     .await
                     .map_err(network)?,
             )?;
-            preview.deleted += 1;
         }
-        Ok(preview)
+        Ok(plan.files.len())
     }
 }

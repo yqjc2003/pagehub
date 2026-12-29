@@ -725,17 +725,6 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 .preferences[id] .settings-foot button.primary:hover:enabled { background: #314e4e; }
 .preferences .segmented { max-width: 100%; }
 .preferences .segmented button { flex: 1; white-space: nowrap; }
-#archive-settings { border-block: 1px solid var(--rule); padding: 12px 0; font-size: 13px; }
-#archive-settings summary { font-weight: 600; color: var(--ink); }
-#archive-fields { border: 0; margin: 0; padding: 4px 0 0; min-width: 0; display: grid; gap: 12px; }
-#archive-fields label { display: grid; }
-#backup-dialog #archive-preview { min-height: 36px; }
-#archive-files { max-height: 144px; overflow: auto; padding: 6px 10px; margin: 0; background: var(--inset); border-radius: 7px; font-variant-numeric: tabular-nums; }
-#archive-files li { display: flex; gap: 12px; justify-content: space-between; font-size: 12px; padding: 4px 0; overflow-wrap: anywhere; }
-#archive-files span { white-space: nowrap; color: var(--ink-3); }
-#archive-status:empty { display: none; }
-#archive-status { font-size: 12px; color: var(--ink-2); }
-#backup-dialog #archive-delete { color: #a6473c; }
 #backup-tabs { margin-bottom: 21px; }
 #location-types { margin: 16px 0; }
 .location-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }

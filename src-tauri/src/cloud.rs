@@ -1,6 +1,7 @@
 pub(crate) mod images;
+mod worker;
 use crate::onedrive::auth::Account;
-use crate::retention::{Action, Job, Preview};
+use crate::retention::Job;
 use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,13 @@ pub struct Location {
     expires_at: i64,
 }
 impl Location {
+    fn writable_target(&self, dir: &Path) -> Result<Self, String> {
+        load(dir)?.into_iter().enumerate().find_map(|(index, current)| {
+            (current.id == self.id && (index > 0 || current.mode != "pull")
+                && self.same_target(&current)).then_some(current)
+        }).ok_or_else(|| "备份位置已变化".into())
+    }
+
     fn same_target(&self, other: &Self) -> bool {
         match (&self.dav, &other.dav) {
             (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
@@ -308,46 +316,35 @@ pub async fn cloud_change(app: tauri::AppHandle, id: String, remove: bool) -> Re
     change(&mut items, &id, remove)?;
     save(&dir, &items)
 }
-fn writable_archive_location(items: &[Location], id: &str) -> Result<usize, String> {
-    let index = items.iter().position(|i| i.id == id).ok_or("位置不存在")?;
-    if items[index].dav.is_some() || (index == 0 && items[index].mode == "pull") {
-        return Err("此位置没有可管理的云端历史快照或为只读主库".into());
-    }
-    Ok(index)
-}
 
-async fn manage_location(
-    dir: &Path,
-    item: &Location,
-    action: Action<'_>,
-) -> Result<Preview, String> {
-    let job = Job {
-        repair_dir: Some(dir),
-        location: &item.id,
-        action,
-    };
-    if item.onedrive.is_some() {
-        crate::onedrive::retention::run(dir, &job).await
-    } else if item.dav.is_none() {
-        crate::baidu_auth::retention::run(item.token()?, &job).await
-    } else {
-        Err("此位置不支持清理历史快照".into())
+impl worker::Task for Job {
+    const NAME: &'static str = "pagehub-retention";
+
+    async fn run(self, dir: &Path, target: &Location) -> Result<(), String> {
+        let still_writable = || target.writable_target(dir).map(|_| ());
+        if target.onedrive.is_some() {
+            crate::onedrive::retention::run(dir, &target.id, &self, still_writable).await?;
+        } else if target.dav.is_none() {
+            crate::baidu_auth::retention::run(target.token()?, &self, still_writable).await?;
+        }
+        Ok(())
     }
 }
 
-#[tauri::command]
-pub async fn manage_archives(
-    app: tauri::AppHandle,
-    id: String,
-    confirm: Option<String>,
-) -> Result<Preview, String> {
-    let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
-    let dir = crate::data_dir(&app)?;
-    let items = load(&dir)?;
-    let idx = writable_archive_location(&items, &id)?;
-    let action = confirm.as_deref().map_or(Action::Preview, Action::Confirm);
-    let _guard = images::ARCHIVES.try_lock().map_err(|_| "正在清理历史快照，请稍后再试")?;
-    manage_location(&dir, &items[idx], action).await
+fn archive_job(item: &Location, time: i64, plan: &SyncPlan) -> Option<Job> {
+    if item.dav.is_some()
+        || (plan.replica.is_none() && item.mode == "pull")
+        || plan.replica_diverged
+        || plan.pending
+        || plan.conflict.is_some()
+    {
+        return None;
+    }
+    Some(Job {
+        time,
+        state: plan.accepted.clone()?,
+        checkpoint: plan.checkpoint.clone(),
+    })
 }
 
 pub type Outcome = Result<(String, Option<i64>), String>;
@@ -428,10 +425,15 @@ async fn sync(
                 }
             }
         }
-    }
-    if mode != "pull" && matches!(result, Ok((_, Some(_)))) {
-        if let Ok(dir) = crate::data_dir(app) {
-            images::schedule(dir, item, plan);
+        if mode != "pull" {
+            if let Ok(dir) = crate::data_dir(app) {
+                if let Some(job) = archive_job(item, *time, plan) {
+                    static ARCHIVES: std::sync::LazyLock<worker::Queue<Job>> =
+                        std::sync::LazyLock::new(worker::Queue::new);
+                    ARCHIVES.enqueue(dir.clone(), item, job);
+                }
+                images::schedule(dir, item, plan);
+            }
         }
     }
     result
@@ -824,10 +826,24 @@ mod tests {
               "dav":{"url":"https://example.org","username":"u","password":"p"}}
         ]))
         .unwrap();
-        assert!(writable_archive_location(&items, "a").is_err());
-        assert!(writable_archive_location(&items, "b").is_ok());
-        assert!(writable_archive_location(&items, "c").is_err());
-        assert!(writable_archive_location(&items, "absent").is_err());
+        let mut plan = SyncPlan { accepted: Some("a".repeat(64)), ..Default::default() };
+        assert!(archive_job(&items[0], 42, &plan).is_none());
+        assert!(archive_job(&items[2], 42, &plan).is_none());
+        let mut primary = items[0].clone();
+        primary.mode = "bidirectional".into();
+        plan.same_content = true;
+        plan.startup = true;
+        assert!(archive_job(&primary, 42, &plan).is_some());
+        plan.startup = false;
+        plan.same_content = false;
+        assert!(archive_job(&primary, 42, &plan).is_some());
+        plan.pending = true;
+        assert!(archive_job(&primary, 42, &plan).is_none());
+        plan.pending = false;
+        plan.replica = Some(42);
+        assert!(archive_job(&items[1], 42, &plan).is_some());
+        plan.replica_diverged = true;
+        assert!(archive_job(&items[1], 42, &plan).is_none());
         assert!(items[1].summary().get("retention").is_none());
         assert!(serde_json::to_value(&items[1]).unwrap().get("retention").is_none());
     }

@@ -992,8 +992,7 @@ mod cloud_publication_tests {
     }
 
     #[test]
-    fn baidu_archive_retention_preserves_pair_and_requires_matching_preview(){
-        use crate::retention::{Action,Job};
+    fn baidu_archive_retention_preserves_pair_and_skips_image_transfers(){
         tauri::async_runtime::block_on(async{
             let mut cloud=FakeCloud::default();
             let data=crate::retention::fixture();
@@ -1010,32 +1009,21 @@ mod cloud_publication_tests {
             let failed="/apps/PageHub/pagehub_20190101_000000_未完成_505aea6e.db";
             cloud.files.insert(failed.into(),entry(20,&[1;4096]));
             let state=Arc::new(Mutex::new(cloud));
-            let (api,upload,server)=fake_server(state.clone()).await;
+            let (api,_,server)=fake_server(state.clone()).await;
             let client=reqwest::Client::new();
             let source=source_snapshot(&client,"test",&api).await.unwrap();
-            let job=Job{repair_dir:None,location:"baidu",action:Action::Preview};
-            let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&upload,&source,clock.as_bytes(),job,
+            let mut job=crate::retention::fixture_job(&data);
+            let run=async |job:&crate::retention::Job|retention::retain_at(&client,"test",&api,&source,clock.as_bytes(),job,|| Ok(()),
                 |file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".into()))).await;
-            assert!(run(&job).await.err().unwrap().contains("图片"));
-            let dir = tempfile::tempdir().unwrap();
-            crate::image_store::save(dir.path(),"pic".into(),"image/png".into(),bytes).unwrap();
-            let repaired = run(&Job{repair_dir:Some(dir.path()),action:Action::Preview,..job}).await.unwrap();
-            assert_eq!(repaired.verified_images,1);
-            assert_eq!(state.lock().unwrap().files[&asset].bytes,bytes);
-            let first=run(&job).await.unwrap();
-            assert_eq!(first.verified_images,1);
-            state.lock().unwrap().files.get_mut(&asset).unwrap().bytes[9]^=1;
-            assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.err().unwrap().contains("图片校验失败"));
-            state.lock().unwrap().files.insert(asset,entry(30,bytes));
-            assert_eq!(first.files.len(),1);
-            let path=format!("/apps/PageHub/{}",first.files[0].name);
-            state.lock().unwrap().files.insert(path.clone(),entry(22,&data));
-            assert!(run(&Job{action:Action::Confirm(&first.token),..job}).await.is_err());
-            assert_eq!(state.lock().unwrap().files.len(),10);
-            let second=run(&job).await.unwrap();
-            assert_eq!(run(&Job{action:Action::Confirm(&second.token),..job}).await.unwrap().deleted,1);
+            job.time+=1;
+            assert!(run(&job).await.is_err());
+            assert_eq!(state.lock().unwrap().files.len(),9);
+            job.time-=1;
+            let path="/apps/PageHub/pagehub_20190101_000001.db".to_owned();
+            assert_eq!(run(&job).await.unwrap(),1);
             let files=&state.lock().unwrap().files;
-            assert_eq!(files.len(),9);
+            assert_eq!(files.len(),8);
+            assert!(!files.contains_key(&asset));
             assert!(files.contains_key(failed) && !files.contains_key(&path));
             server.abort();
         });

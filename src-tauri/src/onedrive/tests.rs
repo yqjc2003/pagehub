@@ -816,6 +816,17 @@ fn automatic_batch_survives_failed_write_downloads_once_and_compacts() {
             base = accept(&db, root);
             assert!(state.lock().unwrap().files[DB] == original);
         }
+        // A successful incremental publication must allow retention even
+        // though the base DB has not changed. Replay the batch before deleting.
+        let job = crate::retention::Job {
+            time: base,
+            state: crate::sync_delta::fingerprint(&db).unwrap(),
+            checkpoint: None,
+        };
+        for n in 1..=6 {
+            state.lock().unwrap().files.insert(format!("pagehub_20000101_00000{n}.db"), original.clone());
+        }
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 1);
         let receiver = tempfile::tempdir().unwrap();
         fs::write(receiver.path().join("pagehub.sqlite3"), &original).unwrap();
         let before = state.lock().unwrap().db_reads;
@@ -912,108 +923,57 @@ fn cleanup_checks_current_graph_version_and_skips_live_accelerator() {
 }
 
 #[test]
-fn retention_verifies_remote_assets_again_on_confirmation() {
-    use crate::retention::{Action, Job};
+fn image_repair_is_independent_of_snapshot_retention() {
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
-        let job = Job {
-            repair_dir: None,
-            location: "drive",
-            action: Action::Preview,
-        };
+        let dir = tempfile::tempdir().unwrap();
         let bytes = b"\x89PNG\r\n\x1a\nimage";
-        let asset = format!("assets/{}", image_store::content_hash(bytes));
+        let image = image_store::save(dir.path(), "pic".into(), "image/png".into(), bytes).unwrap();
+        let asset = format!("assets/{}", image.hash);
         let snapshot = crate::retention::fixture_with_image(Some(bytes));
+        let job = crate::retention::fixture_job(&snapshot);
         {
             let mut cloud = state.lock().unwrap();
             cloud.files.insert(DB.into(), snapshot.clone());
             let db = serde_json::from_value(cloud.item(DB)).unwrap();
-            let value = clock(&db, 1735689600000, &cloud.files[DB]);
-            cloud
-                .files
-                .insert(CLOCK.into(), value.to_string().into_bytes());
-        }
-        assert!(drive
-            .retain_archives(&job)
-            .await
-            .err()
-            .unwrap()
-            .contains("图片"));
-        {
-            let mut cloud = state.lock().unwrap();
-            cloud.files.insert(asset.clone(), bytes.to_vec());
+            let value = clock(&db, job.time, &snapshot);
+            cloud.files.insert(CLOCK.into(), value.to_string().into_bytes());
             for n in 1..=6 {
-                cloud
-                    .files
-                    .insert(format!("pagehub_20200101_00000{n}.db"), snapshot.clone());
+                cloud.files.insert(format!("pagehub_20200101_00000{n}.db"), snapshot.clone());
             }
         }
-        let preview = drive.retain_archives(&job).await.unwrap();
-        assert_eq!(preview.verified_images, 1);
-        assert_eq!(preview.files.len(), 1);
-        let confirm = Job {
-            action: Action::Confirm(&preview.token),
-            ..job
-        };
-        state.lock().unwrap().files.get_mut(&asset).unwrap()[9] ^= 1;
-        assert!(drive
-            .retain_archives(&confirm)
-            .await
-            .err()
-            .unwrap()
-            .contains("图片校验失败"));
-        let hash = crate::sync_delta::hash(&snapshot);
-        let automatic = Job {
-            action: Action::Automatic(&hash),
-            ..job
-        };
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 1);
+        assert!(!state.lock().unwrap().files.contains_key(&asset));
+        let mut corrupted = bytes.to_vec();
+        corrupted[9] ^= 1;
+        state.lock().unwrap().files.insert(asset.clone(), corrupted);
+        assert!(drive.verified_image(None, &image).await.unwrap_err().contains("图片校验失败"));
         state.lock().unwrap().files.get_mut(&asset).unwrap().pop();
-        assert!(drive
-            .retain_archives(&automatic)
-            .await
-            .err()
-            .unwrap()
-            .contains("图片大小不匹配"));
-        assert!(state
-            .lock()
-            .unwrap()
-            .files
-            .contains_key(&preview.files[0].name));
-        let dir = tempfile::tempdir().unwrap();
-        image_store::save(dir.path(), "pic".into(), "image/png".into(), bytes).unwrap();
-        let repair = Job {
-            repair_dir: Some(dir.path()),
-            ..job
-        };
+        assert!(drive.verified_image(None, &image).await.unwrap_err().contains("图片大小不匹配"));
         state.lock().unwrap().conflict = true;
-        assert!(drive.retain_archives(&repair).await.is_err());
+        assert!(drive.verified_image(Some(dir.path()), &image).await.is_err());
         assert_eq!(state.lock().unwrap().files[&asset].len(), bytes.len() - 1);
         state.lock().unwrap().conflict = false;
-        drive.retain_archives(&repair).await.unwrap();
+        drive.verified_image(Some(dir.path()), &image).await.unwrap();
         assert_eq!(state.lock().unwrap().files[&asset], bytes);
         state.lock().unwrap().files.remove(&asset);
-        drive.retain_archives(&repair).await.unwrap();
+        drive.verified_image(Some(dir.path()), &image).await.unwrap();
         assert_eq!(state.lock().unwrap().files[&asset], bytes);
         server.abort();
     });
 }
 
 #[test]
-fn retention_previews_and_revalidates_before_conditional_deletion() {
-    use crate::retention::{Action, Job};
+fn retention_preserves_files_on_corruption_or_permission_change() {
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
-        let job = Job {
-            repair_dir: None,
-            location: "drive",
-            action: Action::Preview,
-        };
+        let data = crate::retention::fixture();
+        let job = crate::retention::fixture_job(&data);
         let names: Vec<String> = (1..=6)
             .map(|n| format!("pagehub_20200101_00000{n}.db"))
             .collect();
         {
             let mut cloud = state.lock().unwrap();
-            let data = crate::retention::fixture();
             for name in names.iter() {
                 cloud.files.insert(name.clone(), data.clone());
             }
@@ -1027,13 +987,12 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
                 .files
                 .insert(CLOCK.into(), value.to_string().into_bytes());
         }
-        let first = drive.retain_archives(&job).await.unwrap();
         {
             let mut cloud = state.lock().unwrap();
             cloud.files.get_mut(&names[5]).unwrap()[0] ^= 1;
         }
         assert!(drive
-            .retain_archives(&job)
+            .retain_archives(&job, || Ok(()))
             .await
             .err()
             .unwrap()
@@ -1043,26 +1002,9 @@ fn retention_previews_and_revalidates_before_conditional_deletion() {
             assert_eq!(cloud.files.len(), 9);
             cloud.files.get_mut(&names[5]).unwrap()[0] ^= 1;
         }
-        assert_eq!(first.deleted, 0);
-        assert_eq!(first.files.len(), 1);
-        assert_eq!(first.files[0].name, names[0]);
-        state
-            .lock()
-            .unwrap()
-            .files
-            .insert(names[0].clone(), crate::retention::fixture());
-        let stale = Job {
-            action: Action::Confirm(&first.token),
-            ..job
-        };
-        assert!(drive.retain_archives(&stale).await.is_err());
+        assert!(drive.retain_archives(&job, || Err("只读".into())).await.is_err());
         assert_eq!(state.lock().unwrap().files.len(), 9);
-        let second = drive.retain_archives(&job).await.unwrap();
-        let confirmed = Job {
-            action: Action::Confirm(&second.token),
-            ..job
-        };
-        assert_eq!(drive.retain_archives(&confirmed).await.unwrap().deleted, 1);
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 1);
         let cloud = state.lock().unwrap();
         assert!(!cloud.files.contains_key(&names[0]));
         assert_eq!(cloud.files.len(), 8);
@@ -1100,7 +1042,6 @@ fn competing_writers_cannot_both_commit_the_same_clock() {
 
 #[test]
 fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
-    use crate::retention::{Action, Job};
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let data = crate::retention::fixture();
@@ -1118,21 +1059,15 @@ fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
                 clock(&db, 1735689600000, &data).to_string().into_bytes(),
             );
         }
-        let hash = crate::sync_delta::hash(&data);
-        let job = Job {
-            repair_dir: None,
-            location: "drive",
-            action: Action::Automatic(&hash),
-        };
-        let stale = Job {
-            action: Action::Automatic("mismatch"),
-            ..job
-        };
-        assert!(drive.retain_archives(&stale).await.is_err());
+        let mut job = crate::retention::fixture_job(&data);
+        job.checkpoint = Some("b".repeat(64));
+        assert!(drive.retain_archives(&job, || Ok(())).await.is_err());
         assert_eq!(state.lock().unwrap().files.len(), 22);
-        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 12);
-        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 3);
-        assert_eq!(drive.retain_archives(&job).await.unwrap().deleted, 0);
+        job.checkpoint = Some(crate::sync_delta::hash(&data));
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 12);
+        job.checkpoint = None;
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 3);
+        assert_eq!(drive.retain_archives(&job, || Ok(())).await.unwrap(), 0);
         let remote = state.lock().unwrap();
         assert_eq!(remote.files.len(), 7);
         for n in 16..=20 {

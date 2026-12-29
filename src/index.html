@@ -297,20 +297,6 @@
       </section>
       <h3 id="location-title">备份位置</h3>
       <div id="locations"></div>
-      <details id="archive-settings" class="backup-help" hidden>
-        <summary>历史快照清理</summary>
-        <fieldset id="archive-fields">
-          <div class="field-action">
-            <label>备份位置<select id="archive-target"></select></label>
-            <button class="backup-secondary" type="button" id="archive-preview">预览清理</button>
-          </div>
-          <div id="archive-status" role="status"></div>
-          <ul id="archive-files" aria-label="待删除的历史快照" hidden></ul>
-          <div class="backup-buttons" id="archive-actions" hidden>
-            <button class="backup-secondary" type="button" id="archive-delete">删除以上快照</button>
-          </div>
-        </fieldset>
-      </details>
       <p id="cloud-progress-text" role="status"></p>
       <div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="云端同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div>
       <p id="sync-result" role="status"></p>

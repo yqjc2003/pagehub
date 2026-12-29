@@ -1,9 +1,13 @@
 use super::*;
-use crate::retention::{archive_name, File, Job, Preview, CHANGED, INVALID};
+use crate::retention::{archive_name, verify_snapshot, File, Job, CHANGED, INVALID};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub(crate) async fn run(token: &str, job: &Job<'_>) -> Result<Preview, String> {
+pub(crate) async fn run(
+    token: &str,
+    job: &Job,
+    still_writable: impl Fn() -> Result<(), String>,
+) -> Result<usize, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
@@ -20,10 +24,10 @@ pub(crate) async fn run(token: &str, job: &Job<'_>) -> Result<Preview, String> {
         client,
         token,
         FILE_API,
-        UPLOAD_API,
         &source,
         &bytes,
         job,
+        still_writable,
         |file| async move { download_cloud(client, token, &file, None).await },
     )
     .await
@@ -92,12 +96,12 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
     client: &reqwest::Client,
     token: &str,
     api: &str,
-    upload_api: &str,
     source: &SourceSnapshot,
     bytes: &[u8],
-    job: &Job<'_>,
+    job: &Job,
+    still_writable: impl Fn() -> Result<(), String>,
     fetch: impl Fn(CloudFile) -> F + Send + Sync,
-) -> Result<Preview, String> {
+) -> Result<usize, String> {
     let db = source.db.as_ref().ok_or(INVALID)?;
     let record = source.clock.as_ref().ok_or(INVALID)?;
     if source.old_name
@@ -118,96 +122,45 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
         if item.fs_id == db.fs_id || item.fs_id == record.fs_id {
             return Err(CHANGED.into());
         }
-        entries.push((
-            File {
-                name: name.clone(),
-                size: item.size,
-            },
-            format!("{item:?}"),
-        ));
+        entries.push(File {
+            name: name.clone(),
+            size: item.size,
+        });
     }
     if &source_snapshot(client, token, api).await? != source {
         return Err(CHANGED.into());
     }
-    let mut preview = job.plan(&clock, &format!("{source:?}"), entries)?;
-    if !preview.files.is_empty() || matches!(job.action, crate::retention::Action::Preview) {
-        if !preview.files.is_empty() && preview.retained.is_empty() {
-            return Err(INVALID.into());
-        }
-        let mut images = crate::retention::Images::default();
-        images.add(crate::retention::verify_snapshot(
-            fetch(db.clone()).await?,
-            Some(&clock),
-        )?)?;
-        for name in &preview.retained {
-            let item = items.get(name).ok_or(CHANGED)?;
-            images.add(
-                crate::retention::verify_snapshot(fetch(item.clone()).await?, None)
-                    .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?,
-            )?;
-        }
-        for file in preview.files.iter().take(job.limit()) {
-            let item = items.get(&file.name).ok_or(CHANGED)?;
-            crate::retention::verify_snapshot(fetch(item.clone()).await?, None)
-                .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
-        }
-        if !images.is_empty() {
-            if job.repair_dir.is_some() {
-                ensure_assets(client, token, api).await?;
-            }
-            let assets =
-                inventory(client, token, api, IMAGE_DIR, |name| images.contains(name)).await?;
-            let download = &fetch;
-            let files = &assets;
-            let verified = std::sync::Mutex::new(HashMap::new());
-            let checked = &verified;
-            preview.verified_images = images
-                .verify(|image| async move {
-                    let (file, bytes) = image_repair::verify(
-                        client,
-                        token,
-                        api,
-                        upload_api,
-                        job.repair_dir,
-                        &image,
-                        files.get(&image.hash),
-                        download,
-                    )
-                    .await?;
-                    checked.lock().unwrap().insert(image.hash, file);
-                    Ok(bytes)
-                })
-                .await?;
-            let expected = verified.into_inner().unwrap();
-            if inventory(client, token, api, IMAGE_DIR, |name| {
-                expected.contains_key(name)
-            })
+    let plan = job.plan(&clock, entries)?;
+    if plan.files.is_empty() {
+        return Ok(0);
+    }
+    verify_snapshot(fetch(db.clone()).await?, Some((&clock, job)))?;
+    for name in &plan.retained {
+        let item = items.get(name).ok_or(CHANGED)?;
+        verify_snapshot(fetch(item.clone()).await?, None)
+            .map_err(|e| format!("保留快照 {name} 无法还原，已停止清理：{e}"))?;
+    }
+    for file in &plan.files {
+        let item = items.get(&file.name).ok_or(CHANGED)?;
+        verify_snapshot(fetch(item.clone()).await?, None)
+            .map_err(|e| format!("无法确认待删除文件 {} 是有效快照：{e}", file.name))?;
+    }
+    for name in &plan.retained {
+        let path = format!("/apps/PageHub/{name}");
+        if find_cloud_file_at(client, token, &path, api)
             .await?
-                != expected
-            {
-                return Err("校验期间网盘图片发生变化，已停止清理".into());
-            }
-        }
-        if &source_snapshot(client, token, api).await? != source {
+            .as_ref()
+            != items.get(name)
+        {
             return Err(CHANGED.into());
         }
-        for name in &preview.retained {
-            let path = format!("/apps/PageHub/{name}");
-            if find_cloud_file_at(client, token, &path, api)
-                .await?
-                .as_ref()
-                != items.get(name)
-            {
-                return Err(CHANGED.into());
-            }
-        }
     }
-    for file in preview.files.iter().take(job.limit()) {
+    for file in &plan.files {
         if &source_snapshot(client, token, api).await? != source {
             return Err(CHANGED.into());
         }
         let expected = items.get(&file.name).ok_or(CHANGED)?;
-        let anchor = preview.retained.first().ok_or(INVALID)?;
+        let anchor = plan.retained.first().ok_or(INVALID)?;
         if find_cloud_file_at(client, token, &format!("/apps/PageHub/{anchor}"), api)
             .await?
             .as_ref()
@@ -222,10 +175,12 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
             "/apps/PageHub/pagehub.retiring-{}.tmp",
             uuid::Uuid::new_v4().simple()
         );
+        still_writable()?;
         let moved = rename_cloud_file_at(client, token, &path, &retired, expected, api)
             .await
             .map_err(|e| format!("隔离快照未能确认，未删除，请检查 {retired}：{e}"))?;
         if source_snapshot(client, token, api).await.as_ref() != Ok(source)
+            || still_writable().is_err()
             || moved.md5 != expected.md5
         {
             rename_cloud_file_at(client, token, &retired, &path, &moved, api)
@@ -237,7 +192,6 @@ pub(super) async fn retain_at<F: std::future::Future<Output = Result<Vec<u8>, St
             let _ = rename_cloud_file_at(client, token, &retired, &path, &moved, api).await;
             return Err(format!("{error}，请检查 {path} 和 {retired}"));
         }
-        preview.deleted += 1;
     }
-    Ok(preview)
+    Ok(plan.files.len())
 }
