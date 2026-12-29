@@ -1180,7 +1180,7 @@ fn save_item_in_db_with_note(
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
-        replace_images(&tx, &id, &decoded)?;
+        replace_images(&tx, &id, &decoded, &body, parsed.as_str())?;
     }
     if !note.trim().is_empty() {
         tx.execute("INSERT INTO reader_notes (item_id, body) SELECT id, ?1 FROM items WHERE url = ?2", params![note.trim(), parsed.as_str()]).map_err(|e| e.to_string())?;
@@ -1216,13 +1216,36 @@ fn replace_images(
     conn: &Connection,
     item_id: &str,
     images: &[(String, String, Vec<u8>)],
+    body: &str,
+    url: &str,
 ) -> Result<(), String> {
+    // Read inside the write transaction so a repair completed during the
+    // fetch is also available if the same URL failed to download this time.
+    let previous = image_store::refs(conn, Some(item_id))?;
     conn.execute("DELETE FROM image_refs WHERE item_id = ?1", [item_id])
         .map_err(|e| e.to_string())?;
     for (source, mime, data) in images {
         let path = conn.path().and_then(|p| std::path::Path::new(p).parent()).ok_or("找不到图片存储目录")?;
         let image = image_store::save(path, source.clone(), mime.clone(), data)?;
         image_store::insert(conn, item_id, &image)?;
+    }
+    if !previous.is_empty() && !body.is_empty() {
+        let mut missing: std::collections::HashSet<_> =
+            assets::image_sources(&markdown::reading_markdown(body, url)).into_iter().collect();
+        let mut total = 0;
+        let mut count = images.len();
+        for (source, _, data) in images {
+            missing.remove(source);
+            total += data.len();
+        }
+        for image in previous {
+            if count >= assets::MAX_IMAGES { break; }
+            if missing.contains(&image.source) && total + image.size <= assets::MAX_TOTAL {
+                image_store::insert(conn, item_id, &image)?;
+                total += image.size;
+                count += 1;
+            }
+        }
     }
     Ok(())
 }
@@ -1598,19 +1621,23 @@ async fn fetch_reader_content(
     {
         return Ok(existing);
     }
+    let source = analysis::fetch_source(&app, &existing.url, analysis::Access::Interactive).await?;
     let settings = get_ai_settings(app.clone())?;
-    let key = if settings.has_key { read_key(&app)? } else { String::new() };
     let (source, summary) = if ai_is_configured(&settings) {
+        let key = if settings.has_key { read_key(&app)? } else { String::new() };
+        // Updating the article only reports capture problems. Summary
+        // diagnostics stay in the AI trace.
+        let warning = source.warning.clone();
         let available_tags = list_desktop_tags_in_db(&database(&app)?)?;
-        let result = analysis::analyze(
-            &app,
+        let result = analysis::analyze_source(
+            source,
             &existing.url,
             &settings.api_url,
             &settings.model,
             &key,
             &available_tags,
             &settings.system_prompt,
-            analysis::Access::Interactive,
+            Some(&app),
         )
         .await?;
         (
@@ -1619,22 +1646,15 @@ async fn fetch_reader_content(
                 title: result.title,
                 body: result.body,
                 content_type: result.content_type,
-                warning: result.warning,
+                warning,
                 images: result.images,
                 incomplete: result.source_incomplete,
             },
             Some(result.summary),
         )
     } else {
-        let mut source = analysis::fetch_source(&app, &existing.url, analysis::Access::Interactive).await?;
         let intro = source.page_intro();
         let summary = (!intro.is_empty()).then_some(intro);
-        let note = if summary.as_ref().is_some_and(|value| !value.is_empty()) {
-            "未配置 AI，已使用网页提供的信息作为简介。"
-        } else {
-            "未配置 AI，已保留原简介。"
-        };
-        source.warning = Some(format!("{}{note}", source.warning.unwrap_or_default()));
         (source, summary)
     };
     replace_reader_source_in_db(&mut database(&app)?, &existing, source, summary.as_deref())
@@ -1660,14 +1680,12 @@ fn replace_reader_source_in_db(
         source.body.clear();
         if source.content_type != content_kind::ContentKind::Video { source.images.clear(); }
     }
-    if !link_only && source.incomplete
-        && (source.body.trim().is_empty() || !existing.body.trim().is_empty())
+    if source.incomplete
+        && (!existing.body.trim().is_empty() || (!link_only && source.body.trim().is_empty()))
     {
-        let mut warning = source.warning.unwrap_or_default();
+        let mut warning = source.warning.unwrap_or_else(|| "未能获取完整的网页正文。".into());
         if !existing.body.trim().is_empty() {
-            warning = format!("本次获取的内容不完整，已保留原有正文和图片。{warning}");
-        } else if warning.is_empty() {
-            warning = "没有可读取的原始内容，请打开原网页。".into();
+            warning.push_str("已保留原有正文和图片。");
         }
         if let Some(summary) = summary {
             conn.execute(
@@ -1678,7 +1696,7 @@ fn replace_reader_source_in_db(
         }
         return Err(warning);
     }
-    if source.body.trim().is_empty() && (!link_only || (source.incomplete && summary.is_none())) {
+    if !link_only && source.body.trim().is_empty() {
         return Err(source
             .warning
             .unwrap_or_else(|| "没有可读取的原始内容，请打开原网页。".into()));
@@ -1715,7 +1733,9 @@ fn replace_reader_source_in_db(
         )
         .map_err(|e| e.to_string())?;
     if changed > 0 {
-        if !link_only || !decoded.is_empty() { replace_images(&tx, &existing.id, &decoded)?; }
+        if !link_only || !decoded.is_empty() {
+            replace_images(&tx, &existing.id, &decoded, &source.body, &existing.url)?;
+        }
     }
     tx.commit().map_err(|e| e.to_string())?;
     get_reader_item_in_db(conn, &existing.id)
@@ -2270,32 +2290,55 @@ mod tests {
     }
 
     #[test]
-    fn partial_image_refetch_saves_summary_for_library_card_and_keeps_original_images() {
+    fn missing_downloads_keep_new_body_original_urls_and_matching_cached_images() {
         use super::*;
         let mut conn = Connection::open_in_memory().unwrap();
         initialize_database(&conn).unwrap();
         conn.execute("INSERT INTO items(id,url,title,body) VALUES('00000000-0000-4000-8000-000000000001','https://example.com/article','文章','原正文')", []).unwrap();
-        conn.execute("INSERT INTO image_refs(item_id,source,mime,hash,size) VALUES('00000000-0000-4000-8000-000000000001','old.png','image/png',lower(hex(zeroblob(32))),8)", []).unwrap();
-        let partial = || analysis::Source {
-            deleted: false,
-            content_type: content_kind::ContentKind::Article,
-            title: "新标题".into(),
-            body: "重新获取的正文".into(),
-            warning: Some("有 5 张图片无法保存。".into()),
-            images: vec![],
-            incomplete: true,
+        for url in ["https://127.0.0.1/old.png", "https://127.0.0.1/removed.png"] {
+            conn.execute("INSERT INTO image_refs(item_id,source,mime,hash,size) VALUES(?1,?2,'image/png',lower(hex(zeroblob(32))),8)", params![ID1, url]).unwrap();
+        }
+        let partial = || {
+            // Loopback URLs deterministically fail public-address validation.
+            let page = serde_json::from_value(serde_json::json!({
+                "url": "https://example.com/article", "title": "新标题", "text": "新正文",
+                "metadata": "<meta property='og:type' content='article'>",
+                "html": "<div id='js_content'><p>新正文</p><img data-src='https://127.0.0.1/old.png'><img data-src='https://127.0.0.1/new.png?a=1&amp;b=2'><p>最后一段</p></div>"
+            })).unwrap();
+            let source = tauri::async_runtime::block_on(analysis::source_from_page(page)).unwrap();
+            assert!(!source.incomplete && source.images.is_empty() && source.warning.is_none());
+            source
         };
         let before = get_reader_item_in_db(&conn, ID1).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &before, partial(), Some(" 模型简介 ")).unwrap();
         assert_eq!(result.summary, "模型简介");
         assert_eq!(search_items(&conn, "").unwrap()[0].summary, "模型简介");
-        assert_eq!(result.body, "原正文");
+        assert!(result.body.contains("新正文") && result.body.contains("最后一段"));
         assert_eq!(result.images.len(), 1);
-        assert_eq!(result.images[0].source, "old.png");
-        assert!(result.source_note.contains("有 5 张图片无法保存"));
+        assert_eq!(result.images[0].source, "https://127.0.0.1/old.png");
+        assert!(result.source_note.is_empty());
+        let key = image_archive::missing_key("https://127.0.0.1/new.png?a=1&b=2");
+        let rendered = markdown::render_refs(&result.body, &result.images).unwrap();
+        assert!(rendered.contains(&key) && rendered.contains(&result.images[0].hash));
         conn.execute("UPDATE items SET summary='手动编辑' WHERE id='00000000-0000-4000-8000-000000000001'", []).unwrap();
         let result = replace_reader_source_in_db(&mut conn, &result, partial(), Some("过时简介")).unwrap();
         assert_eq!(result.summary, "手动编辑");
+    }
+
+    #[test]
+    fn unfinished_scroll_keeps_previous_body_and_explains_why() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_database(&conn).unwrap();
+        conn.execute("INSERT INTO items(id,url,title,body) VALUES(?1,'https://example.com/article','文章','原正文')", [ID1]).unwrap();
+        let page = serde_json::from_value(serde_json::json!({
+            "url": "https://example.com/article", "title": "新标题", "text": "第一段",
+            "metadata": "", "incomplete": true, "html": "<div id='js_content'><p>第一段</p></div>"
+        })).unwrap();
+        let source = tauri::async_runtime::block_on(analysis::source_from_page(page)).unwrap();
+        let before = get_reader_item_in_db(&conn, ID1).unwrap();
+        let result = replace_reader_source_in_db(&mut conn, &before, source, Some("摘要")).unwrap();
+        assert_eq!(result.body, "原正文");
+        assert_eq!(result.source_note, "未能滚动到文章末尾，网页正文可能缺少后续段落。已保留原有正文和图片。");
     }
 
     #[test]

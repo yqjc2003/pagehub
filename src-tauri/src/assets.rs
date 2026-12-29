@@ -48,13 +48,17 @@ fn public_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xfe00 == 0xfc00)
                 || (s[0] & 0xffc0 == 0xfe80)
                 || s[0] == 0x2002
-                || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8)))
+                || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
+                || is_fake_ip(IpAddr::V6(ip)))
         }
     }
 }
 
 fn is_fake_ip(ip: IpAddr) -> bool {
-    matches!(ip, IpAddr::V4(ip) if ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19))
+    match ip {
+        IpAddr::V4(ip) => ip.octets()[0] == 198 && matches!(ip.octets()[1], 18 | 19),
+        IpAddr::V6(ip) => ip.segments()[..3] == [0x2001, 2, 0],
+    }
 }
 
 fn public_dns_answers(data: &serde_json::Value, port: u16) -> Result<Vec<SocketAddr>, String> {
@@ -97,7 +101,7 @@ async fn resolve_public(host: &str, port: u16) -> Result<Vec<SocketAddr>, String
     if !addresses.is_empty() && addresses.iter().all(|addr| public_ip(addr.ip())) {
         return Ok(addresses);
     }
-    // 一些本地代理使用 198.18/15 虚拟 DNS。仅在域名被全部解析为虚拟地址时，
+    // 一些本地代理同时使用 198.18/15 和 2001:2::/48 虚拟地址。仅在全部为虚拟地址时，
     // 用 HTTPS 公共 DNS 查询真实地址，再固定连接到已验证的公网 IP。
     if addresses.is_empty()
         || !addresses.iter().all(|addr| is_fake_ip(addr.ip()))
@@ -274,13 +278,11 @@ pub(crate) fn all_image_sources(markdown: &str) -> Vec<String> {
     sources
 }
 
-pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, Option<String>) {
+// The body retains every source URL. A missing file is retried by the reader
+// independently of the article fetch.
+pub async fn archive(markdown: &str, page_url: &str) -> Vec<LocalImage> {
     let sources = image_sources(&crate::markdown::reading_markdown(markdown, page_url));
     let mut images = Vec::new();
-    let mut failures = std::collections::BTreeMap::new();
-    if sources.len() > MAX_IMAGES {
-        failures.insert(format!("超出每篇 {MAX_IMAGES} 张上限"), sources.len() - MAX_IMAGES);
-    }
     let mut total = 0;
     let mut downloads = stream::iter(sources.into_iter().take(MAX_IMAGES))
         .map(|source| async move {
@@ -289,30 +291,16 @@ pub async fn archive(markdown: &str, page_url: &str) -> (Vec<LocalImage>, Option
         })
         .buffer_unordered(4);
     while let Some((source, result)) = downloads.next().await {
-        match result {
-            Ok((mime, bytes)) if total + bytes.len() <= MAX_TOTAL => {
-                total += bytes.len();
-                images.push(LocalImage {
-                    source,
-                    mime,
-                    data: STANDARD.encode(bytes),
-                });
-            }
-            Ok(_) => {
-                let reason = format!("超出每篇 {} MiB 上限", MAX_TOTAL >> 20);
-                *failures.entry(reason).or_default() += 1;
-            }
-            Err(reason) => *failures.entry(reason).or_default() += 1,
-        }
+        let Ok((mime, bytes)) = result else { continue };
+        if total + bytes.len() > MAX_TOTAL { continue; }
+        total += bytes.len();
+        images.push(LocalImage {
+            source,
+            mime,
+            data: STANDARD.encode(bytes),
+        });
     }
-    let skipped: usize = failures.values().sum();
-    let warning = (skipped > 0).then(|| {
-        let reasons = failures.into_iter()
-            .map(|(reason, count)| format!("{reason} {count} 张"))
-            .collect::<Vec<_>>().join("，");
-        format!("有 {skipped} 张图片无法保存（{reasons}），正文中将显示替代文字。")
-    });
-    (images, warning)
+    images
 }
 
 #[cfg(test)]
@@ -344,6 +332,20 @@ mod tests {
             data: STANDARD.encode(b"\x89PNG\r\n\x1a\n")
         })
         .is_ok());
+    }
+
+    #[test]
+    fn dual_stack_proxy_addresses_require_public_dns_and_are_never_used_directly() {
+        for ip in ["198.18.5.211", "2001:2::114"] {
+            let ip = ip.parse().unwrap();
+            assert!(is_fake_ip(ip));
+            assert!(!public_ip(ip));
+        }
+        for ip in ["::1", "fc00::1", "2001:2:1::1", "192.168.0.1"] {
+            assert!(!is_fake_ip(ip.parse().unwrap()));
+        }
+        let fake = serde_json::json!({"Answer":[{"type":28,"data":"2001:2::114"}]});
+        assert!(public_dns_answers(&fake, 443).is_err());
     }
 
     #[test]

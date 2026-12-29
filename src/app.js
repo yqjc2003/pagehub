@@ -9,7 +9,7 @@ import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from '
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { readerNotice as filterReaderNotice, repairReaderImage, retryOnOpen } from './image-archive.mjs';
+import { repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -2101,7 +2101,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
   readerTitle.hidden = !!item.inspiration;
   item.summary = result.summary;
   showReaderKind(item);
-  setReaderStatus(isLinkOnly(item) ? '' : filterReaderNotice(result.source_note), 'warning', true);
+  setReaderStatus(isLinkOnly(item) ? '' : result.source_note, 'warning', true);
   showReaderFetchStatus(item);
   if (result.capture_pending) {
     setReaderStatus('网页已保存，正在后台整理正文和简介…', 'info');

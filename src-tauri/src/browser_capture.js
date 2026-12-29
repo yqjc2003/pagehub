@@ -21,9 +21,9 @@
     const video = bilibili && /^\/video\/[^/]+/.test(location.pathname);
     const bilibiliRoot = opus ? document.querySelector('.opus-module-content, #read-article-holder') :
       video ? document.querySelector('#v_desc, .video-desc-container') : null;
-    const root = xPost || wechatArticle || bilibiliRoot || single('#content_views, #cnblogs_post_body, #read-article-holder, .Post-RichTextContainer, .yuque-doc-content, .ne-viewer-body') || single('[itemprop="articleBody"], .article-content, .post-content, .entry-content') ||
-      (document.querySelectorAll('article').length === 1 && document.querySelector('article')) ||
-      single('main, [role="main"]') || document.body;
+    const article = xPost || wechatArticle || bilibiliRoot || single('#content_views, #cnblogs_post_body, #read-article-holder, .Post-RichTextContainer, .yuque-doc-content, .ne-viewer-body') || single('[itemprop="articleBody"], .article-content, .post-content, .entry-content') ||
+      single('article');
+    const root = article || single('main, [role="main"]') || document.body;
     if (!root) return null;
     const deletedNotice = (value) => /^该内容已被发布者删除[。.]?$/.test((value || '').replace(/\s/g, ''));
     if (location.hostname === 'mp.weixin.qq.com' && !wechatArticle?.textContent.trim() &&
@@ -52,6 +52,30 @@
     const metadata = [...document.querySelectorAll('meta[property="og:type"], meta[property="og:description"], meta[name="description"], meta[name="twitter:description"], script[type="application/ld+json"]')]
       .map(el => el.outerHTML).filter(value => value.length < 24_000).slice(0, 16).join('');
     if (!title || (!text && !metadata && !root.querySelector('img,video'))) return { state: 'waiting' };
+    // Each native poll advances one viewport. Re-measure after lazy sections
+    // appear, stopping at the article boundary even on infinite feeds.
+    let incomplete = false;
+    const viewport = document.scrollingElement;
+    if (viewport && !video && (article || document.querySelector('meta[property="og:type"][content="article" i]') ||
+        (single('h1') && root.querySelector('p, pre') && !document.querySelector('article')))) {
+      let scroller = root;
+      while (scroller && scroller !== viewport) {
+        if (scroller.scrollHeight > scroller.clientHeight + 2 && scroller.clientHeight > 0 &&
+            /^(auto|scroll)$/.test(getComputedStyle(scroller).overflowY)) break;
+        scroller = scroller.parentElement;
+      }
+      scroller ||= viewport;
+      const height = scroller === viewport ? window.innerHeight : scroller.clientHeight;
+      const top = scroller === viewport ? 0 : scroller.getBoundingClientRect().top + scroller.clientTop;
+      const remaining = Math.min(scroller.scrollHeight - scroller.scrollTop - height,
+        scroller === root ? Infinity : root.getBoundingClientRect().bottom - top - height);
+      if (height > 0 && remaining > 2) {
+        const before = scroller.scrollTop;
+        scroller.scrollTo({ top: before + Math.min(remaining, height * 0.85), behavior: 'instant' });
+        if (scroller.scrollTop > before) return { state: 'scrolling' };
+        incomplete = true;
+      }
+    }
     const clone = root.cloneNode(true);
     // A responsive image may have only a placeholder in src; currentSrc is
     // the candidate the browser actually selected from picture/srcset.
@@ -99,7 +123,7 @@
     // Avoid shipping application state, event handlers and framework attributes.
     // Keep class/id until the desktop can identify page chrome and WeChat code.
     const retained = new Set(['class', 'id', 'style', 'role', 'hidden', 'aria-hidden', 'data-testid',
-      'lang', 'dir', 'title', 'href', 'hreflang', 'src', 'srcset', 'alt', 'width', 'height',
+      'lang', 'dir', 'title', 'href', 'hreflang', 'src', 'srcset', 'alt', 'width', 'height', 'itemprop',
       'data-src', 'data-original', 'data-echo', 'data-lazy-src', 'data-actualsrc', '_src', 'data-lang',
       'colspan', 'rowspan', 'scope', 'headers', 'span', 'start', 'reversed', 'type', 'value',
       'open', 'datetime', 'cite', 'align', 'summary']);
@@ -110,6 +134,6 @@
     }
     const html = clone.outerHTML;
     if (html.length > 2 * 1024 * 1024) return { error: '浏览器正文超过 2 MB，请选择更具体的文章页面。' };
-    return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata };
+    return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata, incomplete };
   } catch { return null; }
 })()

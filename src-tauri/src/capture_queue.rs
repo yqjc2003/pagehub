@@ -189,7 +189,7 @@ fn finish(
                 )
                 .map_err(|e| e.to_string())?;
             if changed == 1 {
-                crate::replace_images(&tx, id, &images)?;
+                crate::replace_images(&tx, id, &images, &data.body, url)?;
             }
         }
         Err(error) => {

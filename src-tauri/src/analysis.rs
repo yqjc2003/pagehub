@@ -748,10 +748,10 @@ pub async fn source_from_page(page: crate::browser_capture::Page) -> Result<Sour
     let mut source = web_source(&html, &page.url, Some(&page.text))?;
     archive_article_images(&mut source, &page.url).await;
     archive_video_cover(&mut source, &html, &page.url).await;
-    if page.incomplete {
+    if page.incomplete && !source.deleted {
         source.incomplete = true;
         source.warning = Some(format!(
-            "{}页面滚动加载未完成，收录内容可能不完整。",
+            "{}未能滚动到文章末尾，网页正文可能缺少后续段落。",
             source.warning.unwrap_or_default()
         ));
     }
@@ -806,12 +806,7 @@ async fn archive_video_cover(source: &mut Source, html: &str, url: &str) {
 
 async fn archive_article_images(source: &mut Source, url: &str) {
     if source.content_type == ContentKind::Article {
-        let (images, warning) = crate::assets::archive(&source.body, url).await;
-        source.images = images;
-        if let Some(warning) = warning {
-            source.incomplete = true;
-            source.warning = Some(format!("{}{warning}", source.warning.take().unwrap_or_default()));
-        }
+        source.images = crate::assets::archive(&source.body, url).await;
     }
 }
 
@@ -1402,7 +1397,6 @@ pub async fn analyze_source(
         first = call_ai(&ai_client, api_url, key, &retry_request, app).await;
     }
     let mut format_markdown = prepared.1;
-    let truncated = prepared.2;
     let first = if format_markdown
         && matches!(&first, Err(message) if message == "AI 返回的摘要或标签格式无效")
     {
@@ -1444,10 +1438,6 @@ pub async fn analyze_source(
         result.summary.trim().to_string()
     };
     if summary.is_empty() || summary.chars().count() > 2000 {
-        warning = Some(format!(
-            "{}AI 摘要为空或过长；已保留提取的内容，可手工填写摘要和标签。",
-            warning.unwrap_or_default()
-        ));
         return Ok(Analysis {
             deleted: false,
             title,
@@ -1462,20 +1452,9 @@ pub async fn analyze_source(
     }
     let tags = select_existing_tags(&result.tags, available_tags);
     if format_markdown {
-        match result.markdown {
-            Some(formatted) if crate::markdown::preserves_content(&body, &formatted) => {
-                body = formatted
-            }
-            _ => {
-                let note = "AI 格式结果不完整或修改了原文，已保留本地转换的 Markdown。";
-                warning = Some(format!("{}{}", warning.unwrap_or_default(), note));
-            }
+        if let Some(formatted) = result.markdown.filter(|text| crate::markdown::preserves_content(&body, text)) {
+            body = formatted;
         }
-    } else if truncated && content_type == ContentKind::Article {
-        warning = Some(format!(
-            "{}正文较长，已保留本地转换的完整 Markdown；AI 分析了正文中的部分片段。",
-            warning.unwrap_or_default()
-        ));
     }
     Ok(Analysis {
         deleted: false,
@@ -1909,6 +1888,7 @@ mod tests {
             let result = analyze_source(source, "https://example.com", &format!("http://{address}/v1"), "local-model", "", &[], "请优先总结结论", None).await.unwrap();
             assert_eq!(result.summary, "简短摘要");
             assert_eq!(result.body, body);
+            assert!(!result.source_incomplete && result.warning.is_none());
             let sizes = sizes.lock().unwrap();
             assert_eq!(sizes.len(), 2);
             assert!(sizes[1] < sizes[0]);
