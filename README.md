@@ -8,6 +8,7 @@ PageHub 是本地优先的桌面收藏与阅读应用，用于收录链接、阅
 
 - 点击「＋」可以收录链接、手写 HTML 或 Markdown 文章、记录灵感。切换方式时会保留当前窗口内各自的草稿。按 Ctrl + Enter 保存当前内容。
 - 输入网址后，按 Enter 或点击「解析网页」提取网页正文、公开代码库 README 或视频介绍。也可以手动填写标题后保存链接。
+- 网页收藏分为文章、网站、视频和代码仓库。个人主页归入网站，项目 README 归入代码仓库。编辑收藏时切换类型会保留已保存的正文，不会重新抓取网页。
 - 网页文章默认保存清理后的 HTML：移除网页导航、分享控件、评论区、隐藏内容、无意义的嵌套标签和页面框架属性，保留标题、段落、列表、引用、代码缩进、表格合并、图文顺序、加粗、斜体及强调色。普通收录去除背景、字号、行距和对齐等网页排版，微信文章中由空标题和装饰引用组成的小标题会按结构还原，代码块保留可识别的语言和缩进；解析后也可选择转换为 Markdown。离线阅读已保存的 HTML 或 Markdown 正文和本地图片，调整字体、字号、文字颜色和背景，并自动记录阅读位置。音频和视频不会保存到本地。
 - 使用已有标签、喜欢和归档整理内容。支持标签组合筛选和中文全文搜索。手写文章保存在首页，文章中的批注逐条出现在「灵感」中。灵感与文章共用标签库，每条阅读笔记可单独设置标签，标签重命名和删除会同步影响两者。
 - 在「灵感」中点击「＋」即可写下或粘贴文字片段，无需填写标题和摘要。点击网页摘录下方的来源标题可以打开原网页，点击批注下方的文章标题可以回到阅读器查看上下文。
@@ -97,7 +98,7 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 
 `pagehub_read` 的 `id` 和 `url` 二选一。按网址查找时需保留原有查询参数和片段。没有对应收藏时返回错误，已有收藏但未保存正文时返回 `has_body: false`。读取不会重新抓取网页或自动收录。
 
-`pagehub_list` 和 `pagehub_search` 均支持组合筛选。可传 `tags`（须包含全部指定标签）、`liked`、`archived`、`has_notes`（有无批注）、`content_type`（article、website、video、note、profile、repo、github_repo）及 `date_from`、`date_to`（按本机日期 YYYY-MM-DD，包含起止日）。手写文章用 `content_type: "note"` 查询。文章检索和读取不返回批注内容。
+`pagehub_list` 和 `pagehub_search` 均支持组合筛选。可传 `tags`（须包含全部指定标签）、`liked`、`archived`、`has_notes`（有无批注）、`content_type`（article、website、video、repo、note）及 `date_from`、`date_to`（按本机日期 YYYY-MM-DD，包含起止日）。`website` 包含 `profile`，`repo` 包含 `github_repo` 和 `project_readme`，也可单独查询这些子类型。手写文章用 `content_type: "note"` 查询。文章检索和读取不返回批注内容。
 
 列表类工具在 `structuredContent` 中返回 `items`、`offset` 和 `next_offset`。将 `next_offset` 传给下一次的 `offset`，为 `null` 时结束。默认每页 10 条，最多 50 条。批注每页默认 3 条，最多 10 条。为兼容已有客户端，`pagehub_search` 的文本结果仍是数组。
 

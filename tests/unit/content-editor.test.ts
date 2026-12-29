@@ -1,5 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { isLinkOnlyType, saveEditorContent } from '../../src/content-editor.mjs';
+import { bookmarkType, isLinkOnlyType, saveEditorContent } from '../../src/content-editor.mjs';
 import { htmlPrefix } from '../../src/html-source.mjs';
 import { readInspiration } from '../../src/inspiration.mjs';
 
@@ -18,6 +19,25 @@ describe('桌面内容编辑器', () => {
     });
     await saveEditorContent(invoke, 'link', { ...values, contentType: 'article' }, context, null);
     expect(invoke.mock.lastCall![1].item).not.toHaveProperty('content_type');
+  });
+
+  it('编辑收藏只提供四类，旧类型均能回显且编辑标题不重写来源类型', async () => {
+    const html = readFileSync(new URL('../../src/index.html', import.meta.url), 'utf8');
+    const select = html.match(/<select name="contentType"[^>]*>([\s\S]*?)<\/select>/)![1];
+    const options = [...select.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)];
+    expect(options.map(match => match.slice(1))).toEqual([
+      ['article', '文章'], ['website', '网站'], ['video', '视频'], ['repo', '代码仓库'],
+    ]);
+    const invoke = vi.fn();
+    for (const [kind, choice] of Object.entries({
+      article: 'article', website: 'website', profile: 'website', video: 'video',
+      repo: 'repo', github_repo: 'repo', project_readme: 'repo',
+    })) {
+      expect(bookmarkType(kind)).toBe(choice);
+      const context = { item: { ...item, content_type: kind } };
+      await saveEditorContent(invoke, 'link', { ...values, contentType: choice }, context, null);
+      expect(invoke.mock.lastCall![1].item).not.toHaveProperty('content_type');
+    }
   });
 
   it('区分简介链接和可阅读正文的收藏类型', () => {

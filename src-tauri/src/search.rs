@@ -211,7 +211,7 @@ pub(super) struct Filters {
     archived: Option<bool>,
     /// Filter by presence of reading annotations, independent of handwritten articles.
     has_notes: Option<bool>,
-    /// article, note, video, website, repo, github_repo, project_readme or profile. repo includes projects with README content.
+    /// article, website (includes profile), video, repo (includes github_repo and project_readme), or note. Source subtypes can also be queried directly.
     content_type: Option<String>,
     /// Inclusive collection date in the desktop's local time (YYYY-MM-DD).
     date_from: Option<String>,
@@ -265,7 +265,8 @@ impl Filters {
                     "i.content_type IN (?, 'github_repo', 'project_readme')",
                     kind.clone().into(),
                 ),
-                "article" | "note" | "video" | "website" | "github_repo" | "project_readme"
+                "website" => bind("i.content_type IN (?, 'profile')", kind.clone().into()),
+                "article" | "note" | "video" | "github_repo" | "project_readme"
                 | "profile" => bind("i.content_type = ?", kind.clone().into()),
                 _ => return Err("不支持的 content_type".into()),
             }
@@ -570,6 +571,29 @@ mod tests {
             .iter()
             .map(|i| i.id.clone())
             .collect()
+    }
+
+    #[test]
+    fn bookmark_filters_include_source_subtypes_and_allow_exact_queries() {
+        let (_dir, db) = library();
+        for kind in ["website", "profile", "repo", "github_repo", "project_readme"] {
+            db.execute("INSERT INTO items(title,content_type) VALUES(?1,?1)", [kind]).unwrap();
+        }
+        for (kind, expected) in [
+            ("website", vec!["profile", "website"]),
+            ("repo", vec!["github_repo", "project_readme", "repo"]),
+            ("profile", vec!["profile"]),
+            ("project_readme", vec!["project_readme"]),
+        ] {
+            let filters = Filters {
+                content_type: Some(kind.into()),
+                ..Filters::default()
+            };
+            let results = filtered(&db, "", 10, 0, Excerpts::None, &filters).unwrap();
+            let mut titles: Vec<_> = results.items.into_iter().map(|item| item.title).collect();
+            titles.sort();
+            assert_eq!(titles, expected);
+        }
     }
 
     #[test]

@@ -1239,11 +1239,31 @@ struct EditItem {
 }
 
 fn edit_item_in_db(conn: &Connection, item: EditItem) -> Result<(), String> {
+    use content_kind::ContentKind;
     validate_item_metadata(&item.title, &item.summary)?;
-    if item.content_type == Some(content_kind::ContentKind::Note) {
+    if item.content_type == Some(ContentKind::Note) {
         return Err("网页收藏不能改为手写文章".into());
     }
-    let kind = item.content_type.map(content_kind::ContentKind::as_str);
+    // Switching back to a repository should reopen any saved README without fetching it.
+    let kind = if item.content_type == Some(ContentKind::Repo) {
+        let (url, has_body): (String, bool) = conn
+            .query_row(
+                "SELECT url, trim(body) <> '' FROM items WHERE id = ?1 AND url <> ''",
+                [&item.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .ok_or("找不到可修改类型的网页收藏")?;
+        Some(match content_kind::detect(&url) {
+            ContentKind::GithubRepo => ContentKind::GithubRepo,
+            _ if has_body => ContentKind::ProjectReadme,
+            _ => ContentKind::Repo,
+        })
+    } else {
+        item.content_type
+    }
+    .map(ContentKind::as_str);
     let tags = analysis::normalize_manual_tags(item.tags)?;
     let tags = serde_json::to_string(&tags).map_err(|e| e.to_string())?;
     if item
@@ -3071,6 +3091,37 @@ mod tests {
             .query_row("SELECT body FROM items", [], |row| row.get(0))
             .unwrap();
         assert_eq!(body, "## 正文");
+    }
+
+    #[test]
+    fn repository_choice_restores_readme_or_keeps_link_only_mode() {
+        use content_kind::ContentKind::{GithubRepo, ProjectReadme, Repo, Website};
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_database(&conn).unwrap();
+        for (url, body, expected) in [
+            ("https://gitlab.com/a/b", "# README", ProjectReadme),
+            ("https://github.com/a/b", "# README", GithubRepo),
+            ("https://gitee.com/a/b", "", Repo),
+        ] {
+            let id: String = conn.query_row(
+                "INSERT INTO items(url,title,body,content_type) VALUES(?1,'项目',?2,?3) RETURNING id",
+                params![url, body, expected.as_str()],
+                |row| row.get(0),
+            ).unwrap();
+            for kind in [Website, Repo] {
+                edit_item_in_db(&conn, EditItem {
+                    id: id.clone(),
+                    title: "项目".into(),
+                    summary: String::new(),
+                    tags: vec![],
+                    body: None,
+                    content_type: Some(kind),
+                }).unwrap();
+            }
+            let reader = get_reader_item_in_db(&conn, &id).unwrap();
+            assert_eq!(reader.content_type, expected);
+            assert_eq!(reader.body, body);
+        }
     }
 
     #[test]
