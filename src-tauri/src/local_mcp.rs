@@ -328,19 +328,7 @@ impl LocalServer {
             }
             let source = crate::analysis::source_from_page(page).await
                 .map_err(|message| rmcp::ErrorData::invalid_params(message, None))?;
-            let settings = crate::get_ai_settings(self.app.clone()).map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
-            let key = if settings.has_key { crate::read_key(&self.app).map_err(|message| rmcp::ErrorData::internal_error(message, None))? } else { String::new() };
-            if !crate::ai_is_configured(&settings) {
-                crate::analyze_without_ai(source)
-            } else {
-                let tags = crate::list_desktop_tags_in_db(&database(&self.app).map_err(|message| rmcp::ErrorData::internal_error(message, None))?).map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
-                let mut result = crate::analysis::analyze_source(source, &normalized, &settings.api_url, &settings.model, &key, &tags, &settings.system_prompt, Some(&self.app)).await;
-                if let Ok(data) = &mut result {
-                    let current = crate::list_desktop_tags_in_db(&database(&self.app).map_err(|message| rmcp::ErrorData::internal_error(message, None))?).map_err(|message| rmcp::ErrorData::internal_error(message, None))?;
-                    data.tags = crate::analysis::select_existing_tags(&data.tags, &current);
-                }
-                result
-            }
+            crate::analyze_captured_source(&self.app, &normalized, source).await
         } else {
             crate::analyze_link(self.app.clone(), normalized.clone(), crate::analysis::Access::Background).await
         };

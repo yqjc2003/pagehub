@@ -6,7 +6,64 @@ const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta
 const manifest = JSON.parse(read('extension/manifest.json'));
 const script = read('extension/background.js');
 
+function nativeApi(sendNativeMessage: (host: string, payload: unknown) => Promise<unknown>) {
+  return {
+    sendNativeMessage,
+    connectNative(host: string) {
+      let reply: (value: unknown) => void;
+      let disconnect: () => void;
+      return {
+        onMessage: { addListener(fn: typeof reply) { reply = fn; } },
+        onDisconnect: { addListener(fn: typeof disconnect) { disconnect = fn; } },
+        disconnect() { disconnect(); },
+        postMessage(payload: unknown) { sendNativeMessage(host, payload).then(reply, disconnect); },
+      };
+    },
+  };
+}
+
 describe('浏览器扩展', () => {
+  it.each([
+    [true, false, true],
+    [false, false, false],
+    [true, true, false],
+  ])('根据文章图片加载状态 %s 和动态占位 %s 判断能否直接发送', (complete, loading, expected) => {
+    const root = {
+      innerText: '文章正文',
+      matches: () => true,
+      querySelector: () => loading ? {} : null,
+      querySelectorAll: (selector: string) => selector === 'img' ? [{ complete, naturalWidth: 300 }] : [],
+      cloneNode: () => ({ outerHTML: '<article>文章正文</article>', querySelectorAll: () => [] }),
+    };
+    const document = {
+      readyState: 'complete', title: '文章',
+      querySelector: (selector: string) => selector === 'article' ? root : null,
+      querySelectorAll: (selector: string) => selector === 'article' ? [root] : [],
+    };
+    const location = new URL('https://example.com/article');
+    const page = runInNewContext(read('extension/capture-page.js'), { location, document, URL });
+    expect(page.readyToSave).toBe(expected);
+  });
+
+  it('完整文章只抓取一次，收到本机确认就显示成功，后台完成前保持端口', async () => {
+    const url = 'https://example.com/article';
+    const page = { url, title: '文章', html: '<article>正文</article>' };
+    const executeScript = vi.fn().mockResolvedValue([{ result: { ...page, readyToSave: true } }]);
+    const send = vi.fn().mockResolvedValue({ ok: true, data: { status: 'created' } });
+    const listener = { addListener: vi.fn() };
+    const chrome = {
+      runtime: { onInstalled: listener, onMessage: listener, ...nativeApi(send) },
+      i18n: { getMessage: (key: string) => key },
+      action: { onClicked: listener }, contextMenus: { onClicked: listener }, scripting: { executeScript },
+    };
+    const { capture, capturePorts } = runInNewContext(script + '\n({ capture, capturePorts })', { chrome, URL, TextEncoder });
+    await expect(capture({ id: 1, url })).resolves.toBe('saved');
+    expect(executeScript).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledExactlyOnceWith('tech.sxyicheng.pagehub', { url, page });
+    expect(capturePorts.size).toBe(1);
+    [...capturePorts][0].disconnect();
+    expect(capturePorts.size).toBe(0);
+  });
   it('Firefox 安装和卸载使用独立的本地通信配置，且只允许上架 ID', () => {
     const hooks = read('src-tauri/installer-hooks.nsh');
     const id = read('scripts/pack-extension.ps1').match(/id = '([^']+@[^']+)'/)![1];
@@ -52,7 +109,7 @@ describe('浏览器扩展', () => {
     const executeScript = vi.fn(async (_details: { files: string[] }) => [{ result: { url } }]);
     const chrome = {
       i18n: { getMessage: (key: string) => messages[key].message },
-      runtime: { onInstalled: { addListener: (fn: () => void) => fn() }, onMessage: { addListener: vi.fn() }, sendNativeMessage },
+      runtime: { onInstalled: { addListener: (fn: () => void) => fn() }, onMessage: { addListener: vi.fn() }, ...nativeApi(sendNativeMessage) },
       action: { onClicked, setTitle, setBadgeBackgroundColor: vi.fn(), setBadgeText: vi.fn() },
       contextMenus: { create, onClicked: menuClicked },
       scripting: { executeScript },
@@ -109,7 +166,7 @@ describe('收录指定元素', () => {
     const onMessage = { addListener: vi.fn() };
     const chrome = {
       i18n: { getMessage: (key: string) => key },
-      runtime: { id: 'test', onInstalled: { addListener: vi.fn() }, onMessage, sendNativeMessage },
+      runtime: { id: 'test', onInstalled: { addListener: vi.fn() }, onMessage, ...nativeApi(sendNativeMessage) },
       action: { onClicked: { addListener: vi.fn() }, setTitle: vi.fn(), setBadgeBackgroundColor: vi.fn(), setBadgeText: vi.fn() },
       contextMenus: { onClicked }, scripting: { executeScript },
     };
@@ -161,7 +218,7 @@ describe('Project README capture', () => {
     const executeScript = vi.fn(async ({ func, args }) => [{ result: func ? await func(...args) : { url } }]);
     const chrome = {
       i18n: { getMessage: (key: string) => key },
-      runtime: { onInstalled: onClicked, onMessage: { addListener: vi.fn() }, sendNativeMessage },
+      runtime: { onInstalled: onClicked, onMessage: { addListener: vi.fn() }, ...nativeApi(sendNativeMessage) },
       action: { onClicked }, contextMenus: { onClicked }, scripting: { executeScript },
     };
     const capture = runInNewContext(script + '\ncapture', {

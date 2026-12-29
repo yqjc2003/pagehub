@@ -103,6 +103,12 @@
     }
     const html = clone.outerHTML;
     if (html.length > 2 * 1024 * 1024) return { error: chrome.i18n.getMessage('articleTooLarge') };
-    return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata };
+    // A fully loaded article with no pending media can use this first snapshot.
+    // Keep the scroll pass for dynamic feeds, lazy content and uncertain roots.
+    const readyToSave = document.readyState === 'complete' && !wechatArticle && !xStatus && !bilibili &&
+      root.matches?.('article, [itemprop="articleBody"], .article-content, .post-content, .entry-content') &&
+      !root.querySelector('[aria-busy="true"], [data-lazy], [data-loading], .skeleton, .infinite-scroll, .load-more') &&
+      [...originals].every(image => image.complete && image.naturalWidth > 1);
+    return { title: title.slice(0, 500), html, url: location.href, text: text.slice(0, 6000), metadata, readyToSave };
   } catch { return null; }
 })()

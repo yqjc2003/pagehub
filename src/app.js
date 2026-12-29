@@ -1467,7 +1467,10 @@ reloadLocations().then(() => {
   if (sessionStorage.getItem('pagehub-restored')) sessionStorage.removeItem('pagehub-restored');
   else if (locations[0]?.enabled) runCloudSync(true, null, true);
 }).catch(error => { libraryMessage.textContent = '读取云备份位置失败：'+error; });
-window.__TAURI__.event.listen('collection-changed', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });
+window.__TAURI__.event.listen('collection-changed', () => {
+  refresh().catch((error) => { libraryMessage.textContent = String(error); });
+  if (currentReaderData?.capture_pending) void refreshPendingCapture(currentItem, readerVersion);
+});
 window.addEventListener('focus', () => { refresh().catch((error) => { libraryMessage.textContent = String(error); }); });
 
 const reader = document.querySelector('#reader');
@@ -2050,6 +2053,18 @@ async function openReader(item, annotation = null) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
+async function refreshPendingCapture(item, version) {
+  try {
+    const result = await invoke('get_reader_item', { id: item.id });
+    if (version !== readerVersion || result.capture_pending || readerEditing || !currentReaderData?.capture_pending) return;
+    item.title = result.title;
+    readerTitle.textContent = result.title;
+    await showReaderContent(result, item, version);
+  } catch (error) {
+    if (version === readerVersion) setReaderStatus(error);
+  }
+}
+
 async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
   watchReaderImages(null);
   resolvedAnnotations = [];
@@ -2067,6 +2082,13 @@ async function showReaderContent(result, item, version, annotation = null, retry
   showReaderKind(item);
   setReaderStatus(isLinkOnly(item) ? '' : result.source_note || '', 'warning', true);
   showReaderFetchStatus(item);
+  if (result.capture_pending) {
+    setReaderStatus('网页已保存，正在后台整理正文和简介…', 'info');
+    readerEmpty.hidden = true;
+    retryReaderContent.disabled = refreshReaderContent.disabled = true;
+    await refreshNotes(item.id);
+    return;
+  }
   if (isLinkOnly(item)) {
     readerEmpty.hidden = true;
     const cover = document.querySelector('#video-cover');

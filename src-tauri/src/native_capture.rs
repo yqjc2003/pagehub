@@ -28,7 +28,7 @@ fn write_message(output: &mut impl Write, value: &Value) -> Result<(), String> {
 pub fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().collect();
     let cli = args.get(1).is_some_and(|s| s == "save");
-    let request = if cli {
+    let mut request = if cli {
         json!({"url": args.get(2).ok_or("用法：pagehub-native.exe save <HTTP(S) URL>")?})
     } else {
         match read_message(&mut std::io::stdin().lock()) {
@@ -41,6 +41,7 @@ pub fn run() -> Result<(), String> {
     let app = tauri::Builder::default().build(context).map_err(|e| e.to_string())?;
     let handle = app.handle().clone();
     tauri::async_runtime::spawn(async move {
+        let mut process_queue = false;
         let result: Result<Value, String> = async {
             let url = request.get("url").and_then(Value::as_str).ok_or("缺少网址")?.to_owned();
             if request.get("kind").and_then(Value::as_str) == Some("inspiration") {
@@ -49,9 +50,14 @@ pub fn run() -> Result<(), String> {
                 crate::save_browser_inspiration_in_db(&crate::database(&handle)?, &url, title, selection)?;
                 return Ok(json!({"status":"created"}));
             }
-            let page = match request.get("page") { Some(value) if !value.is_null() => Some(serde_json::from_value(value.clone()).map_err(|e| format!("页面数据无效：{e}"))?), _ => None };
+            if let Some(value) = request.get_mut("page").filter(|value| !value.is_null()) {
+                let page = serde_json::from_value(value.take()).map_err(|e| format!("页面数据无效：{e}"))?;
+                let receipt = crate::capture_queue::enqueue(&crate::database(&handle)?, &url, page)?;
+                process_queue = true;
+                return Ok(receipt);
+            }
             let result = crate::local_mcp::LocalServer::new(handle.clone())
-                .pagehub_save(Parameters(crate::local_mcp::CaptureUrl { url, page })).await.map_err(|e| e.message.to_string())?;
+                .pagehub_save(Parameters(crate::local_mcp::CaptureUrl { url, page: None })).await.map_err(|e| e.message.to_string())?;
             let value = serde_json::to_value(result).map_err(|e| e.to_string())?;
             let content = value.pointer("/content/0/text").and_then(Value::as_str).ok_or("收录结果无效")?;
             serde_json::from_str(content).map_err(|e| format!("收录结果无效：{e}"))
@@ -59,6 +65,13 @@ pub fn run() -> Result<(), String> {
         let response = match result { Ok(data) => json!({"ok":true,"data":data}), Err(error) => json!({"ok":false,"error":error}) };
         let success = response["ok"] == true;
         let written = if cli { writeln!(std::io::stdout().lock(), "{response}").map_err(|e| e.to_string()) } else { write_message(&mut std::io::stdout().lock(), &response) };
+        // Flush the receipt first. Keep the headless host alive for the worker
+        // even when no desktop window is running.
+        if process_queue {
+            if let Some(worker) = crate::capture_queue::start(handle.clone()) {
+                let _ = worker.await;
+            }
+        }
         handle.exit(if success && written.is_ok() { 0 } else { 1 });
     });
     app.run(|_, event| { if let tauri::RunEvent::ExitRequested { code: None, api, .. } = event { api.prevent_exit(); } });

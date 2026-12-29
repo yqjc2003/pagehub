@@ -19,6 +19,7 @@ mod onedrive;
 mod webdav;
 mod cloud;
 mod browser_capture;
+mod capture_queue;
 mod bulk_sources;
 mod content_kind;
 mod export;
@@ -270,6 +271,10 @@ fn watch_database_changes(app: tauri::AppHandle) {
                 previous = None;
             }
             if let Some(conn) = connection.as_ref() {
+                // Recover unfinished extension work even if the browser closed mid-capture.
+                if capture_queue::pending(conn, None) {
+                    capture_queue::start(app.clone());
+                }
                 match database_version(conn) {
                     Ok(version) => {
                         if previous != Some(version) {
@@ -670,6 +675,21 @@ async fn analyze_link(app: tauri::AppHandle, url: String, access: analysis::Acce
     .await?;
     let current_tags = list_desktop_tags_in_db(&database(&app)?)?;
     result.tags = analysis::select_existing_tags(&result.tags, &current_tags);
+    Ok(result)
+}
+
+async fn analyze_captured_source(app: &tauri::AppHandle, url: &str, source: analysis::Source) -> Result<analysis::Analysis, String> {
+    let settings = get_ai_settings(app.clone())?;
+    if !ai_is_configured(&settings) {
+        return analyze_without_ai(source);
+    }
+    let key = if settings.has_key { read_key(app)? } else { String::new() };
+    let tags = list_desktop_tags_in_db(&database(app)?)?;
+    let mut result = analysis::analyze_source(
+        source, url, &settings.api_url, &settings.model, &key, &tags, &settings.system_prompt, Some(app),
+    ).await?;
+    let current = list_desktop_tags_in_db(&database(app)?)?;
+    result.tags = analysis::select_existing_tags(&result.tags, &current);
     Ok(result)
 }
 
@@ -1128,25 +1148,7 @@ fn save_item_in_db_with_note(
     }
     let source_incomplete = item.source_incomplete.unwrap_or(!source_note.is_empty());
     let images = if link_only && content_type != content_kind::ContentKind::Video { vec![] } else { item.images.unwrap_or_default() };
-    if images.len() > crate::assets::MAX_IMAGES {
-        return Err("图片数量超过限制".into());
-    }
-    let mut decoded = Vec::new();
-    let mut total_size = 0;
-    for image in images {
-        let bytes = assets::validate(&image)?;
-        total_size += bytes.len();
-        if total_size > crate::assets::MAX_TOTAL {
-            return Err("图片总大小超过限制".into());
-        }
-        if decoded
-            .iter()
-            .any(|(source, _, _): &(String, String, Vec<u8>)| source == &image.source)
-        {
-            return Err("图片地址重复".into());
-        }
-        decoded.push((image.source, image.mime, bytes));
-    }
+    let decoded = decode_images(images)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let old_body: Option<String> = tx
         .query_row(
@@ -1181,6 +1183,29 @@ fn save_item_in_db_with_note(
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+fn decode_images(images: Vec<assets::LocalImage>) -> Result<Vec<(String, String, Vec<u8>)>, String> {
+    if images.len() > crate::assets::MAX_IMAGES {
+        return Err("图片数量超过限制".into());
+    }
+    let mut decoded = Vec::new();
+    let mut total_size = 0;
+    for image in images {
+        let bytes = assets::validate(&image)?;
+        total_size += bytes.len();
+        if total_size > crate::assets::MAX_TOTAL {
+            return Err("图片总大小超过限制".into());
+        }
+        if decoded
+            .iter()
+            .any(|(source, _, _): &(String, String, Vec<u8>)| source == &image.source)
+        {
+            return Err("图片地址重复".into());
+        }
+        decoded.push((image.source, image.mime, bytes));
+    }
+    Ok(decoded)
 }
 
 fn replace_images(
@@ -1439,6 +1464,7 @@ fn set_item_tags(app: tauri::AppHandle, id: String, tags: Vec<String>) -> Result
 
 #[derive(Serialize)]
 struct ReaderItem {
+    capture_pending: bool,
     inspiration: Option<Inspiration>,
     id: String,
     url: String,
@@ -1470,6 +1496,7 @@ fn get_reader_item_in_db(conn: &Connection, id: &str) -> Result<ReaderItem, Stri
         .map_err(|_| "找不到这条收藏".to_string())?;
     let images = image_store::refs(conn, Some(id))?;
     Ok(ReaderItem {
+        capture_pending: body.is_empty() && capture_queue::pending(conn, Some(id)),
         inspiration: (kind == "note").then(|| parse_inspiration(&body)).flatten(),
         id: id.to_owned(),
         content_type: content_kind::ContentKind::from_stored(&kind, &url),
