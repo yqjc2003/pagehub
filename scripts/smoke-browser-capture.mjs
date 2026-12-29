@@ -43,6 +43,14 @@ try {
       setTimeout(() => {
         document.title = '浏览器动态文章';
         document.body.innerHTML = '<nav>无关导航</nav><article data-app="junk"><div class="shell"><h1><span>延迟渲染标题</span></h1><p>' + '这是 JavaScript 渲染的正文，原始 HTTP 响应不包含可读取的文章。'.repeat(6) + '<span class="emphasis" data-state="junk">重点文字</span></p><a href="/relative">相对链接</a><pre><code><span class="syntax">const</span> answer = 42;</code></pre><table><tr><th>名称</th></tr><tr><td colspan="2">表格内容</td></tr></table><div class="share-buttons">分享杂项</div><p class="invisible">不可见文字</p></div></article>';
+        const article = document.querySelector('article');
+        article.style.minHeight = '2400px';
+        addEventListener('scroll', () => {
+          if (article.getBoundingClientRect().bottom <= innerHeight + 2 && !article.dataset.loaded) {
+            article.dataset.loaded = 'true';
+            setTimeout(() => article.insertAdjacentHTML('beforeend', '<p>滚动后加载的最后一段</p>'), 200);
+          }
+        });
       }, 1500);
     </script></head><body></body></html>`);
   });
@@ -75,7 +83,7 @@ try {
   const row = item.get(url);
   const portalRow = item.get(portalUrl); db.close();
   if (row.content_type !== 'article' || !row.body.includes('JavaScript 渲染的正文') || !row.body.includes(' answer = 42;') || !row.body.includes('表格内容') || !row.body.includes(url.replace('/start', '/relative')) || row.body.includes('无关导航')) throw new Error('渲染后正文、代码、表格或链接未正确保存');
-  for (const keep of ['<strong><em>重点文字</em></strong>', '<pre><code>const answer = 42;</code></pre>', 'colspan="2"', '<h1>延迟渲染标题</h1>']) {
+  for (const keep of ['滚动后加载的最后一段', '<strong><em>重点文字</em></strong>', '<pre><code>const answer = 42;</code></pre>', 'colspan="2"', '<h1>延迟渲染标题</h1>']) {
     if (!row.body.includes(keep)) throw new Error('动态样式或结构丢失：'+keep+' '+row.body);
   }
   for (const drop of ['data-app', 'data-state', 'class="shell"', '分享杂项', '不可见文字', 'color:rgb(30, 90, 120)']) {

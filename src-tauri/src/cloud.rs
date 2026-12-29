@@ -1,4 +1,7 @@
+pub(crate) mod images;
+mod worker;
 use crate::onedrive::auth::Account;
+use crate::retention::Job;
 use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,10 @@ pub struct Location {
     #[serde(default)]
     synced_ms: Option<i64>,
     #[serde(default)]
+    synced_state: Option<String>,
+    #[serde(default)]
+    needs_verification: bool,
+    #[serde(default)]
     backup: BackupSchedule,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -25,6 +32,25 @@ pub struct Location {
     expires_at: i64,
 }
 impl Location {
+    fn writable_target(&self, dir: &Path) -> Result<Self, String> {
+        load(dir)?.into_iter().enumerate().find_map(|(index, current)| {
+            (current.id == self.id && (index > 0 || current.mode != "pull")
+                && self.same_target(&current)).then_some(current)
+        }).ok_or_else(|| "备份位置已变化".into())
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (&self.dav, &other.dav) {
+            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
+            (None, None) => match (&self.onedrive, &other.onedrive) {
+                (Some(a), Some(b)) => a.root_id == b.root_id,
+                (None, None) => self.token == other.token,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn provider(&self) -> &'static str {
         if self.dav.is_some() {
             "webdav"
@@ -41,7 +67,7 @@ impl Location {
             "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
-            "expired": self.provider()=="baidu" && self.token().is_err()
+            "expired": self.provider()=="baidu" && self.token().is_err(), "backupPaused": self.backup.paused
         })
     }
     pub fn token(&self) -> Result<&str, String> {
@@ -71,6 +97,8 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            synced_state: None,
+            needs_verification: false,
             backup: BackupSchedule::default(),
             token: None,
             expires_at: 0,
@@ -89,6 +117,8 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             onedrive: None,
             enabled: false,
             synced_ms: None,
+            synced_state: None,
+            needs_verification: false,
             backup: BackupSchedule::default(),
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
@@ -135,7 +165,7 @@ pub async fn cloud_locations(
     }
     Ok(items.iter().map(Location::summary).collect())
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Edit {
     pub id: Option<String>,
     pub name: String,
@@ -157,6 +187,8 @@ fn upsert(
     }
     let mut item = Location {
         synced_ms: None,
+        synced_state: None,
+        needs_verification: false,
         backup: BackupSchedule::default(),
         id: edit
             .id
@@ -170,19 +202,7 @@ fn upsert(
         token,
         expires_at,
     };
-    if items.iter().any(|i| {
-        i.id != item.id
-            && (i.name == item.name
-                || match (&i.dav, &item.dav) {
-                    (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
-                    (None, None) => match (&i.onedrive, &item.onedrive) {
-                        (Some(a), Some(b)) => a.root_id == b.root_id,
-                        (None, None) => i.token == item.token,
-                        _ => false,
-                    },
-                    _ => false,
-                })
-    }) {
+    if items.iter().any(|i| i.id != item.id && (i.name == item.name || i.same_target(&item))) {
         return Err("名称或同步位置重复".into());
     }
     if let Some(id) = edit.id {
@@ -198,13 +218,18 @@ fn upsert(
         {
             return Err("此位置已绑定其他 OneDrive 文件夹，请重新选择原账号或添加新位置".into());
         }
-        let same_target = match (&old.dav, &item.dav) {
-            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
-            _ => item.onedrive.is_some() || old.token == item.token,
-        };
-        if same_target {
+        if old.same_target(&item) {
             item.synced_ms = old.synced_ms;
+            item.synced_state = old.synced_state.clone();
+            item.needs_verification = old.needs_verification;
             item.backup = old.backup;
+        } else if old.provider() == "baidu" && item.provider() == "baidu" {
+            // OAuth token rotation is not a new backup location. Preserve the
+            // previous content proof, NOT an assumption of matching accounts.
+            // Sync must re-verify the actual remote before publishing.
+            item.synced_ms = old.synced_ms;
+            item.synced_state = old.synced_state.clone();
+            item.needs_verification = true;
         }
         *old = item;
     } else {
@@ -220,7 +245,13 @@ pub fn authorized(dir: &Path, edit: Edit, token: String, expires: i64) -> Result
         .try_lock()
         .map_err(|_| "正在更新授权，请稍后重试")?;
     let mut items = load(dir)?;
+    let id = edit.id.clone();
     upsert(&mut items, edit, None, None, Some(token), expires)?;
+    if let Some(item) = items.iter_mut().find(|i| id.as_ref() == Some(&i.id)) {
+        // Reauthorization allows a fresh check, but never bypasses content verification.
+        item.backup.paused = false;
+        item.backup.retry_ms = Some(chrono::Utc::now().timestamp_millis() + 60_000);
+    }
     save(dir, &items)
 }
 pub async fn connect_onedrive(dir: &Path, edit: Edit, account: Account) -> Result<(), String> {
@@ -285,6 +316,37 @@ pub async fn cloud_change(app: tauri::AppHandle, id: String, remove: bool) -> Re
     change(&mut items, &id, remove)?;
     save(&dir, &items)
 }
+
+impl worker::Task for Job {
+    const NAME: &'static str = "pagehub-retention";
+
+    async fn run(self, dir: &Path, target: &Location) -> Result<(), String> {
+        let still_writable = || target.writable_target(dir).map(|_| ());
+        if target.onedrive.is_some() {
+            crate::onedrive::retention::run(dir, &target.id, &self, still_writable).await?;
+        } else if target.dav.is_none() {
+            crate::baidu_auth::retention::run(target.token()?, &self, still_writable).await?;
+        }
+        Ok(())
+    }
+}
+
+fn archive_job(item: &Location, time: i64, plan: &SyncPlan) -> Option<Job> {
+    if item.dav.is_some()
+        || (plan.replica.is_none() && item.mode == "pull")
+        || plan.replica_diverged
+        || plan.pending
+        || plan.conflict.is_some()
+    {
+        return None;
+    }
+    Some(Job {
+        time,
+        state: plan.accepted.clone()?,
+        checkpoint: plan.checkpoint.clone(),
+    })
+}
+
 pub type Outcome = Result<(String, Option<i64>), String>;
 async fn sync(
     app: &tauri::AppHandle,
@@ -292,6 +354,7 @@ async fn sync(
     storage: &HashMap<String, String>,
     plan: &mut SyncPlan,
 ) -> Outcome {
+    plan.authorization_recheck = item.provider() == "baidu" && item.needs_verification;
     let mode = if plan.replica.is_some() {
         "push"
     } else {
@@ -299,16 +362,26 @@ async fn sync(
     };
     // Capture the upper sequence before networking. Edits during transfer
     // must stay pending even when the frozen snapshot uploads successfully.
-    plan.cut = crate::database(app)
-        .ok()
-        .and_then(|db| crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok());
-    if mode == "bidirectional" && plan.resolution.is_none() && plan.publishing.is_none() {
+    let db = crate::database(app)?;
+    plan.cut = crate::sync_delta::Cut::capture(&db, &item.id, item.synced_ms).ok();
+    if mode == "bidirectional" && plan.publishing.is_none() {
         let dir = crate::data_dir(app)?;
         plan.ancestor = plan
             .cut
             .as_ref()
             .and_then(|cut| crate::sync_merge::ancestor(&dir, cut));
     }
+    if plan.publishing.is_none() {
+        plan.base_state = item.synced_state.clone().or_else(|| {
+            plan.ancestor
+                .as_deref()
+                .and_then(crate::sync_merge::origin_state)
+        });
+        if plan.replica.is_none() && item.synced_ms.is_some() {
+            crate::sync_merge::resume(&crate::data_dir(app)?, &db, &item.id, plan)?;
+        }
+    }
+    drop(db);
     let result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
@@ -328,6 +401,15 @@ async fn sync(
         // The remote version was integrated, but a newer local version still needs publishing.
         return result;
     }
+    if plan.replica.is_none()
+        && result
+            .as_ref()
+            .is_err_and(|e| crate::sync_pair::blocks_replication(e))
+    {
+        // Keep the last common version for reconciliation, but don't let a
+        // separate backup timer propagate it until this primary is verified.
+        record_sync(&crate::data_dir(app)?, item, None, None).await?;
+    }
     if let Ok((_, Some(time))) = &result {
         // Reopen after a restore to let the journal establish the new baseline.
         if let Ok(db) = crate::database(app) {
@@ -343,12 +425,32 @@ async fn sync(
                 }
             }
         }
+        if mode != "pull" {
+            if let Ok(dir) = crate::data_dir(app) {
+                if let Some(job) = archive_job(item, *time, plan) {
+                    static ARCHIVES: std::sync::LazyLock<worker::Queue<Job>> =
+                        std::sync::LazyLock::new(worker::Queue::new);
+                    ARCHIVES.enqueue(dir.clone(), item, job);
+                }
+                images::schedule(dir, item, plan);
+            }
+        }
     }
     result
 }
 // Re-read under CONFIG_LOCK so a token refreshed during the transfer is preserved.
-async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), String> {
-    if item.synced_ms == Some(time) {
+async fn record_sync(
+    dir: &Path,
+    item: &Location,
+    time: Option<i64>,
+    state: Option<String>,
+) -> Result<(), String> {
+    if (time.is_none() && item.needs_verification)
+        || (time.is_some()
+            && item.synced_ms == time
+            && item.synced_state == state
+            && !item.needs_verification)
+    {
         return Ok(());
     }
     let _config = CONFIG_LOCK.lock().await;
@@ -357,7 +459,11 @@ async fn record_sync(dir: &Path, item: &Location, time: i64) -> Result<(), Strin
         .iter_mut()
         .find(|i| i.id == item.id)
         .ok_or("同步位置不存在")?;
-    current.synced_ms = Some(time);
+    current.needs_verification = time.is_none();
+    if time.is_some() {
+        current.synced_ms = time;
+        current.synced_state = state;
+    }
     save(dir, &items)
 }
 
@@ -370,22 +476,29 @@ struct BackupSchedule {
     last_ms: Option<i64>,
     #[serde(default)]
     retry_ms: Option<i64>,
+    // Old "paused" flags also covered version conflicts. Let pending backups
+    // recheck once after upgrade and persist only authorization/integrity stops.
+    #[serde(default, rename = "paused_for_error")]
+    paused: bool,
+}
+
+impl Location {
+    fn backup_due(&self, time: i64, state: &str, now: i64) -> Option<i64> {
+        let schedule = self.backup;
+        if schedule.paused { return None; }
+        if let Some(retry) = schedule.retry_ms {
+            return Some(retry.min(now.saturating_add(RETRY)));
+        }
+        if self.synced_ms == Some(time) && self.synced_state.as_deref() == Some(state) {
+            return None;
+        }
+        Some(schedule.last_ms.map_or(now, |last| last.min(now).saturating_add(HOUR)))
+    }
 }
 
 impl BackupSchedule {
-    fn due(self, synced: Option<i64>, time: i64, now: i64) -> Option<i64> {
-        if let Some(retry) = self.retry_ms {
-            return Some(retry.min(now.saturating_add(RETRY)));
-        }
-        if synced == Some(time) {
-            return None;
-        }
-        Some(
-            self.last_ms
-                .map_or(now, |last| last.min(now).saturating_add(HOUR)),
-        )
-    }
     fn finish(&mut self, now: i64, failed: bool) {
+        self.paused = false;
         if failed {
             self.retry_ms = Some(now.saturating_add(RETRY));
         } else {
@@ -404,16 +517,14 @@ enum BackupRequest<'a> {
 }
 
 impl BackupRequest<'_> {
-    fn runs(self, item: &Location, time: i64, now: i64) -> bool {
+    fn runs(self, item: &Location, time: i64, state: &str, now: i64) -> bool {
         match self {
             Self::Startup => false,
             Self::All => true,
             Self::One(id) => item.id == id,
             Self::Due => {
                 item.enabled
-                    && item
-                        .backup
-                        .due(item.synced_ms, time, now)
+                    && item.backup_due(time, state, now)
                         .is_some_and(|due| due <= now)
             }
         }
@@ -429,6 +540,8 @@ async fn record_backup(dir: &Path, item: &Location) -> Result<(), String> {
         .find(|i| i.id == item.id)
         .ok_or("从库已变化")?;
     current.synced_ms = item.synced_ms;
+    current.synced_state = item.synced_state.clone();
+    current.needs_verification = item.needs_verification;
     current.backup = item.backup;
     save(dir, &locations)
 }
@@ -439,27 +552,38 @@ async fn backup_replicas(
     storage: &HashMap<String, String>,
     replicas: &[Location],
     time: i64,
+    state: &str,
     request: BackupRequest<'_>,
     enabled: bool,
     report: &mut Report,
 ) -> Result<(), String> {
     for original in replicas {
         let mut item = original.clone();
-        if request.runs(&item, time, chrono::Utc::now().timestamp_millis()) {
+        if request.runs(&item, time, state, chrono::Utc::now().timestamp_millis()) {
             if crate::collection_clock(&crate::database(app)?)? != time {
                 report.pending = true;
                 break;
             }
             let mut plan = SyncPlan::replica(time);
+            plan.replica_state = Some(state.to_owned());
+            plan.base = item.synced_ms;
             plan.automatic = matches!(request, BackupRequest::Due);
             let result = sync(app, &item, storage, &mut plan).await;
             let failed = result.is_err();
+            let pause = result.as_ref().is_err_and(|e| {
+                crate::sync_pair::blocks_replication(e)
+                    || e == "请重新授权百度网盘"
+                    || e == "百度网盘授权或接口调用失败，请重新授权"
+                    || e.starts_with("重新授权后未找到原网盘备份")
+            });
             let msg = match result {
                 Ok((msg, Some(t))) => {
                     item.synced_ms = Some(t);
+                    item.synced_state = plan.accepted;
+                    item.needs_verification = false;
                     msg
                 }
-                Ok((_, None)) => "从库数据较新，已跳过，可设为主库后还原".into(),
+                Ok((msg, None)) => msg,
                 Err(e) if e == LOCAL_CHANGED => {
                     report.pending = true;
                     break;
@@ -468,12 +592,14 @@ async fn backup_replicas(
             };
             item.backup
                 .finish(chrono::Utc::now().timestamp_millis(), failed);
+            if pause { item.backup.paused = true; item.backup.retry_ms = None; }
             record_backup(dir, &item).await?;
+            report.replica_status.push(ReplicaStatus { id: item.id.clone(), paused: item.backup.paused, synced: item.synced_ms });
             report.messages.push(format!("{}：{msg}", item.name));
         }
         if enabled && item.enabled {
             let now = chrono::Utc::now().timestamp_millis();
-            if let Some(due) = item.backup.due(item.synced_ms, time, now) {
+            if let Some(due) = item.backup_due(time, state, now) {
                 let next = if matches!(request, BackupRequest::Startup) {
                     due.max(now + 60_000)
                 } else {
@@ -504,6 +630,9 @@ pub async fn cloud_replicas(
     if primary.id != primary_id || (target.is_none() && !primary.enabled) {
         return Ok(report);
     }
+    if primary.needs_verification {
+        return Err("主库同步文件尚未通过校验，请先修复并重新同步主库".into());
+    }
     if target
         .as_ref()
         .is_some_and(|id| !replicas.iter().any(|i| &i.id == id))
@@ -511,12 +640,15 @@ pub async fn cloud_replicas(
         return Err("从库已变化，请重试".into());
     }
     let time = crate::collection_clock(&crate::database(&app)?)?;
-    if primary.synced_ms != Some(time) {
+    let Some(expected) = primary.synced_state.as_deref().filter(|_| primary.synced_ms == Some(time)) else {
         if target.is_some() {
-            return Err("本机有尚未同步到主库的修改，请先点「同步全部」".into());
+            return Err("请先点「同步全部」确认本机和主库版本一致".into());
         }
         report.pending = true;
         return Ok(report);
+    };
+    if crate::sync_delta::fingerprint(&crate::database(&app)?).map_err(|e| e.to_string())? != expected {
+        return Err("本机内容与主库上次确认的版本不一致，请先同步主库".into());
     }
     let request = target
         .as_deref()
@@ -527,6 +659,7 @@ pub async fn cloud_replicas(
         &local_storage,
         replicas,
         time,
+        expected,
         request,
         primary.enabled,
         &mut report,
@@ -535,6 +668,9 @@ pub async fn cloud_replicas(
     report.pending |= crate::collection_clock(&crate::database(&app)?)? != time;
     Ok(report)
 }
+
+#[derive(Serialize)]
+struct ReplicaStatus { id: String, paused: bool, synced: Option<i64> }
 
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -545,6 +681,7 @@ pub struct Report {
     next_replica_ms: Option<i64>,
     conflict: Option<Conflict>,
     conflict_reason: Option<String>,
+    replica_status: Vec<ReplicaStatus>,
 }
 
 #[tauri::command]
@@ -612,6 +749,7 @@ pub async fn cloud_sync(
             Ok((msg, Some(sent))) if sent == clock => {
                 report.messages.push(format!("{}：{msg}", primary.name));
                 time = Some(sent);
+                plan.accepted = publish.accepted;
             }
             other => {
                 report.pending = true;
@@ -627,9 +765,14 @@ pub async fn cloud_sync(
         }
     }
     if let Some(time) = time {
-        record_sync(&dir, primary, time).await?;
+        record_sync(&dir, primary, Some(time), plan.accepted.clone()).await?;
+        if let Some(path) = plan.retry.as_deref() {
+            crate::sync_merge::finish(&crate::database(&app)?, &primary.id, path)?;
+        }
         report.synced = Some(time);
-        report.restored = time != started;
+        // A conflict can replace the entire library without changing its clock.
+        report.restored =
+            time != started || plan.resolution.as_ref().is_some_and(|r| !r.keep_local);
         if let Ok(db) = crate::database(&app) {
             // Maintenance never changes the outcome of a completed transfer.
             let _ = crate::sync_journal::prune(&db, &primary.id, time);
@@ -641,6 +784,7 @@ pub async fn cloud_sync(
             &local_storage,
             replicas,
             time,
+            plan.accepted.as_deref().ok_or("主库缺少已确认的内容指纹")?,
             if !automatic {
                 BackupRequest::All
             } else if startup {
@@ -671,6 +815,39 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
     type Files = Arc<Mutex<HashMap<String, Bytes>>>;
+    mod safety;
+    #[test]
+    fn archive_management_requires_a_writable_supported_location() {
+        let items: Vec<Location> = serde_json::from_value(serde_json::json!([
+            {"id":"a","name":"a","enabled":true,"mode":"pull","expires_at":0},
+            {"id":"b","name":"b","enabled":true,"mode":"pull","expires_at":0,
+              "retention":{"automatic":false,"recent":99,"days":0,"weeks":0,"months":0}},
+            {"id":"c","name":"c","enabled":true,"mode":"push","expires_at":0,
+              "dav":{"url":"https://example.org","username":"u","password":"p"}}
+        ]))
+        .unwrap();
+        let mut plan = SyncPlan { accepted: Some("a".repeat(64)), ..Default::default() };
+        assert!(archive_job(&items[0], 42, &plan).is_none());
+        assert!(archive_job(&items[2], 42, &plan).is_none());
+        let mut primary = items[0].clone();
+        primary.mode = "bidirectional".into();
+        plan.same_content = true;
+        plan.startup = true;
+        assert!(archive_job(&primary, 42, &plan).is_some());
+        plan.startup = false;
+        plan.same_content = false;
+        assert!(archive_job(&primary, 42, &plan).is_some());
+        plan.pending = true;
+        assert!(archive_job(&primary, 42, &plan).is_none());
+        plan.pending = false;
+        plan.replica = Some(42);
+        assert!(archive_job(&items[1], 42, &plan).is_some());
+        plan.replica_diverged = true;
+        assert!(archive_job(&items[1], 42, &plan).is_none());
+        assert!(items[1].summary().get("retention").is_none());
+        assert!(serde_json::to_value(&items[1]).unwrap().get("retention").is_none());
+    }
+
     #[test]
     fn replicas_throttle_independently_and_manual_backup_ignores_schedules() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
@@ -679,21 +856,24 @@ mod tests {
         ]))
         .unwrap();
         let now = 10 * HOUR;
-        assert!(!BackupRequest::Startup.runs(&items[0], 1, now));
-        assert!(BackupRequest::Due.runs(&items[0], 1, now));
+        assert!(!BackupRequest::Startup.runs(&items[0], 1, "verified", now));
+        assert!(BackupRequest::Due.runs(&items[0], 1, "verified", now));
         items[0].backup.finish(now, false);
         items[0].synced_ms = Some(1);
+        assert!(BackupRequest::Due.runs(&items[0], 1, "verified", now + HOUR));
+        items[0].synced_state = Some("verified".into());
+        assert!(BackupRequest::Due.runs(&items[0], 1, "changed", now + HOUR));
         items[1].backup.finish(now, true);
-        assert!(!BackupRequest::Due.runs(&items[0], 2, now + RETRY));
-        assert!(!BackupRequest::Due.runs(&items[1], 2, now + RETRY - 1));
-        assert!(BackupRequest::Due.runs(&items[1], 2, now + RETRY));
-        assert!(!BackupRequest::Due.runs(&items[0], 1, now + HOUR));
-        assert!(BackupRequest::Due.runs(&items[0], 2, now + HOUR));
-        assert!(BackupRequest::One("one").runs(&items[0], 1, now));
-        assert!(!BackupRequest::One("one").runs(&items[1], 1, now));
+        assert!(!BackupRequest::Due.runs(&items[0], 2, "verified", now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, "verified", now + RETRY - 1));
+        assert!(BackupRequest::Due.runs(&items[1], 2, "verified", now + RETRY));
+        assert!(!BackupRequest::Due.runs(&items[0], 1, "verified", now + HOUR));
+        assert!(BackupRequest::Due.runs(&items[0], 2, "verified", now + HOUR));
+        assert!(BackupRequest::One("one").runs(&items[0], 1, "verified", now));
+        assert!(!BackupRequest::One("one").runs(&items[1], 1, "verified", now));
         items[1].enabled = false;
-        assert!(!BackupRequest::Due.runs(&items[1], 2, now + HOUR));
-        assert!(BackupRequest::All.runs(&items[1], 2, now));
+        assert!(!BackupRequest::Due.runs(&items[1], 2, "verified", now + HOUR));
+        assert!(BackupRequest::All.runs(&items[1], 2, "verified", now));
         let dir = tempfile::tempdir().unwrap();
         save(dir.path(), &items).unwrap();
         assert_eq!(
@@ -702,6 +882,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn baidu_token_rotation_retains_content_proof_but_requires_reverification() {
+        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{
+            "id":"b","name":"Baidu","enabled":true,"mode":"push","token":"old","expires_at":1,
+            "synced_ms":100,"synced_state":"old-confirmed-fingerprint","backup":{"paused":true}
+        }])).unwrap();
+        let edit = Edit { id: Some("b".into()), name: "Baidu".into(), enabled: true, mode: "push".into() };
+        upsert(&mut items, edit, None, None, Some("new".into()), 9999999999).unwrap();
+        assert_eq!(items[0].synced_ms, Some(100));
+        assert_eq!(items[0].synced_state.as_deref(), Some("old-confirmed-fingerprint"));
+        assert!(items[0].needs_verification);
+        assert!(!items[0].backup.paused);
+    }
+    #[test]
+    fn paused_replica_does_not_retry_on_primary_changes_but_allows_manual_check() {
+        let items: Vec<Location> = serde_json::from_value(serde_json::json!([{
+            "id":"b","name":"Baidu","enabled":true,"mode":"push","expires_at":0,
+            "backup":{"paused":true}
+        }])).unwrap();
+        let mut item = items[0].clone();
+        // A legacy conflict pause gets one new check. A fresh failure stays paused.
+        assert!(BackupRequest::Due.runs(&item, 10, "verified", 100 + HOUR));
+        item.backup.paused = true;
+        let mut item: Location = serde_json::from_value(serde_json::to_value(item).unwrap()).unwrap();
+        for time in [10, 20, 30] { assert!(!BackupRequest::Due.runs(&item, time, "verified", 100 + HOUR)); }
+        assert!(BackupRequest::One("b").runs(&item, 30, "verified", 100 + HOUR));
+        item.backup.finish(100 + HOUR, false);
+        assert!(!item.backup.paused);
+        assert!(BackupRequest::Due.runs(&item, 40, "verified", 100 + 2 * HOUR));
+    }
     #[test]
     fn onedrive_is_distinct_from_legacy_accounts_and_keeps_secrets_private() {
         let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([{
@@ -779,16 +989,27 @@ mod tests {
         State(state): State<Files>,
         method: Method,
         uri: Uri,
+        headers: axum::http::HeaderMap,
         body: Bytes,
     ) -> axum::response::Response {
         let mut files = state.lock().unwrap();
+        let tag = |data: &Bytes| format!("\"{}\"", crate::sync_delta::hash(data));
         match method {
             Method::PUT => {
+                let current = files.get(uri.path()).map(tag);
+                if headers
+                    .get("if-match")
+                    .is_some_and(|h| h.to_str().ok() != current.as_deref())
+                    || (headers.contains_key("if-none-match") && current.is_some())
+                {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                let etag = tag(&body);
                 files.insert(uri.path().into(), body);
-                (StatusCode::CREATED, [("etag", r#""v1""#)]).into_response()
+                (StatusCode::CREATED, [("etag", etag)]).into_response()
             }
             Method::GET | Method::HEAD => match files.get(uri.path()) {
-                Some(data) => ([("etag", r#""v1""#)], data.clone()).into_response(),
+                Some(data) => ([("etag", tag(data))], data.clone()).into_response(),
                 None => StatusCode::NOT_FOUND.into_response(),
             },
             _ => StatusCode::OK.into_response(),
@@ -974,7 +1195,10 @@ mod tests {
                 .unwrap();
             let third = Bytes::from(fs::read(&changed).unwrap());
             files.lock().unwrap().insert(path.into(), third.clone());
-            assert_eq!(sync(b.path(), &mut send).await.unwrap_err(), LOCAL_CHANGED);
+            assert_eq!(
+                sync(b.path(), &mut send).await.unwrap_err(),
+                crate::sync_pair::INVALID
+            );
             assert_eq!(files.lock().unwrap()[path], third);
             files.lock().unwrap().insert(path.into(), original);
             assert_eq!(sync(b.path(), &mut send).await.unwrap().1, Some(clock));
@@ -1158,21 +1382,27 @@ mod tests {
                     0,
                 )
                 .unwrap();
-                crate::webdav::sync_location(
-                    &dir,
-                    config,
-                    &mut if name == "original" {
-                        SyncPlan::default()
-                    } else {
-                        SyncPlan::replica(100)
-                    },
-                    db,
-                    |_| Ok(()),
-                )
-                .await
-                .unwrap();
-                let map = files.lock().unwrap();
+                save(&dir, &items).unwrap();
+                let mut plan = if name == "original" {
+                    SyncPlan::default()
+                } else {
+                    SyncPlan::replica(100)
+                };
+                crate::webdav::sync_location(&dir, config, &mut plan, db, |_| Ok(()))
+                    .await
+                    .unwrap();
                 let base = format!("/{name}/app/pagehub");
+                let asset = format!("{base}/assets/{}", image.hash);
+                assert!(files.lock().unwrap().contains_key(&format!("{base}/pagehub.sync.json")));
+                assert!(!files.lock().unwrap().contains_key(&asset));
+                assert!(plan.image_snapshot.is_some());
+                images::schedule(dir.clone(), items.last().unwrap(), &mut plan);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !files.lock().unwrap().contains_key(&asset) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("background image upload");
+                let map = files.lock().unwrap();
                 assert_eq!(map[&format!("{base}/assets/{}", image.hash)].as_ref(), png);
                 let clock: serde_json::Value =
                     serde_json::from_slice(&map[&format!("{base}/pagehub.sync.json")]).unwrap();
@@ -1291,8 +1521,15 @@ mod tests {
             .unwrap();
             assert_eq!(result.1, Some(200));
             assert_eq!(crate::collection_clock(&db().unwrap()).unwrap(), 201);
-            record_sync(&dir, &items[0], 200).await.unwrap();
-            assert_eq!(load(&dir).unwrap()[0].synced_ms, Some(200));
+            record_sync(&dir, &items[0], Some(200), None).await.unwrap();
+            let recorded = load(&dir).unwrap().remove(0);
+            assert_eq!(recorded.synced_ms, Some(200));
+            record_sync(&dir, &recorded, None, None).await.unwrap();
+            let blocked = load(&dir).unwrap().remove(0);
+            assert_eq!(blocked.synced_ms, Some(200));
+            assert!(blocked.needs_verification);
+            record_sync(&dir, &blocked, Some(200), None).await.unwrap();
+            assert!(!load(&dir).unwrap()[0].needs_verification);
             let clock: serde_json::Value = serde_json::from_slice(
                 &files.lock().unwrap()["/second/app/pagehub/pagehub.sync.json"],
             )

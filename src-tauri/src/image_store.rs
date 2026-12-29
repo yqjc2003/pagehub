@@ -46,7 +46,7 @@ impl ImageRef {
         Ok(())
     }
 
-    fn verify(&self, bytes: &[u8]) -> Result<(), String> {
+    pub(crate) fn verify(&self, bytes: &[u8]) -> Result<(), String> {
         self.validate()?;
         if bytes.len() != self.size
             || image_mime(bytes) != Some(self.mime.as_str())

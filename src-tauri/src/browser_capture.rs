@@ -75,15 +75,20 @@ pub async fn capture(
     let mut deadline = started + Duration::from_secs(if background { 35 } else { 120 });
     let mut previous = String::new();
     let mut stable = 0;
+    let mut scroll_steps = 0;
     let mut last_state = String::new();
     let mut verification_since = None;
     let mut revealed = false;
     let mut needs_return = false;
     let mut returned = false;
     loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        let scrolling = last_state == "scrolling";
+        tokio::time::sleep(Duration::from_millis(if scrolling { 150 } else { 1000 })).await;
         if app.get_webview_window(window.0.label()).is_none() {
             return Err("已关闭收录浏览器，原有内容未更改。".into());
+        }
+        if scroll_steps >= 180 || (scrolling && Instant::now() >= deadline) {
+            return Err("网页正文持续加载，未能滚动到文章末尾。原有内容未更改。".into());
         }
         if Instant::now() >= deadline {
             return Err("网页读取超时，未获取到可读取的正文".into());
@@ -112,6 +117,9 @@ pub async fn capture(
         let state = value["state"].as_str().unwrap_or("extracting");
         if state == "deleted" {
             return Ok(Capture::Deleted);
+        }
+        if state == "scrolling" {
+            scroll_steps += 1;
         }
         if matches!(state, "verification" | "waiting") {
             needs_return |= state == "verification";
@@ -147,6 +155,7 @@ pub async fn capture(
                 "loading" => "正在加载网页",
                 "verification" => "请完成网页中的登录或验证，随后自动提取",
                 "waiting" => "等待正文，如需登录请在此窗口完成",
+                "scrolling" => "正在滚动加载网页正文",
                 _ => "正在提取正文，完成后自动关闭",
             };
             let origin = window
@@ -188,7 +197,7 @@ pub async fn capture(
         } else {
             &page.html
         };
-        let fingerprint = format!("{}\n{}\n{}", page.url, page.title, content);
+        let fingerprint = format!("{}\n{}\n{}\n{}", page.url, page.title, page.incomplete, content);
         if fingerprint == previous {
             stable += 1;
         } else {

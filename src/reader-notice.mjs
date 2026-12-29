@@ -1,10 +1,10 @@
+import { readerNotice } from './image-archive.mjs';
+
 export function readerNoticePresentation(message, kind = 'warning', allowActions = false) {
   // Offline counts come from the current body and verified files, including
   // archives saved by older versions. Keep unrelated capture/AI diagnostics.
-  let text = String(message || '').trim();
-  if (allowActions && !text.includes('已保留原有正文和图片')) {
-    text = text.replace(/有\s*\d+\s*张图片无法保存(?:（[^）]*）)?(?:，正文中将显示替代文字)?。/g, '').trim();
-  }
+  const raw = String(message || '').trim();
+  const text = allowActions ? readerNotice(raw) : raw;
   const aiIssue = allowActions && /AI\s*(?:服务|模型)/i.test(text);
   return {
     text,

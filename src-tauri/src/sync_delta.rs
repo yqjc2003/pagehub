@@ -117,7 +117,7 @@ pub fn name(hash: &str) -> Option<String> {
 pub(crate) use crate::image_store::content_hash as hash;
 
 // Compare logical data, ignoring SQLite page layout and disposable search revisions.
-// Both inputs are sanitized snapshots, so device-local AI settings never participate.
+// Live connections also contain device-local AI settings.
 pub(super) fn fingerprint(db: &Connection) -> Result<String> {
     let mut digest = Context::new(&SHA256);
     for (table, order) in [
@@ -132,6 +132,11 @@ pub(super) fn fingerprint(db: &Connection) -> Result<String> {
         let n = stmt.column_count();
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
+            if table == "settings"
+                && crate::local_backup::AI_KEYS.contains(&row.get::<_, String>(0)?.as_str())
+            {
+                continue;
+            }
             for i in 0..n {
                 use rusqlite::types::ValueRef::*;
                 match row.get_ref(i)? {
@@ -293,6 +298,7 @@ pub fn outgoing(
     let cut = plan.cut.as_ref()?;
     let (after, base) = cut.previous?;
     if plan.resolution.is_some()
+        || plan.retry.is_some()
         || Some(base) != remote
         || cut.clock <= base
         || after < cut.baseline
@@ -569,6 +575,7 @@ pub(crate) mod tests {
                 local: 10,
                 remote: 20,
                 base: Some(5),
+                proof: None,
             },
         });
         assert!(!eligible(&plan, "pull", 10, 20));

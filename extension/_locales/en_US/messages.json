@@ -17,6 +17,8 @@
   "pickerUnsupported": { "message": "Choose an element in the main frame of an HTTP or HTTPS page." },
   "capturing": { "message": "Saving…" },
   "unsupported": { "message": "Only HTTP and HTTPS pages are supported." },
+  "xAccessDenied": { "message": "Cannot access this X page. Allow PageHub to access this site and try again." },
+  "siteAccessDenied": { "message": "Cannot access this page. Allow PageHub to access this site in your browser extension settings, then try again." },
   "readmeUnavailable": { "message": "Could not read README.md. Check that the file exists and is accessible." },
   "loading": { "message": "Wait for the page to load and try again." },
   "verification": { "message": "Sign in or complete verification, then return to the page and try again." },

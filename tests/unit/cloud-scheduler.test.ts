@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createCloudScheduler, createReplicaScheduler } from '../../src/cloud-scheduler.mjs';
+import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from '../../src/cloud-scheduler.mjs';
 
 describe('desktop cloud sync scheduling', () => {
   beforeEach(() => { vi.useFakeTimers(); });
@@ -63,6 +63,26 @@ describe('desktop cloud sync scheduling', () => {
     scheduler.retry();
     vi.advanceTimersByTime(60_000);
     expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  it('defers primary and replica timers while editing or authorizing, then resumes after cancellation/save', () => {
+    const run = vi.fn(); const replica = vi.fn();
+    const state = { syncing: false, restoring: false, libraryEditing: false, locationEditing: true, locationOperations: 0, authorizing: false };
+    const blocked = () => cloudSyncBlocked(state);
+    const primary = createCloudScheduler({ run, blocked, onPending: vi.fn() }); primary.configure(true);
+    const copies = createReplicaScheduler({ run: replica, blocked });
+    primary.changed(); copies.schedule(Date.now() + 5000);
+    vi.advanceTimersByTime(60_000);
+    expect(run).not.toHaveBeenCalled(); expect(replica).not.toHaveBeenCalled();
+    state.authorizing = true; state.locationEditing = false;
+    vi.advanceTimersByTime(20_000);
+    expect(run).not.toHaveBeenCalled(); expect(replica).not.toHaveBeenCalled();
+    state.locationOperations = 1; state.authorizing = false;
+    vi.advanceTimersByTime(10_000);
+    expect(run).not.toHaveBeenCalled(); expect(replica).not.toHaveBeenCalled();
+    state.locationOperations = 0;
+    vi.advanceTimersByTime(5000);
+    expect(run).toHaveBeenCalledTimes(1); expect(replica).toHaveBeenCalledTimes(1);
   });
 
   it('retains hourly checks and stops all triggers when disabled', () => {

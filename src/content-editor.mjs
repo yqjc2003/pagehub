@@ -6,9 +6,9 @@ const linkHint = '按 Enter 解析网页，也可以手动填写标题后保存�
 const contentHints = {
   website: '网站只保存链接和简介。',
   repo: '代码仓库会根据公开资料生成简介。',
-  github_repo: 'GitHub 项目会保存 README 和简介。',
-  profile: 'GitHub 主页会根据公开资料生成简介。',
-  video: '视频会保存简介和观看链接。',
+  github_repo: '代码仓库会保存可读取的 README 和简介。',
+  profile: '网站简介会根据 GitHub 公开资料生成。',
+  video: '视频会保存简介和观看链接，并尝试获取封面。',
 };
 
 function parsedTags(value) {
@@ -17,6 +17,17 @@ function parsedTags(value) {
 
 function snapshot(form) {
   return JSON.stringify([...new FormData(form)]);
+}
+
+// The editor groups sources that still need different capture and reader modes.
+export function bookmarkType(kind) {
+  if (kind === 'profile') return 'website';
+  if (kind === 'github_repo' || kind === 'project_readme') return 'repo';
+  return kind;
+}
+
+export function isLinkOnlyType(kind) {
+  return ['website', 'repo', 'profile', 'video'].includes(kind);
 }
 
 export async function saveEditorContent(invoke, mode, values, context, result) {
@@ -49,6 +60,8 @@ export async function saveEditorContent(invoke, mode, values, context, result) {
     if (clip && values.body === clip.text) content = { title: data.title, summary: data.summary, body: null };
   } else if (mode === 'article') {
     content.body = encodeBodySource(values.body, values.format, marker);
+  } else if (mode === 'link' && values.contentType && values.contentType !== bookmarkType(item.content_type)) {
+    content.content_type = values.contentType;
   }
   if (item) return invoke('edit_item', { item: { id: item.id, ...content, tags } });
   return invoke('create_note_article', { note: { ...content, tags } });
@@ -66,6 +79,8 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   const analyze = dialog.querySelector('#analyze');
   const hint = dialog.querySelector('#content-kind-hint');
   const webFormat = dialog.querySelector('#web-format-field');
+  const typeField = dialog.querySelector('#content-type-field');
+  const typeHint = dialog.querySelector('#content-type-hint');
   const source = dialog.querySelector('#clip-attribution');
   const sourceLink = source.querySelector('a');
   const quote = dialog.querySelector('#annotation-quote');
@@ -135,6 +150,18 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     input.focus({ preventScroll: true });
   }
 
+  function showTypeHint() {
+    const kind = link.contentType.value;
+    if (kind === 'repo') {
+      typeHint.textContent = '显示已保存的正文或仓库简介。切换类型不会重新获取 README。';
+      return;
+    }
+    typeHint.textContent = isLinkOnlyType(kind)
+      ? '显示简介和原网页链接，已保存的正文会保留。'
+      : '显示已保存的正文。切换类型不会重新获取网页。';
+  }
+  link.contentType.addEventListener('change', showTypeHint);
+
   function open(mode, { item = null, data = null, note = null, anchor = null, defaults = [] } = {}) {
     if (dialog.open || saving) return;
     context = { item, data, note, anchor };
@@ -146,6 +173,11 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     modes.hidden = !!item;
     collectionNote.open = false;
     link.url.disabled = collectionNote.hidden = dialog.querySelector('#link-fields').hidden = !!item;
+    typeField.hidden = link.contentType.disabled = mode !== 'link' || !item;
+    if (!typeField.hidden) {
+      link.contentType.value = bookmarkType(item.content_type);
+      showTypeHint();
+    }
     link.title.placeholder = item ? '标题' : '解析网页或手动填写标题';
     source.hidden = true;
     resetAnalysis();

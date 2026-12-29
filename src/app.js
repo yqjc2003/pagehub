@@ -1,15 +1,15 @@
-import { initContentEditor } from './content-editor.mjs';
+import { bookmarkType, initContentEditor, isLinkOnlyType } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
 import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
-import { createCloudScheduler, createReplicaScheduler } from './cloud-scheduler.mjs';
+import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from './cloud-scheduler.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { initImageArchive, repairReaderImage, retryOnOpen } from './image-archive.mjs';
+import { repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 
@@ -110,13 +110,30 @@ const providerOf = item => item.provider;
 const providerLabels = { baidu:'百度网盘', onedrive:'OneDrive', webdav:'WebDAV' };
 let oneDriveClientId = '';
 let oneDriveLogin = null;
+let baiduLogin = null;
+let locationOperations = 0;
+async function locationOperation(work) {
+  locationOperations++;
+  try { return await work(); } finally { locationOperations--; }
+}
+function cancelBaiduLogin() {
+  if (!baiduLogin) return;
+  baiduLogin = null;
+  baiduAuthorizationUrl = '';
+  locationOperation(() => invoke('baidu_cancel_authorization')).catch(() => {});
+}
 function cancelOneDriveLogin() {
   if (!oneDriveLogin) return;
   oneDriveLogin = null;
   invoke('onedrive_cancel').catch(() => {});
   setOneDriveBusy(false);
 }
-backupDialog.addEventListener('close', cancelOneDriveLogin);
+backupDialog.addEventListener('close', () => {
+  cancelOneDriveLogin();
+  cancelBaiduLogin();
+  editorOpen = false;
+  editing = null;
+});
 let provider = initialBackupProvider(savedBackupProvider, false);
 let editorOpen = false;
 const backupBody = backupDialog.querySelector('.backup-body');
@@ -139,6 +156,7 @@ function updateBackupProvider() {
 }
 function showBackupOverview(next = provider) {
   cancelOneDriveLogin();
+  cancelBaiduLogin();
   provider = next;
   editorOpen = false;
   editing = null;
@@ -150,6 +168,7 @@ function showBackupOverview(next = provider) {
 }
 function editLocation(item = null, selected = provider) {
   cancelOneDriveLogin();
+  cancelBaiduLogin();
   editing = item;
   const k = item ? providerOf(item) : selected;
   provider = k;
@@ -208,19 +227,29 @@ document.querySelectorAll('[data-backup-cancel]').forEach(button => {
 const syncResult = cloudEl('sync-result');
 const contentDialog = document.querySelector('#add-dialog');
 const editingLibrary = () => contentDialog.open || readerEditing || readerSaving;
+const syncBlocked = () => cloudSyncBlocked({
+  syncing: cloudSyncRunning, restoring: restoreRunning, libraryEditing: editingLibrary(),
+  locationEditing: backupDialog.open && editorOpen, locationOperations,
+  authorizing: !!oneDriveLogin || !!baiduLogin,
+});
 const scheduler = createCloudScheduler({
   run: () => runCloudSync(true),
-  blocked: () => cloudSyncRunning || restoreRunning || editingLibrary(),
+  blocked: syncBlocked,
   onPending: () => {
     if (!cloudSyncRunning && !cloudConflict) syncResult.textContent = '有待同步的修改。';
   },
 });
 const replicaScheduler = createReplicaScheduler({
   run: () => runReplicas(null),
-  blocked: () => cloudSyncRunning || restoreRunning || editingLibrary(),
+  blocked: syncBlocked,
 });
 async function runReplicas(target) {
-  if (!locations.length || cloudSyncRunning || restoreRunning) return;
+  if (!locations.length) return;
+  if (syncBlocked()) {
+    if (!target) replicaScheduler.schedule(Date.now() + 5000);
+    else syncResult.textContent = '正在编辑或同步，请完成当前操作后再备份。';
+    return;
+  }
   if (cloudConflict || editingLibrary()) {
     if (target) syncResult.textContent = cloudConflict ? '请先解决主库同步冲突。' : '请先保存或关闭编辑器。';
     return;
@@ -233,13 +262,14 @@ async function runReplicas(target) {
   cloudEl('cloud-progress-text').textContent = '';
   try {
     const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
+    updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
     if (report.pending) scheduler.retry();
     syncResult.textContent = report.messages.join('\n') || (report.pending ? '本地有修改，请先同步主库。' : '从库暂无待备份的修改。');
     if (report.messages.some(s => s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
     syncResult.textContent = libraryMessage.textContent = '从库备份失败：' + error;
-    if (!target) replicaScheduler.schedule(Date.now() + 300_000);
+    if (!target) replicaScheduler.schedule(/主库同步文件尚未通过校验|本机内容与主库上次确认的版本不一致/.test(String(error)) ? null : Date.now() + 300_000);
   } finally {
     cloudSyncRunning = false;
     cloudEl('cloud-progress-container').hidden = true;
@@ -259,6 +289,21 @@ async function updateMinimized() {
 }
 appWindow.onResized(updateMinimized);
 document.addEventListener('visibilitychange', updateMinimized);
+function locationDetail(item, index) {
+  const label = providerLabels[providerOf(item)];
+  return [item.dav?.url || (item.name === label ? '' : label),item.expired ? '授权已过期' : item.backupPaused ? '从库自动重试已暂停' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
+}
+function updateReplicaStatus(report) {
+  for (const state of report.replica_status || []) {
+    const index = locations.findIndex(item => item.id === state.id);
+    if (index < 1) continue;
+    const item = locations[index];
+    item.backupPaused = state.paused;
+    item.synced = state.synced;
+    const row = [...cloudEl('locations').children].find(el => el.dataset.locationId === item.id);
+    if (row) row.querySelector('small').textContent = locationDetail(item, index);
+  }
+}
 async function reloadLocations() {
   oneDriveClientId = await invoke('onedrive_client_id');
   const legacy = { selected: savedBackupProvider || '', mode: localStorage.getItem('backup-mode-baidu') || 'bidirectional' };
@@ -269,12 +314,15 @@ async function reloadLocations() {
 
   const list = cloudEl('locations');
   list.replaceChildren();
-  function action(row,label,fn) {
+  function action(row,label,fn,openOnly = false) {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = label;
     b.onclick = async () => {
-      if (cloudSyncRunning) { showBackupOverview(); syncResult.textContent = '正在同步，请稍后再操作。'; return; }
+      if ((cloudSyncRunning || restoreRunning) && !openOnly) {
+        const status = editorOpen ? cloudEl(provider === 'baidu' ? 'cloud-auth-status' : provider+'-status') : syncResult;
+        status.textContent = '正在同步，完成后可继续操作。'; return;
+      }
       try { await fn(); } catch (e) { showBackupOverview(); syncResult.textContent = String(e); }
     };
     row.append(b);
@@ -282,14 +330,14 @@ async function reloadLocations() {
   locations.forEach((item,index) => {
     const row = document.createElement('div');
     row.className = 'cloud-location';
+    row.dataset.locationId = item.id;
     const name = document.createElement('span');
     const role = document.createElement('b');
     role.textContent = index ? '从库' : '主库';
     row.append(role);
     name.textContent = item.name;
     const detail = document.createElement('small');
-    const label = providerLabels[providerOf(item)];
-    detail.textContent = [item.dav?.url || (item.name === label ? '' : label),item.expired ? '授权已过期' : item.enabled ? '自动同步已开启' : '自动同步已关闭',index ? '只写' : ({pull:'只读',push:'只写',bidirectional:'双向'})[item.mode]].filter(Boolean).join(' · ');
+    detail.textContent = locationDetail(item, index);
     name.append(detail);
     row.append(name);
     const change = async remove => {
@@ -312,7 +360,7 @@ async function reloadLocations() {
       });
       if (index || locations.length === 1) action(actions,'移除位置',()=>change(true));
       editLocation(item);
-    });
+    }, true);
     list.append(row);
   });
 
@@ -334,10 +382,10 @@ window.__TAURI__.event.listen('cloud-sync-progress', ({ payload }) => {
   }
 });
 async function runCloudSync(automatic = false, choice = null, startup = false, resolution = null) {
-  if (cloudSyncRunning || restoreRunning || !locations.length) return;
-  if (editingLibrary()) {
-    if (automatic) scheduler.changed();
-    syncResult.textContent = '正在编辑，请先保存或关闭编辑器。';
+  if (!locations.length) return;
+  if (syncBlocked()) {
+    if (automatic) scheduler.retry();
+    else syncResult.textContent = '正在编辑、授权或同步，请完成当前操作后再同步。';
     return;
   }
   scheduler.cancel();
@@ -370,6 +418,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     }
     if (report.synced != null) {
       primary.synced = report.synced;
+      updateReplicaStatus(report);
       replicaScheduler.schedule(report.next_replica_ms);
       // A restore may have notified the watcher before the command completed.
       if (observedClock === report.synced) scheduler.cancel();
@@ -388,7 +437,9 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     if (report.messages.some(s=>s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
     syncResult.textContent = libraryMessage.textContent = '同步失败：'+error;
+    replicaScheduler.schedule(null);
     cloudEl('cloud-recovery').hidden = !String(error).includes('云端数据库和时间文件不完整');
+    cloudEl('cloud-recover-local').hidden = locations[0]?.mode === 'pull';
     if (!cloudEl('cloud-recovery').hidden && !editorOpen) backupBody.scrollTop = 0;
   } finally {
     cloudSyncRunning = false;
@@ -405,31 +456,38 @@ for (const choice of ['cloud','local']) {
       runCloudSync(false, null, false, { ...cloudConflict, keep_local: keepLocal });
     }
   };
-  cloudEl('cloud-recover-'+choice).onclick = () => {
-    if (window.confirm(choice === 'cloud' ? '以云端为准还原本地并同步从库？' : '以本地为准修复主库并同步从库？')) runCloudSync(false,choice);
-  };
 }
+cloudEl('cloud-recheck').onclick = () => runCloudSync();
+cloudEl('cloud-recover-local').onclick = () => {
+  if (window.confirm('确认本机资料库完整，并用它重建云端主库及同步从库？云端尚未合并的修改不会自动恢复。')) runCloudSync(false, 'local');
+};
 function editData(k) {
   return {id: editing?.id ?? null,name:cloudEl(k+'-name').value.trim(),mode:cloudEl(k+'-mode').value,enabled:cloudEl(k+'-enabled').checked};
 }
-async function savedLocation() {
+async function savedLocation(message = '位置已保存。') {
   cloudEl('cloud-auth-step').hidden = true;
   await reloadLocations();
   chooseBackup(provider);
-  syncResult.textContent = '位置已保存。';
-  if (locations[0]?.enabled) await runCloudSync(true);
+  syncResult.textContent = message;
+  if (locations[0]?.enabled) { scheduler.retry(); syncResult.textContent += ' 稍后检查同步。'; }
 }
 async function saveLocation(k) {
   const submit = k === 'webdav' ? cloudEl('webdav-form').querySelector('[type=submit]') : cloudEl(k+'-save');
   if (submit.disabled) return;
+  if (k === 'baidu' && baiduLogin) { cloudEl('cloud-auth-status').textContent = '请完成授权，或取消后再保存设置。'; return; }
+  if (cloudSyncRunning || restoreRunning) {
+    cloudEl(k === 'baidu' ? 'cloud-auth-status' : k+'-status').textContent = '正在同步，完成后可保存设置。'; return;
+  }
   submit.disabled = true;
   const dav = k === 'webdav' ? {url:cloudEl('webdav-url').value,username:cloudEl('webdav-username').value,password:cloudEl('webdav-password').value,allow_invalid_cert:cloudEl('webdav-insecure').checked} : null;
   const status = cloudEl(k === 'baidu' ? 'cloud-auth-status' : k+'-status');
   status.textContent = dav ? '正在测试连接…' : '正在保存…';
   try {
-    await invoke('cloud_save',{edit:editData(k),dav});
-    status.textContent = '';
-    await savedLocation();
+    await locationOperation(async () => {
+      await invoke('cloud_save',{edit:editData(k),dav});
+      status.textContent = '';
+      await savedLocation();
+    });
   } catch (error) { status.textContent = '保存失败：'+error; status.scrollIntoView({block:'nearest'}); }
   finally { submit.disabled = false; }
 }
@@ -440,15 +498,18 @@ function setOneDriveBusy(busy) {
 async function authorizeOneDrive() {
   if (oneDriveLogin || !cloudEl('onedrive-form').reportValidity()) return;
   const status = cloudEl('onedrive-status');
+  if (cloudSyncRunning || restoreRunning) { status.textContent = '正在同步，完成后可重新授权。'; return; }
   const login = oneDriveLogin = {};
   setOneDriveBusy(true);
   status.textContent = '请在系统浏览器中登录 Microsoft 账号，完成后返回 PageHub。';
   try {
-    await invoke('onedrive_authorize', {edit:editData('onedrive'),clientId:cloudEl('onedrive-client').value.trim()});
-    if (oneDriveLogin !== login) return;
-    oneDriveLogin = null;
-    setOneDriveBusy(false);
-    await savedLocation();
+    await locationOperation(async () => {
+      await invoke('onedrive_authorize', {edit:editData('onedrive'),clientId:cloudEl('onedrive-client').value.trim()});
+      if (oneDriveLogin !== login) return;
+      oneDriveLogin = null;
+      setOneDriveBusy(false);
+      await savedLocation('OneDrive 授权成功，位置已保存。');
+    });
   } catch (error) {
     if (oneDriveLogin === login) {
       oneDriveLogin = null;
@@ -466,8 +527,10 @@ cloudEl('onedrive-form').onsubmit = event => {
 };
 cloudEl('onedrive-authorize').onclick = authorizeOneDrive;
 window.__TAURI__.event.listen('baidu-authorization-result',async ({payload}) => {
+  if (!baiduLogin) return; // A cancelled or superseded editor cannot apply a late UI callback.
   if (payload !== 'ok') { cloudEl('cloud-auth-status').textContent = '授权失败：'+payload; return; }
-  try { await savedLocation(); } catch (error) { syncResult.textContent = String(error); }
+  baiduLogin = null;
+  try { await locationOperation(() => savedLocation('百度网盘授权成功，位置已保存。')); } catch (error) { syncResult.textContent = String(error); }
 });
 cloudEl('cloud-authorize').onclick = () => {
   if (editing && cloudAuthForm.reportValidity()) authorizeBaidu();
@@ -481,15 +544,20 @@ async function authorizeBaidu() {
   const status = document.querySelector('#cloud-auth-status');
   const button = cloudEl('cloud-authorize');
   if (button.disabled) return;
+  if (cloudSyncRunning || restoreRunning) { status.textContent = '正在同步，完成后可重新授权。'; return; }
+  const login = baiduLogin = {};
   button.disabled = true;
   status.textContent = '正在请求授权…';
   try {
-    const result = await invoke('baidu_begin_authorization',{edit:editData('baidu')});
-    baiduAuthorizationUrl = result.authorization_url;
-    document.querySelector('#cloud-auth-step').hidden = false;
-    status.textContent = '请在打开的窗口中完成百度授权。';
-    status.scrollIntoView({block:'nearest'});
-  } catch (error) { status.textContent = String(error); }
+    await locationOperation(async () => {
+      const result = await invoke('baidu_begin_authorization',{edit:editData('baidu')});
+      if (baiduLogin !== login) return; // Existing login cookies may complete OAuth before begin returns.
+      baiduAuthorizationUrl = result.authorization_url;
+      document.querySelector('#cloud-auth-step').hidden = false;
+      status.textContent = '请在打开的窗口中完成百度授权。';
+      status.scrollIntoView({block:'nearest'});
+    });
+  } catch (error) { if (baiduLogin === login) { baiduLogin = null; status.textContent = String(error); } }
   finally { button.disabled = false; }
 }
 document.querySelector('#cloud-auth-external').addEventListener('click', async () => {
@@ -498,7 +566,14 @@ document.querySelector('#cloud-auth-external').addEventListener('click', async (
 });
 document.querySelector('#cloud-auth-finish').addEventListener('click', async () => {
   const status = document.querySelector('#cloud-auth-status');
-  try { await invoke('baidu_finish_authorization', { callbackUrl: document.querySelector('#cloud-callback').value }); document.querySelector('#cloud-callback').value = ''; await savedLocation(); }
+  if (!baiduLogin || cloudSyncRunning || restoreRunning) return;
+  try { await locationOperation(async () => {
+    await invoke('baidu_finish_authorization', { callbackUrl: document.querySelector('#cloud-callback').value });
+    baiduLogin = null;
+    document.querySelector('#cloud-callback').value = '';
+    await invoke('baidu_cancel_authorization');
+    await savedLocation('百度网盘授权成功，位置已保存。');
+  }); }
   catch (error) { status.textContent = String(error); }
 });
 const aboutDialog = document.querySelector('#about-dialog');
@@ -1375,8 +1450,8 @@ function renderItems() {
     title.title = item.title;
     title.addEventListener('click', () => openReader(item));
     const url = document.createElement('small'); url.className = 'item-source';
-    const type = ['profile', 'github_repo', 'project_readme'].includes(item.content_type) ? 'repo' : item.content_type;
-    const icons = { article: ['文章链接', 'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6'], website: ['网站链接', 'M4 5h16v14H4z M4 9h16 M7 7h.1'], video: ['视频链接', 'M3 5h18v14H3z M10 9l5 3-5 3z'], repo: ['代码库', 'M5 3h13v18H5z M8 3v18 M11 8l-2 2 2 2 M14 8l2 2-2 2'], note: ['笔记文章', 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'] };
+    const type = bookmarkType(item.content_type);
+    const icons = { article: ['文章链接', 'M6 3h8l4 4v14H6z M14 3v5h4 M9 12h6 M9 16h6'], website: ['网站链接', 'M4 5h16v14H4z M4 9h16 M7 7h.1'], video: ['视频链接', 'M3 5h18v14H3z M10 9l5 3-5 3z'], repo: ['代码仓库', 'M5 3h13v18H5z M8 3v18 M11 8l-2 2 2 2 M14 8l2 2-2 2'], note: ['笔记文章', 'M5 4h14v16H5z M8 8h8 M8 12h8 M8 16h5'] };
     const [label, path] = icons[type] || icons.article;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('role', 'img'); icon.setAttribute('aria-label', label); icon.classList.add('item-kind-icon');
@@ -1497,22 +1572,12 @@ document.querySelector('#reader-notice-ai').addEventListener('click', () => docu
 document.querySelector('#reader-notice-edit').addEventListener('click', () => { if (currentItem) openTagEditor(currentItem); });
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
-const watchReaderImages = initImageArchive(invoke, async id => {
-  const version = readerVersion;
-  try {
-    const updated = await invoke('get_reader_item', { id });
-    if (version !== readerVersion || currentItem?.id !== id || currentReaderData?.body !== updated.body) return;
-    if (readerEditing) { currentReaderData.images = updated.images; return; }
-    saveReaderPosition();
-    await showReaderContent(updated, currentItem, ++readerVersion);
-  } catch (error) {
-    if (currentItem?.id === id) setReaderStatus(error);
-  }
-});
 let readerImageObserver;
 function renderReaderImages(html, itemId, version, retryMissing) {
   readerImageObserver?.disconnect();
-  const { ready, markLoaded } = watchReaderImages(itemId);
+  const ready = retryMissing
+    ? invoke('scan_image_archive', { id: itemId }).then(rows => rows[0]?.pending_hashes).catch(() => null)
+    : Promise.resolve(null);
   const data = currentReaderData;
   const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
@@ -1524,38 +1589,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
   const images = template.content.querySelectorAll('img[src^="pagehub-image:"]');
   const groups = new Map();
   const pending = new Map();
-  const placeholders = new WeakMap();
-  function placeholder(image, busy, error = '') {
-    let button = placeholders.get(image);
-    if (!button) {
-      button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'reader-image-retry';
-      // Keep placeholder labels out of text offsets used by saved annotations.
-      button.append(document.querySelector('#image-retry-icon').content.firstElementChild.cloneNode(true));
-      if (image.parentElement.matches('p, figure, div') && image.parentElement.childElementCount === 1 && !image.parentElement.textContent.trim()) {
-        button.classList.add('standalone');
-      }
-      button.addEventListener('click', event => {
-        // An image inside a link must retry here instead of opening the link.
-        event.preventDefault();
-        event.stopPropagation();
-        repair(image.dataset.imageKey);
-      });
-      image.before(button);
-      placeholders.set(image, button);
-    }
-    image.hidden = true;
-    button.disabled = busy;
-    const alt = image.alt === '文章图片' ? '' : image.alt;
-    const action = busy ? '正在加载' : '点击加载';
-    button.dataset.label = alt ? `${alt} · ${action}` : `${action}图片`;
-    button.setAttribute('aria-label', alt ? `${action}图片，${alt}` : `${action}图片`);
-    button.title = [alt, error].filter(Boolean).join(' · ');
-  }
   function observe(image, hash) {
-    placeholders.get(image)?.remove();
-    placeholders.delete(image);
     image.dataset.assetHash = hash;
     image.hidden = false;
     image.classList.add('reader-image-placeholder');
@@ -1563,21 +1597,13 @@ function renderReaderImages(html, itemId, version, retryMissing) {
   }
   async function repair(key) {
     const group = groups.get(key);
-    if (!isCurrent() || group.busy || group.saved) return;
-    group.busy = true;
-    for (const image of group.images) placeholder(image, true);
-    try {
-      const ref = await repairReaderImage(invoke, itemId, key);
-      if (!isCurrent()) return;
-      if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
-      group.saved = true;
-      markLoaded(key);
-      for (const image of group.images) observe(image, ref.hash);
-    } catch (error) {
-      if (isCurrent()) for (const image of group.images) placeholder(image, false, String(error));
-    } finally {
-      group.busy = false;
-    }
+    if (!isCurrent() || group.attempted) return;
+    group.attempted = true;
+    const ref = await repairReaderImage(invoke, itemId, key);
+    if (!isCurrent()) return;
+    data.images ??= [];
+    if (!data.images.some(i => i.source === ref.source)) data.images.push(ref);
+    for (const image of group.images) observe(image, ref.hash);
   }
   async function load(image) {
     if (!image.isConnected || !isCurrent()) return;
@@ -1587,13 +1613,12 @@ function renderReaderImages(html, itemId, version, retryMissing) {
       const src = await pending.get(hash);
       if (image.isConnected && isCurrent()) {
         image.src = src;
-        markLoaded(image.dataset.imageKey);
         image.classList.remove('reader-image-placeholder');
       }
-    } catch (error) {
+    } catch {
       if (!image.isConnected || !isCurrent()) return;
-      groups.get(image.dataset.imageKey).saved = false;
-      placeholder(image, false, String(error));
+      image.hidden = true;
+      if (retryMissing && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
     } finally {
       pending.delete(hash);
     }
@@ -1616,8 +1641,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     image.hidden = true;
     image.addEventListener('error', () => {
       if (!image.isConnected || !isCurrent()) return;
-      groups.get(key).saved = false;
-      placeholder(image, false, '无法显示图片');
+      image.hidden = true;
     });
   }
   readerBody.replaceChildren(template.content);
@@ -1627,12 +1651,11 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     for (const [key, group] of groups) {
       if (key.startsWith('missing-') || missing?.[key]) {
         keys.push(key);
-        for (const image of group.images) placeholder(image, false);
       } else {
         for (const image of group.images) observe(image, key);
       }
     }
-    if (retryMissing) return retryOnOpen(keys.slice(0, 128), () => isCurrent() && !readerEditing, repair);
+    if (retryMissing) return retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
   });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
@@ -1689,6 +1712,8 @@ const refreshReaderContent = document.querySelector('#refresh-reader-content');
 const readerTitle = document.querySelector('#reader-title');
 const readerUrl = document.querySelector('#reader-url');
 const openReaderLink = document.querySelector('#open-reader-link');
+const videoCover = document.querySelector('#video-cover');
+const coverImage = document.querySelector('#video-cover-image');
 const readerSummary = document.querySelector('#reader-summary');
 const readerSummaryText = document.querySelector('#reader-summary-text');
 const annotationMenu = document.querySelector('#annotation-context-menu');
@@ -1956,13 +1981,13 @@ document.querySelectorAll('[data-reader-theme]').forEach((button) => button.addE
 document.querySelectorAll('[data-reader-color]').forEach((button) => button.addEventListener('click', () => { color.value = button.dataset.readerColor; applyReaderSettings(); }));
 applyReaderSettings();
 function isLinkOnly(item) {
-  return !!item?.url && ['website', 'repo', 'profile', 'video'].includes(item.content_type);
+  return !!item?.url && isLinkOnlyType(item.content_type);
 }
 function showReaderKind(item) {
   const linkOnly = isLinkOnly(item);
   const kind = document.querySelector('#reader-kind');
   kind.hidden = !linkOnly || item.content_type === 'video';
-  kind.textContent = ({video:'视频',website:'网站',repo:'代码仓库',profile:'主页'})[item.content_type] || '链接';
+  kind.textContent = ({video:'视频',website:'网站',repo:'代码仓库'})[bookmarkType(item.content_type)] || '链接';
   document.querySelector('#reader-link-actions').hidden = !linkOnly;
   openReaderLink.textContent = item.content_type === 'video' ? '打开视频 ↗' : '打开原网页 ↗';
   page.classList.toggle('clip-page', !!item.inspiration);
@@ -2004,7 +2029,6 @@ async function openReader(item, annotation = null) {
   restoringPosition = false;
   const version = ++readerVersion;
   currentItem = item;
-  watchReaderImages(null);
   showReaderItemActions(item);
   resolvedAnnotations = [];
   currentReaderData = null;
@@ -2031,7 +2055,7 @@ async function openReader(item, annotation = null) {
   if (item.url) readerUrl.href = item.url;
   else readerUrl.removeAttribute('href');
   showReaderKind(item);
-  document.querySelector('#video-cover').hidden = true;
+  videoCover.hidden = true;
   document.querySelector('#reader-empty p').textContent = !item.url ? '暂无正文，可通过“编辑文章”填写文章内容。' : '暂无保存的正文，请通过标题下的链接访问原网页。';
   retryReaderContent.hidden = !item.url;
   readerBody.textContent = '正在读取正文……';
@@ -2053,6 +2077,28 @@ async function openReader(item, annotation = null) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
+async function loadVideoCover(data, version, retryMissing) {
+  const current = () => version === readerVersion && data === currentReaderData && !videoCover.hidden;
+  const display = async (image) => {
+    const src = await invoke('load_reader_image', { id: data.id, hash: image.hash });
+    if (!current()) return;
+    coverImage.src = src;
+    await coverImage.decode();
+    if (current()) coverImage.hidden = false;
+  };
+  const cached = data.images?.[0];
+  if (cached) {
+    try { return await display(cached); } catch { /* 缓存缺失或无法解码 */ }
+  }
+  if (!retryMissing || !current()) return;
+  try {
+    const image = await invoke('repair_video_cover', { id: data.id, failedHash: cached?.hash ?? null });
+    if (!current()) return;
+    data.images = [image];
+    await display(image);
+  } catch { /* 保留本地占位图，仍可打开原视频 */ }
+}
+
 async function refreshPendingCapture(item, version) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
@@ -2066,7 +2112,6 @@ async function refreshPendingCapture(item, version) {
 }
 
 async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
-  watchReaderImages(null);
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -2080,8 +2125,11 @@ async function showReaderContent(result, item, version, annotation = null, retry
   readerTitle.hidden = !!item.inspiration;
   item.summary = result.summary;
   showReaderKind(item);
-  setReaderStatus(isLinkOnly(item) ? '' : result.source_note || '', 'warning', true);
+  setReaderStatus(isLinkOnly(item) ? '' : result.source_note, 'warning', true);
   showReaderFetchStatus(item);
+  videoCover.hidden = item.content_type !== 'video' || !isLinkOnly(item);
+  coverImage.hidden = true;
+  coverImage.removeAttribute('src');
   if (result.capture_pending) {
     setReaderStatus('网页已保存，正在后台整理正文和简介…', 'info');
     readerEmpty.hidden = true;
@@ -2089,19 +2137,9 @@ async function showReaderContent(result, item, version, annotation = null, retry
     await refreshNotes(item.id);
     return;
   }
+  if (!videoCover.hidden) void loadVideoCover(result, version, retryMissing);
   if (isLinkOnly(item)) {
     readerEmpty.hidden = true;
-    const cover = document.querySelector('#video-cover');
-    const coverImage = document.querySelector('#video-cover-image');
-    const fallback = document.querySelector('#video-cover-fallback');
-    cover.hidden = item.content_type !== 'video'; coverImage.hidden = true; fallback.hidden = false; coverImage.removeAttribute('src');
-    if (!cover.hidden && result.images?.length) {
-      try {
-        const data = await invoke('load_reader_image', { id: item.id, hash: result.images[0].hash });
-        if (version !== readerVersion) return;
-        coverImage.src = data; coverImage.hidden = false; fallback.hidden = true;
-      } catch { /* 使用兜底封面 */ }
-    }
     await refreshNotes(item.id);
     if (version === readerVersion && annotation) jumpToAnnotation(annotation);
     return;
@@ -2144,7 +2182,7 @@ async function retrieveReaderContent(force) {
   const item = currentItem;
   if (readerFetches.get(item.id)?.loading) return;
   const linkOnly = isLinkOnly(item);
-  if (force && !window.confirm(linkOnly ? '重新读取网页并更新简介。继续吗？' : '重新获取会重新判断网页类型，并更新正文和简介。继续吗？')) return;
+  if (force && !window.confirm('重新获取会重新判断网页类型，并更新正文和简介。继续吗？')) return;
   readerFetches.set(item.id, { loading: true });
   updateItemFetchSpinner(item.id);
   showReaderFetchStatus(item);
@@ -2226,7 +2264,6 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
-  watchReaderImages(null);
   readerVersion++;
   readerReady = false;
   restoringPosition = false;
@@ -2310,6 +2347,7 @@ readerUrl.addEventListener('click', async (event) => {
   try { await invoke('open_original', { url: currentItem.url }); }
   catch (error) { setReaderStatus(error); }
 });
+videoCover.addEventListener('click', () => openReaderLink.click());
 openReaderLink.addEventListener('click', async () => {
   try { await invoke('open_original', { url: currentItem.url }); }
   catch (error) { setReaderStatus(error); }

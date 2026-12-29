@@ -42,8 +42,20 @@
     if (blocked) return { state: 'verification' };
     if (xStatus && !xPost) return { state: 'waiting' };
     if (!wechatArticle && /该内容已被发布者删除|此内容因违规无法查看|该内容无法查看|此内容已被删除|链接已过期/.test(text) && text.length < 1000) return { error: text.slice(0, 160) };
-    const metadata = [...document.querySelectorAll('meta[property="og:type"], meta[property="og:description"], meta[name="description"], meta[name="twitter:description"], script[type="application/ld+json"]')]
-      .map(el => el.outerHTML).filter(value => value.length < 24_000).slice(0, 16).join('');
+    // The player and head can both be outside the captured description.
+    const metadata = [...document.querySelectorAll([
+      'meta[property="og:type"]', 'meta[property="og:description"]', 'meta[name="description"]',
+      'meta[name="twitter:description"]', 'meta[property="og:image"]', 'meta[property="og:image:url"]',
+      'meta[property="og:image:secure_url"]', 'meta[name="twitter:image"]', 'meta[property="twitter:image"]',
+      'meta[name="twitter:image:src"]', 'meta[itemprop="thumbnailUrl"]', 'link[itemprop="thumbnailUrl"]',
+      'link[rel="image_src"]', 'script[type="application/ld+json"]', 'video[poster]',
+    ].join(','))].map(el => {
+      if (el.tagName !== 'VIDEO') return el.outerHTML;
+      const poster = document.createElement('meta');
+      poster.setAttribute('itemprop', 'thumbnailUrl');
+      poster.content = el.poster;
+      return poster.outerHTML;
+    }).filter(value => value.length < 24_000).slice(0, 16).join('');
     if (!title) return { state: 'waiting' };
     const clone = root.cloneNode(true);
     // A responsive image may have only a placeholder in src; currentSrc is

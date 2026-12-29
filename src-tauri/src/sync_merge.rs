@@ -5,7 +5,7 @@ use crate::{
     sync_delta::{self, Change, Cut, Operation},
     sync_journal::TRACKED,
 };
-use rusqlite::{params, Connection, OpenFlags, Rows, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Rows, TransactionBehavior};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeSet,
@@ -59,8 +59,15 @@ pub fn remember(dir: &Path, db: &Connection, cut: &Cut, time: i64) -> Result<(),
     let Some((seq, _)) = current.previous else {
         return Ok(());
     };
-    if ancestor(dir, &current).is_some() || crate::collection_clock(db)? != time {
+    if crate::collection_clock(db)? != time {
         return Ok(());
+    }
+    if let Some(path) = ancestor(dir, &current) {
+        if origin_state(&path)
+            .is_some_and(|state| sync_delta::fingerprint(db).is_ok_and(|live| live == state))
+        {
+            return Ok(());
+        }
     }
     let work = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
     let tmp = work.path().join(CACHE);
@@ -79,6 +86,13 @@ pub fn remember(dir: &Path, db: &Connection, cut: &Cut, time: i64) -> Result<(),
         .map_err(|e| e.to_string())?;
     }
     std::fs::rename(tmp, dir.join(CACHE)).map_err(|e| e.to_string())
+}
+
+pub fn origin_state(path: &Path) -> Option<String> {
+    readonly(path)
+        .ok()?
+        .query_row("SELECT state FROM merge_origin", [], |r| r.get(0))
+        .ok()
 }
 
 fn tags(base: &Value, local: &Value, remote: &Value) -> Option<Value> {
@@ -238,6 +252,54 @@ fn changes(
     Ok(result)
 }
 
+// The common cursor still denotes the last confirmed publication. Until a
+// publish succeeds, compare subsequent edits against the remote input we
+// already absorbed, not against that older cursor.
+pub fn resume(
+    dir: &Path,
+    db: &Connection,
+    location: &str,
+    plan: &mut SyncPlan,
+) -> Result<(), String> {
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM journal.sqlite_master WHERE name='pending_merge')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        return Ok(());
+    }
+    let row=db.query_row("SELECT remote_ms,merged_ms,state,file_id,merged_state FROM journal.pending_merge WHERE location=?1",[location],
+        |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?))).optional().map_err(|e|e.to_string())?;
+    if let Some((remote, merged, state, id, merged_state)) = row {
+        let uuid = uuid::Uuid::parse_str(&id).map_err(|_| "待发布合并记录损坏")?;
+        let path = dir.join(format!("sync-pending-{uuid}.db"));
+        if crate::collection_clock(db)? < merged || !path.is_file() {
+            return Err("待发布合并与本机版本不匹配，已停止同步".into());
+        }
+        plan.base = Some(remote);
+        plan.base_state = Some(state);
+        plan.retry = Some(path.clone());
+        plan.retry_result = Some((merged, merged_state));
+        plan.ancestor = Some(path);
+    }
+    Ok(())
+}
+
+pub fn finish(db: &Connection, location: &str, path: &Path) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("待发布快照路径无效")?;
+    let removed=db.execute("DELETE FROM journal.pending_merge WHERE location=?1 AND 'sync-pending-'||file_id||'.db'=?2",params![location,name]).map_err(|e|e.to_string())?;
+    if removed == 1 {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
 fn commit(
     target: &mut Connection,
     observer: &Connection,
@@ -245,6 +307,7 @@ fn commit(
     local: i64,
     remote: i64,
     edits: &[Change],
+    pending: (&str, &str, &str),
 ) -> Result<i64, String> {
     let tx = target
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -292,6 +355,27 @@ fn commit(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
+    // Persist this pointer in the attached local journal in the very same
+    // transaction as the rows and clock. It must never enter cloud snapshots.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS journal.pending_merge(
+        location TEXT PRIMARY KEY, remote_ms INTEGER NOT NULL, merged_ms INTEGER NOT NULL,
+        state TEXT NOT NULL, file_id TEXT NOT NULL, merged_state TEXT NOT NULL)",
+    )
+    .map_err(|e| e.to_string())?;
+    let result_state = sync_delta::fingerprint(&tx).map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO journal.pending_merge VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            pending.0,
+            remote,
+            merged,
+            pending.1,
+            pending.2,
+            result_state
+        ],
+    )
+    .map_err(|e| e.to_string())?;
     // The IMMEDIATE transaction already excludes other writers.
     sync_decision::check_idle()?;
     tx.commit().map_err(|e| e.to_string())?;
@@ -309,20 +393,25 @@ fn run(
     let versions = plan.conflict.ok_or("缺少冲突版本")?;
     sync_decision::check_restore(observer, version)?;
     let base_path = plan.ancestor.as_deref().ok_or("缺少共同快照")?;
-    if plan
-        .cut
-        .as_ref()
-        .and_then(|cut| ancestor(dir, cut))
-        .as_deref()
-        != Some(base_path)
+    if plan.retry.as_deref() != Some(base_path)
+        && plan
+            .cut
+            .as_ref()
+            .and_then(|cut| ancestor(dir, cut))
+            .as_deref()
+            != Some(base_path)
     {
         return Err("共同版本已变化".into());
     }
     let base = readonly(base_path)?;
-    let digest: String = base
-        .query_row("SELECT state FROM merge_origin", [], |r| r.get(0))
-        .map_err(|e| e.to_string())?;
+    let digest: String = if plan.retry.is_some() {
+        plan.base_state.clone().ok_or("缺少已合并版本摘要")?
+    } else {
+        base.query_row("SELECT state FROM merge_origin", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+    };
     if Some(crate::local_backup::snapshot_time(base_path)?) != versions.base
+        || plan.base_state.as_ref().is_some_and(|s| *s != digest)
         || sync_delta::fingerprint(&base).map_err(|e| e.to_string())? != digest
     {
         return Err("共同快照校验失败".into());
@@ -364,14 +453,30 @@ fn run(
         backups.join(format!("pre-merge-{}.sqlite3", uuid::Uuid::new_v4())),
     )
     .map_err(|e| e.to_string())?;
-    let time = commit(
+    let cut = plan.cut.as_ref().ok_or("缺少本机变更记录")?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let next = dir.join(format!("sync-pending-{id}.db"));
+    let staged = work.path().join("remote.db");
+    crate::local_backup::snapshot(&remote, &staged)?;
+    let state = crate::sync_pair::file_state(&staged)?;
+    std::fs::rename(staged, &next).map_err(|e| e.to_string())?;
+    let result = commit(
         target,
         observer,
         version,
         versions.local,
         versions.remote,
         &edits,
-    )?;
+        (&cut.location, &state, &id),
+    );
+    if result.is_err() {
+        let _ = std::fs::remove_file(&next);
+    }
+    let time = result?;
+    drop(base);
+    if let Some(old) = &plan.retry {
+        let _ = std::fs::remove_file(old);
+    }
     Ok((time, edits.len()))
 }
 
@@ -393,6 +498,8 @@ pub fn merge(
     };
     match run(dir, plan, observer, version, &mut target, path) {
         Ok((clock, count)) => {
+            let location = plan.cut.as_ref().unwrap().location.clone();
+            resume(dir, observer, &location, plan)?;
             plan.merged = Some((clock, hash));
             let remote = plan.conflict.take().map(|versions| versions.remote);
             Ok((format!("已自动合并，应用了 {count} 条云端改动"), remote))
@@ -477,6 +584,118 @@ mod tests {
             .unwrap();
             plan
         }
+    }
+
+    #[test]
+    fn lost_publication_response_is_acknowledged_only_for_matching_content() {
+        let pair = Pair::new();
+        pair.local
+            .execute_batch("UPDATE items SET liked=1")
+            .unwrap();
+        pair.remote
+            .execute_batch("UPDATE items SET title='remote'")
+            .unwrap();
+        let merged = pair.run().merged.unwrap().0;
+        let state = sync_delta::fingerprint(&pair.local).unwrap();
+        for edited in [false, true] {
+            if edited {
+                pair.local
+                    .execute_batch("UPDATE items SET title='newer local'")
+                    .unwrap();
+            }
+            let local = crate::collection_clock(&pair.local).unwrap();
+            let mut plan = SyncPlan::default();
+            resume(pair.dir.path(), &pair.local, "primary", &mut plan).unwrap();
+            plan.inspect(&pair.local, local, merged, state.clone())
+                .unwrap();
+            let expected = if edited {
+                SyncDecision::Upload
+            } else {
+                SyncDecision::Unchanged
+            };
+            assert_eq!(
+                plan.decision(local, Some(merged), "bidirectional", false)
+                    .unwrap(),
+                Some(expected)
+            );
+            assert!(plan.conflict.is_none());
+        }
+    }
+
+    #[test]
+    fn retry_after_restart_respects_remote_deletion_and_later_local_edits() {
+        let pair = Pair::new();
+        pair.local
+            .execute_batch("UPDATE items SET liked=1")
+            .unwrap();
+        pair.remote
+            .execute_batch("INSERT INTO items(title) VALUES('temporary')")
+            .unwrap();
+        let first = pair.run();
+        let old = first.retry.unwrap();
+        let root = pair.dir.path();
+        let db = open(root);
+        db.execute_batch("INSERT INTO items(title) VALUES('later local')")
+            .unwrap();
+        pair.remote
+            .execute_batch("DELETE FROM items WHERE title='temporary'")
+            .unwrap();
+        let mut retry = SyncPlan {
+            cut: Some(Cut::capture(&db, "primary", Some(pair.base)).unwrap()),
+            ..Default::default()
+        };
+        resume(root, &db, "primary", &mut retry).unwrap();
+        let local = crate::collection_clock(&db).unwrap();
+        let remote = crate::collection_clock(&pair.remote).unwrap();
+        retry
+            .inspect(
+                &db,
+                local,
+                remote,
+                sync_delta::fingerprint(&pair.remote).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            retry
+                .decision(local, Some(remote), "bidirectional", false)
+                .unwrap(),
+            Some(SyncDecision::Merge)
+        );
+        merge(
+            root,
+            &mut retry,
+            &db,
+            crate::database_version(&db).unwrap(),
+            open(root),
+            &root.join("other.db"),
+        )
+        .unwrap();
+        assert!(retry.merged.is_some(), "{:?}", retry.conflict_reason);
+        assert!(!old.exists());
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM items WHERE title='temporary'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM items WHERE liked=1 OR title='later local'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        let pending = retry.retry.unwrap();
+        finish(&db, "primary", &pending).unwrap();
+        assert!(!pending.exists());
+        let mut clean = SyncPlan::default();
+        resume(root, &db, "primary", &mut clean).unwrap();
+        assert!(clean.retry.is_none());
     }
 
     #[test]

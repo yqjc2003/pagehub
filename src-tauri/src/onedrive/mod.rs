@@ -1,11 +1,11 @@
 pub mod auth;
 mod cleanup;
+pub(crate) mod retention;
 use crate::{
     image_store::{self, ImageRef},
     sync_decision::{self, SyncDecision, SyncPlan, LOCAL_CHANGED},
 };
 use axum::body::Bytes;
-use futures_util::{stream, TryStreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,6 +15,7 @@ use tauri::Emitter;
 const DRIVE: &str = "https://graph.microsoft.com/v1.0/me/drive";
 const DB: &str = "pagehub.db";
 const CLOCK: &str = "pagehub.sync.json";
+const WRITER: &str = "pagehub.writer.lock";
 const MAX_DB: usize = 512 * 1024 * 1024;
 const CHUNK: usize = 5 * 1024 * 1024; // 16 x 320 KiB
                                       // Keep ordinary archive creation to one request. Larger transfers use resumable uploads.
@@ -72,7 +73,7 @@ struct Drive {
     base: String,
     root: String,
 }
-#[derive(Deserialize, PartialEq, Debug)]
+#[derive(Clone, Deserialize, PartialEq, Debug)]
 struct Item {
     id: String,
     #[serde(rename = "eTag")]
@@ -154,6 +155,59 @@ impl Drive {
         }
         Ok(())
     }
+    async fn unlock(&self, owner: &Item) -> Result<(), String> {
+        checked(
+            self.client
+                .delete(format!("{}:/{WRITER}", self.item(&self.root)))
+                .bearer_auth(&self.token)
+                .header("If-Match", &owner.tag)
+                .send()
+                .await
+                .map_err(network)?,
+        )?;
+        Ok(())
+    }
+
+    // An upload session's original If-Match is not a lock on its last chunk.
+    // Serialize the final publication and check both versions inside the lease.
+    async fn publish<T>(
+        &self,
+        db: Option<&Item>,
+        record: Option<&Item>,
+        work: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        use crate::sync_writer::{self, BUSY};
+        if let Some(old) = self.metadata(WRITER).await? {
+            if !sync_writer::expired(&self.download(&old, 128).await?) {
+                return Err(BUSY.into());
+            }
+            self.unlock(&old).await?;
+        }
+        let ticket = sync_writer::ticket();
+        let response = self
+            .create_archive(WRITER, Bytes::from(ticket.clone()))
+            .await?;
+        if response.status() == StatusCode::CONFLICT {
+            return Err(BUSY.into());
+        }
+        let receipt: Item = checked(response)?.json().await.map_err(|_| CHANGED)?;
+        let owner = self.metadata(WRITER).await?.ok_or(CHANGED)?;
+        if owner.id != receipt.id || self.download(&owner, 128).await? != ticket.as_bytes() {
+            return Err(BUSY.into());
+        }
+        let result = tokio::time::timeout(sync_writer::WINDOW, async {
+            self.check(DB, db).await?;
+            self.check(CLOCK, record).await?;
+            let value = work.await?;
+            self.check(WRITER, Some(&owner)).await?;
+            Ok(value)
+        })
+        .await
+        .map_err(|_| "OneDrive 发布超时，请稍后重试")?;
+        let _ = self.unlock(&owner).await;
+        result
+    }
+
     async fn upload(&self, name: &str, bytes: Bytes, old: Option<&Item>) -> Result<Item, String> {
         self.check(name, old).await?;
         let total = bytes.len();
@@ -164,6 +218,9 @@ impl Drive {
             .map_err(|_| "OneDrive 未确认上传完成")?;
         if file.size != total || file.tag.is_empty() || file.id.is_empty() {
             return Err("OneDrive 上传大小或版本异常".into());
+        }
+        if name == DB || name == CLOCK {
+            self.check(name, Some(&file)).await?;
         }
         Ok(file)
     }
@@ -189,7 +246,7 @@ impl Drive {
             post = post.header("If-Match", &file.tag);
         }
         let r = post
-            .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior,"name":name}}))
+            .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior,"name":name.rsplit('/').next().unwrap()}}))
             .send()
             .await
             .map_err(network)?;
@@ -208,7 +265,7 @@ impl Drive {
             let end = (offset + CHUNK).min(total);
             // For creates the server enforces conflictBehavior=fail at commit.
             // Only replacements have an existing version to re-check here.
-            if end == total && old.is_some() && (offset > 0 || name == CLOCK) {
+            if end == total && old.is_some() {
                 self.check(name, old).await?;
             }
             let r = self
@@ -378,43 +435,88 @@ impl Drive {
         }
         Ok((folder, files))
     }
-    async fn upload_images(&self, dir: &Path, images: Vec<ImageRef>) -> Result<(), String> {
+    async fn verified_image(
+        &self,
+        dir: Option<&Path>,
+        image: &ImageRef,
+    ) -> Result<Vec<u8>, String> {
+        let path = format!("assets/{}", image.hash);
+        let old = self.metadata(&path).await?;
+        let reason = match &old {
+            Some(file) if file.size == image.size => {
+                let bytes = self.download(file, image.size).await?;
+                self.check(&path, Some(file)).await?;
+                match image.verify(&bytes) {
+                    Ok(()) => return Ok(bytes),
+                    Err(error) => error,
+                }
+            }
+            Some(_) => "图片大小不匹配".to_owned(),
+            None => "OneDrive 中没有此图片".to_owned(),
+        };
+        let dir = dir.ok_or_else(|| reason.clone())?;
+        let bytes = image
+            .bytes(dir)
+            .await
+            .map_err(|e| format!("{reason}，没有可用的修复副本：{e}"))?;
+        if old.is_none() && self.metadata("assets").await?.is_none() {
+            self.assets().await?;
+        }
+        let file = self.upload(&path, Bytes::from(bytes), old.as_ref()).await?;
+        let data = self.download(&file, image.size).await?;
+        image.verify(&data)?;
+        self.check(&path, Some(&file)).await?;
+        Ok(data)
+    }
+
+    async fn upload_images(
+        &self,
+        dir: &Path,
+        images: Vec<ImageRef>,
+        deep: bool,
+    ) -> Result<(), String> {
         if images.is_empty() {
             return Ok(());
         }
         let (folder, files) = self.assets().await?;
         let folder = self.item(&folder);
-        stream::iter(images.into_iter().map(Ok::<_, String>))
-            .try_for_each_concurrent(4, |image| {
-                let folder = &folder;
-                let files = &files;
-                async move {
-                    if let Some(size) = files.get(&image.hash) {
-                        return if *size == image.size {
-                            Ok(())
-                        } else {
-                            Err(format!("云端图片长度不匹配：{}", image.hash))
-                        };
-                    }
-                    let data = image.bytes(dir).await?;
-                    let r = self
-                        .client
-                        .put(format!(
-                            "{folder}:/{}:/content?@microsoft.graph.conflictBehavior=fail",
-                            image.hash
-                        ))
-                        .bearer_auth(&self.token)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(data)
-                        .send()
-                        .await
-                        .map_err(network)?;
-                    checked(r)?;
-                    Ok(())
+        crate::cloud::images::transfer(images, 4, |image| {
+            let folder = &folder;
+            let files = &files;
+            async move {
+                if deep
+                    || files
+                        .get(&image.hash)
+                        .is_some_and(|size| *size != image.size)
+                {
+                    return self.verified_image(Some(dir), &image).await.map(|_| ());
                 }
-            })
-            .await
+                if files.contains_key(&image.hash) {
+                    return Ok(());
+                }
+                let data = image.bytes(dir).await?;
+                let r = self
+                    .client
+                    .put(format!(
+                        "{folder}:/{}:/content?@microsoft.graph.conflictBehavior=fail",
+                        image.hash
+                    ))
+                    .bearer_auth(&self.token)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(data)
+                    .send()
+                    .await
+                    .map_err(network)?;
+                checked(r)?;
+                Ok(())
+            }
+        })
+        .await
     }
+}
+
+pub(crate) async fn upload_images(dir: &Path, id: &str, images: Vec<ImageRef>, deep: bool) -> Result<(), String> {
+    Drive::connect(dir, id).await?.upload_images(dir, images, deep).await
 }
 
 pub async fn fetch_image(dir: &Path, id: &str, image: &ImageRef) -> Result<Vec<u8>, String> {
@@ -495,56 +597,71 @@ async fn sync_location(
     let file = drive.metadata(DB).await?;
     let record = drive.metadata(CLOCK).await?;
     let previous = match record.as_ref() {
-        Some(_) if file.is_none() => {
-            return Err("OneDrive 缺少数据库，已停止同步。请先在回收站恢复 pagehub.db。".into())
-        }
         Some(item) => Some(
             serde_json::from_slice::<Value>(&drive.download(item, 65536).await?)
                 .map_err(|_| crate::sync_batch::INVALID)?,
         ),
         None => None,
     };
+    crate::sync_pair::check_presence(plan, file.is_some(), previous.as_ref())?;
     let mut batch = previous
         .as_ref()
-        .map(crate::sync_batch::Batch::parse)
+        .map(crate::sync_pair::parse)
         .transpose()?
         .flatten();
-    let mut interrupted = None;
+    let mut repaired = None;
+    let mut verified = None;
     if let (Some(db), Some(value)) = (&file, previous.as_ref()) {
         let bound = value["etag"] == db.tag && value["database_size"] == db.size;
-        if batch.is_some() && !bound {
-            interrupted = Some(
-                batch
-                    .take()
-                    .unwrap()
-                    .sealed
-                    .ok_or(crate::sync_batch::INVALID)?,
-            );
+        if !bound || value.get("checkpoint_pending").is_some() {
+            let bytes = drive.download(db, MAX_DB).await?;
+            fs::write(&remote_path, &bytes).map_err(|e| e.to_string())?;
+            let time = crate::local_backup::snapshot_time(&remote_path)?;
+            let actual = clock(db, time, &bytes);
+            if crate::sync_pair::verify(
+                value,
+                actual["database_sha256"].as_str().unwrap(),
+                bytes.len(),
+                time,
+            )? {
+                batch = None;
+            }
+            if let Some(active) = &batch {
+                active.from_checkpoint(&remote_path)?;
+                plan.staged_hash = Some(active.head.clone());
+                verified = Some(active.time);
+            } else {
+                repaired = Some(actual);
+                verified = Some(time);
+            }
         }
         if bound && crate::sync_batch::candidate(plan, mode, local, value, batch.as_ref()) {
             let fast = temp.path().join("fast.db");
             crate::local_backup::snapshot(&observer, &fast)?;
             if let Some(next) = crate::sync_batch::prepare(&observer, plan, &fast, value) {
+                plan.accepted = crate::sync_pair::state(&next).map(str::to_owned);
                 backup(Some(&fast))?;
-                drive
-                    .upload_images(dir, image_store::snapshot_refs(&fast)?)
-                    .await?;
                 drive.check(DB, file.as_ref()).await?;
                 drive
-                    .upload(CLOCK, Bytes::from(next.to_string()), record.as_ref())
+                    .publish(
+                        file.as_ref(),
+                        record.as_ref(),
+                        drive.upload(CLOCK, Bytes::from(next.to_string()), record.as_ref()),
+                    )
                     .await?;
                 drive.check(DB, file.as_ref()).await?;
+                plan.image_snapshot = crate::cloud::images::handoff(dir, &fast);
                 return Ok(("已增量上传到 OneDrive".into(), Some(local)));
             }
         }
     }
-    // The DB is authoritative after an interrupted clock upload. Only skip downloading
-    // unchanged content when the record is bound to this exact Graph version.
-    let mut repaired = None;
     let mut incremental = false;
-    let remote = if let Some(active) = batch.as_ref() {
+    let remote = if verified.is_some() {
+        verified
+    } else if let Some(active) = batch.as_ref() {
         let db = file.as_ref().ok_or(crate::sync_batch::INVALID)?;
         let unchanged = active.time == local
+            && plan.can_skip(&observer, previous.as_ref().unwrap())
             && !plan.both_changed(local, local, mode)
             && (!plan.compact(batch.as_ref()) || mode == "pull");
         if !unchanged {
@@ -599,7 +716,7 @@ async fn sync_location(
         if staged.is_some() {
             incremental = true;
             staged
-        } else if cached.is_some_and(|v| v["updated_ms"] == local)
+        } else if cached.is_some_and(|v| v["updated_ms"] == local && plan.can_skip(&observer, v))
             && !plan.both_changed(local, local, mode)
         {
             Some(local)
@@ -608,18 +725,12 @@ async fn sync_location(
             let bytes = drive.download(db, MAX_DB).await?;
             fs::write(&remote_path, &bytes).map_err(|_| "无法保存 OneDrive 临时快照")?;
             let time = crate::local_backup::snapshot_time(&remote_path)?;
-            let value = clock(db, time, &bytes);
-            if interrupted
-                .as_ref()
-                .is_some_and(|expected| value["database_sha256"] != *expected)
-            {
-                return Err(crate::sync_batch::INVALID.into());
+            let mut value = clock(db, time, &bytes);
+            if let Some(state) = cached.and_then(crate::sync_pair::state) {
+                value["state_sha256"] = state.into();
             }
-            if cached.is_some_and(|v| v != &value) {
-                return Err("OneDrive 同步记录与数据库校验不一致，已停止同步".into());
-            }
-            if cached.is_none() {
-                repaired = Some(value);
+            if cached != Some(&value) {
+                return Err(crate::sync_pair::INVALID.into());
             }
             Some(time)
         }
@@ -628,6 +739,14 @@ async fn sync_location(
     };
     if crate::database_version(&observer).map_err(|e| e.to_string())? != version {
         return Err(LOCAL_CHANGED.into());
+    }
+    if let (Some(time), Some(record)) = (remote, previous.as_ref()) {
+        let state =
+            crate::sync_pair::verified_state(repaired.as_ref().unwrap_or(record), &remote_path)?;
+        if let Some(clock) = &mut repaired {
+            clock["state_sha256"] = json!(state);
+        }
+        plan.inspect(&observer, local, time, state)?;
     }
     let decision = plan.decision(
         local,
@@ -643,10 +762,6 @@ async fn sync_location(
             Ok(("本地与 OneDrive 已是最新".into(), Some(local)))
         }
         Some(SyncDecision::Unchanged) => {
-            if mode != "pull" {
-                let images = image_store::refs(&observer, None)?;
-                drive.upload_images(dir, images).await?;
-            }
             drive.check(DB, file.as_ref()).await?;
             if mode != "pull" {
                 if !plan.automatic && batch.is_none() {
@@ -658,7 +773,11 @@ async fn sync_location(
                 }
                 if let Some(value) = repaired {
                     drive
-                        .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
+                        .publish(
+                            file.as_ref(),
+                            record.as_ref(),
+                            drive.upload(CLOCK, Bytes::from(value.to_string()), record.as_ref()),
+                        )
                         .await?;
                 }
             }
@@ -677,10 +796,6 @@ async fn sync_location(
             if plan.replica.is_none() {
                 backup(Some(&local_path))?;
             }
-            progress("正在补齐 OneDrive 图片");
-            drive
-                .upload_images(dir, image_store::snapshot_refs(&local_path)?)
-                .await?;
             if fs::metadata(&local_path)
                 .map_err(|_| "无法读取本地快照")?
                 .len()
@@ -696,33 +811,52 @@ async fn sync_location(
                     .await
                     .map_err(|e| format!("OneDrive 历史备份失败，已停止覆盖：{e}"))?;
             }
+            plan.upload_state(&local_path)?;
             let bytes = Bytes::from(fs::read(&local_path).map_err(|_| "无法读取本地快照")?);
             drive.check(CLOCK, record.as_ref()).await?;
-            let mut record = record;
-            // Reserve the clock before replacing its checkpoint. A concurrent
-            // incremental writer must see a new eTag even for the first edit.
-            if previous
-                .as_ref()
-                .is_some_and(|v| v["version"] == 2 || v["version"] == 3)
-            {
-                let seal = crate::sync_batch::Batch::seal(
-                    repaired.as_ref().or(previous.as_ref()).unwrap(),
-                    &crate::sync_delta::hash(&bytes),
-                );
-                record = Some(
+            let value = drive
+                .publish(file.as_ref(), record.as_ref(), async {
+                    let mut record = record.clone();
+                    // Reserve the clock before replacing its checkpoint. A concurrent
+                    // incremental writer must see a new eTag even for the first edit.
+                    if file.is_none() {
+                        let initial = crate::sync_pair::initial(local, &bytes);
+                        if let Some(value) = &previous {
+                            if value != &initial {
+                                return Err(crate::sync_pair::MISSING.into());
+                            }
+                        } else {
+                            record = Some(
+                                drive
+                                    .upload(CLOCK, Bytes::from(initial.to_string()), None)
+                                    .await?,
+                            );
+                        }
+                    } else {
+                        let seal = crate::sync_batch::Batch::seal(
+                            repaired.as_ref().or(previous.as_ref()).unwrap(),
+                            &crate::sync_delta::hash(&bytes),
+                        );
+                        record = Some(
+                            drive
+                                .upload(CLOCK, Bytes::from(seal.to_string()), record.as_ref())
+                                .await?,
+                        );
+                    }
+                    progress("正在上传 OneDrive 数据库");
+                    let uploaded = drive.upload(DB, bytes.clone(), file.as_ref()).await?;
+                    let mut value = clock(&uploaded, local, &bytes);
+                    value["state_sha256"] = json!(plan.accepted);
+                    drive.check(DB, Some(&uploaded)).await?;
                     drive
-                        .upload(CLOCK, Bytes::from(seal.to_string()), record.as_ref())
-                        .await?,
-                );
-            }
-            progress("正在上传 OneDrive 数据库");
-            let uploaded = drive.upload(DB, bytes.clone(), file.as_ref()).await?;
-            let value = clock(&uploaded, local, &bytes);
-            drive.check(DB, Some(&uploaded)).await?;
-            drive
-                .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
+                        .upload(CLOCK, Bytes::from(value.to_string()), record.as_ref())
+                        .await?;
+                    drive.check(DB, Some(&uploaded)).await?;
+                    Ok(value)
+                })
                 .await?;
             if remote.is_some() {
+                plan.archived = true;
                 plan.checkpoint = value["database_sha256"].as_str().map(str::to_owned);
             }
             let mut message = "已同步到 OneDrive".to_owned();
@@ -740,6 +874,7 @@ async fn sync_location(
                     .await,
                 );
             }
+            plan.image_snapshot = crate::cloud::images::handoff(dir, &local_path);
             Ok((message, Some(local)))
         }
         Some(SyncDecision::Merge) => {
@@ -753,13 +888,7 @@ async fn sync_location(
             drive.check(DB, file.as_ref()).await?;
             drive.check(CLOCK, record.as_ref()).await?;
             backup(None)?;
-            let mut target = database()?;
-            crate::local_backup::preserve_ai(&staged, &target)?;
-            sync_decision::check_restore(&observer, version)?;
-            let copy =
-                rusqlite::backup::Backup::new(&staged, &mut target).map_err(|e| e.to_string())?;
-            copy.run_to_completion(128, Duration::from_millis(50), None)
-                .map_err(|e| e.to_string())?;
+            crate::sync_restore::cloud(observer, version, &staged)?;
             let message = if incremental {
                 "已从 OneDrive 增量还原，还原前数据已备份"
             } else {
