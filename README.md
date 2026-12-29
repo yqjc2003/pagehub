@@ -107,7 +107,7 @@ MCP 客户端使用 Streamable HTTP 连接 `http://127.0.0.1:46917/mcp`。默认
 
 - 用 Google Chrome 打开 [Chrome 应用商店](https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj)，点击「添加至 Chrome」。
 - 用 Microsoft Edge 打开 [Microsoft Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk)，点击「获取」。
-- Firefox 版暂未上架。
+- 用 Mozilla Firefox 打开 [Firefox 附加组件页面](https://addons.mozilla.org/firefox/addon/pagehub/)，点击「添加到 Firefox」。
 
 无法访问商店时，可在「设置 → 浏览器插件 → 手动安装」中导出 ZIP，按提示在 Chrome 或 Edge 中加载。安装后，点击扩展图标或在网页空白处右键选择「收录」即可保存当前页面。扩展通过 Native Messaging 按需启动本机收录程序，无需运行客户端或启用 MCP。消息上限为 32 MiB。
 

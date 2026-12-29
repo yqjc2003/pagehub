@@ -1664,6 +1664,7 @@ fn replace_reader_source_in_db(
 enum ExtensionBrowser {
     Chrome,
     Edge,
+    Firefox,
 }
 
 #[tauri::command]
@@ -1678,6 +1679,11 @@ fn open_extension_store(browser: ExtensionBrowser) -> Result<(), String> {
             "Microsoft Edge",
             "msedge.exe",
             "https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk",
+        ),
+        ExtensionBrowser::Firefox => (
+            "Mozilla Firefox",
+            "firefox.exe",
+            "https://addons.mozilla.org/firefox/addon/pagehub/",
         ),
     };
     let opened = if cfg!(windows) {

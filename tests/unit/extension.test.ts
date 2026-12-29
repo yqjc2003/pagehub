@@ -18,13 +18,15 @@ describe('浏览器扩展', () => {
     expect(hooks).toContain('DeleteRegKey ' + key);
   });
   it.each([
-    ['chrome', 'https://chromewebstore.google.com/detail', 'kdifiohjoggipnfbbhkhlkdkomaekajj'],
-    ['edge', 'https://microsoftedge.microsoft.com/addons/detail', 'phnicdbfpkjcbfgfbgijaaclmfncibdk'],
-  ])('%s 的安装入口与本机通信允许的商店 ID 一致', (browser, store, id) => {
-    const url = `${store}/${id}`;
+    ['chrome', 'https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj'],
+    ['edge', 'https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk'],
+    ['firefox', 'https://addons.mozilla.org/firefox/addon/pagehub/'],
+  ])('%s 的客户端和官网均提供对应商店的安装入口', (browser, url) => {
     expect(read('src/index.html')).toContain(`data-browser="${browser}"`);
     expect(read('src-tauri/src/main.rs')).toContain(url);
     expect(read('website/index.html')).toContain(`href="${url}"`);
+    if (browser === 'firefox') return; // Firefox 使用独立的 allowed_extensions 配置。
+    const id = url.split('/').pop();
     const host = read('src-tauri/installer-hooks.nsh').match(/FileWrite \$0 '(.+)'/)![1];
     expect(JSON.parse(host).allowed_origins).toContain(`chrome-extension://${id}/`);
   });
