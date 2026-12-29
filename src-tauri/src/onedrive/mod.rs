@@ -6,7 +6,6 @@ use crate::{
     sync_decision::{self, SyncDecision, SyncPlan, LOCAL_CHANGED},
 };
 use axum::body::Bytes;
-use futures_util::{stream, TryStreamExt};
 use reqwest::{Client, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -481,40 +480,43 @@ impl Drive {
         }
         let (folder, files) = self.assets().await?;
         let folder = self.item(&folder);
-        stream::iter(images.into_iter().map(Ok::<_, String>))
-            .try_for_each_concurrent(4, |image| {
-                let folder = &folder;
-                let files = &files;
-                async move {
-                    if deep
-                        || files
-                            .get(&image.hash)
-                            .is_some_and(|size| *size != image.size)
-                    {
-                        return self.verified_image(Some(dir), &image).await.map(|_| ());
-                    }
-                    if files.contains_key(&image.hash) {
-                        return Ok(());
-                    }
-                    let data = image.bytes(dir).await?;
-                    let r = self
-                        .client
-                        .put(format!(
-                            "{folder}:/{}:/content?@microsoft.graph.conflictBehavior=fail",
-                            image.hash
-                        ))
-                        .bearer_auth(&self.token)
-                        .header("Content-Type", "application/octet-stream")
-                        .body(data)
-                        .send()
-                        .await
-                        .map_err(network)?;
-                    checked(r)?;
-                    Ok(())
+        crate::cloud::images::transfer(images, 4, |image| {
+            let folder = &folder;
+            let files = &files;
+            async move {
+                if deep
+                    || files
+                        .get(&image.hash)
+                        .is_some_and(|size| *size != image.size)
+                {
+                    return self.verified_image(Some(dir), &image).await.map(|_| ());
                 }
-            })
-            .await
+                if files.contains_key(&image.hash) {
+                    return Ok(());
+                }
+                let data = image.bytes(dir).await?;
+                let r = self
+                    .client
+                    .put(format!(
+                        "{folder}:/{}:/content?@microsoft.graph.conflictBehavior=fail",
+                        image.hash
+                    ))
+                    .bearer_auth(&self.token)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(data)
+                    .send()
+                    .await
+                    .map_err(network)?;
+                checked(r)?;
+                Ok(())
+            }
+        })
+        .await
     }
+}
+
+pub(crate) async fn upload_images(dir: &Path, id: &str, images: Vec<ImageRef>, deep: bool) -> Result<(), String> {
+    Drive::connect(dir, id).await?.upload_images(dir, images, deep).await
 }
 
 pub async fn fetch_image(dir: &Path, id: &str, image: &ImageRef) -> Result<Vec<u8>, String> {
@@ -639,9 +641,6 @@ async fn sync_location(
             if let Some(next) = crate::sync_batch::prepare(&observer, plan, &fast, value) {
                 plan.accepted = crate::sync_pair::state(&next).map(str::to_owned);
                 backup(Some(&fast))?;
-                drive
-                    .upload_images(dir, image_store::snapshot_refs(&fast)?, false)
-                    .await?;
                 drive.check(DB, file.as_ref()).await?;
                 drive
                     .publish(
@@ -651,6 +650,7 @@ async fn sync_location(
                     )
                     .await?;
                 drive.check(DB, file.as_ref()).await?;
+                plan.image_snapshot = crate::cloud::images::handoff(dir, &fast);
                 return Ok(("已增量上传到 OneDrive".into(), Some(local)));
             }
         }
@@ -762,10 +762,6 @@ async fn sync_location(
             Ok(("本地与 OneDrive 已是最新".into(), Some(local)))
         }
         Some(SyncDecision::Unchanged) => {
-            if mode != "pull" {
-                let images = image_store::refs(&observer, None)?;
-                drive.upload_images(dir, images, !plan.automatic).await?;
-            }
             drive.check(DB, file.as_ref()).await?;
             if mode != "pull" {
                 if !plan.automatic && batch.is_none() {
@@ -800,14 +796,6 @@ async fn sync_location(
             if plan.replica.is_none() {
                 backup(Some(&local_path))?;
             }
-            progress("正在补齐 OneDrive 图片");
-            drive
-                .upload_images(
-                    dir,
-                    image_store::snapshot_refs(&local_path)?,
-                    !plan.automatic,
-                )
-                .await?;
             if fs::metadata(&local_path)
                 .map_err(|_| "无法读取本地快照")?
                 .len()
@@ -886,6 +874,7 @@ async fn sync_location(
                     .await,
                 );
             }
+            plan.image_snapshot = crate::cloud::images::handoff(dir, &local_path);
             Ok((message, Some(local)))
         }
         Some(SyncDecision::Merge) => {

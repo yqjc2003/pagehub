@@ -406,7 +406,7 @@ fn graph_backup_repair_restore_and_conflicts() {
             .contains("503"));
         {
             let mut remote = state.lock().unwrap();
-            assert_eq!(remote.files[&format!("assets/{}", image.hash)], png);
+            assert!(!remote.files.contains_key(&format!("assets/{}", image.hash)));
             assert!(!remote.files.contains_key(DB));
             assert!(!remote.files.contains_key(CLOCK));
             remote.fail_clock = false;
@@ -415,8 +415,11 @@ fn graph_backup_repair_restore_and_conflicts() {
             sync("bidirectional", SyncPlan::default()).await.unwrap().1,
             Some(100)
         );
+        assert!(!state.lock().unwrap().files.contains_key(&format!("assets/{}", image.hash)));
+        drive.upload_images(dir, vec![image.clone()], false).await.unwrap();
         {
             let remote = state.lock().unwrap();
+            assert_eq!(remote.files[&format!("assets/{}", image.hash)], png);
             let record: Value = serde_json::from_slice(&remote.files[CLOCK]).unwrap();
             assert_eq!(
                 record["database_sha256"],
@@ -910,13 +913,12 @@ fn cleanup_checks_current_graph_version_and_skips_live_accelerator() {
 
 #[test]
 fn retention_verifies_remote_assets_again_on_confirmation() {
-    use crate::retention::{Action, Job, Policy};
+    use crate::retention::{Action, Job};
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let job = Job {
             repair_dir: None,
             location: "drive",
-            policy: Policy::default(),
             action: Action::Preview,
         };
         let bytes = b"\x89PNG\r\n\x1a\nimage";
@@ -961,11 +963,10 @@ fn retention_verifies_remote_assets_again_on_confirmation() {
             .unwrap()
             .contains("图片校验失败"));
         let hash = crate::sync_delta::hash(&snapshot);
-        let mut automatic = Job {
+        let automatic = Job {
             action: Action::Automatic(&hash),
             ..job
         };
-        automatic.policy.automatic = true;
         state.lock().unwrap().files.get_mut(&asset).unwrap().pop();
         assert!(drive
             .retain_archives(&automatic)
@@ -999,13 +1000,12 @@ fn retention_verifies_remote_assets_again_on_confirmation() {
 
 #[test]
 fn retention_previews_and_revalidates_before_conditional_deletion() {
-    use crate::retention::{Action, Job, Policy};
+    use crate::retention::{Action, Job};
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let job = Job {
             repair_dir: None,
             location: "drive",
-            policy: Policy::default(),
             action: Action::Preview,
         };
         let names: Vec<String> = (1..=6)
@@ -1100,7 +1100,7 @@ fn competing_writers_cannot_both_commit_the_same_clock() {
 
 #[test]
 fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
-    use crate::retention::{Action, Job, Policy};
+    use crate::retention::{Action, Job};
     tauri::async_runtime::block_on(async {
         let (drive, state, server) = fake_drive().await;
         let data = crate::retention::fixture();
@@ -1118,13 +1118,10 @@ fn archive_auto_cleanup_is_bounded_and_requires_the_published_hash() {
                 clock(&db, 1735689600000, &data).to_string().into_bytes(),
             );
         }
-        let mut policy = Policy::default();
-        policy.automatic = true;
         let hash = crate::sync_delta::hash(&data);
         let job = Job {
             repair_dir: None,
             location: "drive",
-            policy,
             action: Action::Automatic(&hash),
         };
         let stale = Job {

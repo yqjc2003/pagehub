@@ -728,9 +728,8 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 #archive-settings { border-block: 1px solid var(--rule); padding: 12px 0; font-size: 13px; }
 #archive-settings summary { font-weight: 600; color: var(--ink); }
 #archive-fields { border: 0; margin: 0; padding: 4px 0 0; min-width: 0; display: grid; gap: 12px; }
-#archive-fields label:not(.mcp-switch) { display: grid; }
-#archive-fields .mcp-switch + .hint { margin-top: -6px; }
-.archive-counts { display: grid; grid-template-columns: repeat(auto-fit,minmax(84px,1fr)); gap: 10px; }
+#archive-fields label { display: grid; }
+#backup-dialog #archive-preview { min-height: 36px; }
 #archive-files { max-height: 144px; overflow: auto; padding: 6px 10px; margin: 0; background: var(--inset); border-radius: 7px; font-variant-numeric: tabular-nums; }
 #archive-files li { display: flex; gap: 12px; justify-content: space-between; font-size: 12px; padding: 4px 0; overflow-wrap: anywhere; }
 #archive-files span { white-space: nowrap; color: var(--ink-3); }

@@ -1,5 +1,6 @@
+pub(crate) mod images;
 use crate::onedrive::auth::Account;
-use crate::retention::{Action, Job, Policy, Preview};
+use crate::retention::{Action, Job, Preview};
 use crate::sync_decision::{Conflict, Resolution, SyncPlan, LOCAL_CHANGED};
 use crate::webdav::Config;
 use serde::{Deserialize, Serialize};
@@ -23,8 +24,6 @@ pub struct Location {
     needs_verification: bool,
     #[serde(default)]
     backup: BackupSchedule,
-    #[serde(default)]
-    retention: Policy,
     pub dav: Option<Config>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub onedrive: Option<Account>,
@@ -32,6 +31,18 @@ pub struct Location {
     expires_at: i64,
 }
 impl Location {
+    fn same_target(&self, other: &Self) -> bool {
+        match (&self.dav, &other.dav) {
+            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
+            (None, None) => match (&self.onedrive, &other.onedrive) {
+                (Some(a), Some(b)) => a.root_id == b.root_id,
+                (None, None) => self.token == other.token,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn provider(&self) -> &'static str {
         if self.dav.is_some() {
             "webdav"
@@ -45,7 +56,6 @@ impl Location {
     fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id":self.id,"name":self.name,"enabled":self.enabled,"mode":self.mode,
-            "retention":self.retention,
             "provider": self.provider(), "synced": self.synced_ms,
             "clientId": self.onedrive.as_ref().map(|a| &a.client_id),
             "dav": self.dav.as_ref().map(|d|serde_json::json!({"url":d.url,"username":d.username,"insecure":d.allow_invalid_cert})),
@@ -82,7 +92,6 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             synced_state: None,
             needs_verification: false,
             backup: BackupSchedule::default(),
-            retention: Policy::default(),
             token: None,
             expires_at: 0,
         });
@@ -103,7 +112,6 @@ pub fn load(dir: &Path) -> Result<Vec<Location>, String> {
             synced_state: None,
             needs_verification: false,
             backup: BackupSchedule::default(),
-            retention: Policy::default(),
             token: v["token"].as_str().map(String::from),
             expires_at: v["expires_at"].as_i64().unwrap_or_default(),
         });
@@ -174,7 +182,6 @@ fn upsert(
         synced_state: None,
         needs_verification: false,
         backup: BackupSchedule::default(),
-        retention: Policy::default(),
         id: edit
             .id
             .clone()
@@ -187,19 +194,7 @@ fn upsert(
         token,
         expires_at,
     };
-    if items.iter().any(|i| {
-        i.id != item.id
-            && (i.name == item.name
-                || match (&i.dav, &item.dav) {
-                    (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
-                    (None, None) => match (&i.onedrive, &item.onedrive) {
-                        (Some(a), Some(b)) => a.root_id == b.root_id,
-                        (None, None) => i.token == item.token,
-                        _ => false,
-                    },
-                    _ => false,
-                })
-    }) {
+    if items.iter().any(|i| i.id != item.id && (i.name == item.name || i.same_target(&item))) {
         return Err("名称或同步位置重复".into());
     }
     if let Some(id) = edit.id {
@@ -215,21 +210,15 @@ fn upsert(
         {
             return Err("此位置已绑定其他 OneDrive 文件夹，请重新选择原账号或添加新位置".into());
         }
-        let same_target = match (&old.dav, &item.dav) {
-            (Some(a), Some(b)) => a.url == b.url && a.username == b.username,
-            _ => item.onedrive.is_some() || old.token == item.token,
-        };
-        if same_target {
+        if old.same_target(&item) {
             item.synced_ms = old.synced_ms;
             item.synced_state = old.synced_state.clone();
             item.needs_verification = old.needs_verification;
             item.backup = old.backup;
-            item.retention = old.retention;
         } else if old.provider() == "baidu" && item.provider() == "baidu" {
             // OAuth token rotation is not a new backup location. Preserve the
             // previous content proof, NOT an assumption of matching accounts.
-            // Sync must re-verify the actual remote; no cleanup policy is inherited
-            // across an unverified credential change.
+            // Sync must re-verify the actual remote before publishing.
             item.synced_ms = old.synced_ms;
             item.synced_state = old.synced_state.clone();
             item.needs_verification = true;
@@ -327,35 +316,18 @@ fn writable_archive_location(items: &[Location], id: &str) -> Result<usize, Stri
     Ok(index)
 }
 
-#[tauri::command]
-pub async fn save_retention(
-    app: tauri::AppHandle,
-    id: String,
-    policy: Policy,
-) -> Result<(), String> {
-    policy.validate()?;
-    let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
-    let _config = CONFIG_LOCK.lock().await;
-    let dir = crate::data_dir(&app)?;
-    let mut items = load(&dir)?;
-    let idx = writable_archive_location(&items, &id)?;
-    items[idx].retention = policy;
-    save(&dir, &items)
-}
-
 async fn manage_location(
-    app: &tauri::AppHandle,
+    dir: &Path,
     item: &Location,
     action: Action<'_>,
 ) -> Result<Preview, String> {
     let job = Job {
-        repair_dir: Some(&crate::data_dir(app)?),
+        repair_dir: Some(dir),
         location: &item.id,
-        policy: item.retention,
         action,
     };
     if item.onedrive.is_some() {
-        crate::onedrive::retention::run(&crate::data_dir(app)?, &job).await
+        crate::onedrive::retention::run(dir, &job).await
     } else if item.dav.is_none() {
         crate::baidu_auth::retention::run(item.token()?, &job).await
     } else {
@@ -370,10 +342,12 @@ pub async fn manage_archives(
     confirm: Option<String>,
 ) -> Result<Preview, String> {
     let _sync = crate::CLOUD_SYNC_LOCK.lock().await;
-    let items = load(&crate::data_dir(&app)?)?;
+    let dir = crate::data_dir(&app)?;
+    let items = load(&dir)?;
     let idx = writable_archive_location(&items, &id)?;
     let action = confirm.as_deref().map_or(Action::Preview, Action::Confirm);
-    manage_location(&app, &items[idx], action).await
+    let _guard = images::ARCHIVES.try_lock().map_err(|_| "正在清理历史快照，请稍后再试")?;
+    manage_location(&dir, &items[idx], action).await
 }
 
 pub type Outcome = Result<(String, Option<i64>), String>;
@@ -411,7 +385,7 @@ async fn sync(
         }
     }
     drop(db);
-    let mut result = if let Some(mut dav) = item.dav.clone() {
+    let result = if let Some(mut dav) = item.dav.clone() {
         dav.mode = mode.into();
         crate::webdav::sync(app.clone(), storage, dav, plan).await
     } else if item.onedrive.is_some() {
@@ -455,16 +429,9 @@ async fn sync(
             }
         }
     }
-    if plan.archived && !plan.replica_diverged && item.retention.automatic && mode != "pull" {
-        if let (Ok((msg, Some(_))), Some(hash)) = (&mut result, plan.checkpoint.as_deref()) {
-            let cleanup = manage_location(app, item, Action::Automatic(hash));
-            match tokio::time::timeout(std::time::Duration::from_secs(10), cleanup).await {
-                Ok(Ok(preview)) if preview.deleted > 0 => {
-                    msg.push_str(&format!("，已清理 {} 份历史快照", preview.deleted))
-                }
-                Ok(Ok(_)) => (),
-                _ => msg.push_str("，历史快照清理未完成，可稍后重新预览"),
-            }
+    if mode != "pull" && matches!(result, Ok((_, Some(_)))) {
+        if let Ok(dir) = crate::data_dir(app) {
+            images::schedule(dir, item, plan);
         }
     }
     result
@@ -849,9 +816,10 @@ mod tests {
     mod safety;
     #[test]
     fn archive_management_requires_a_writable_supported_location() {
-        let mut items: Vec<Location> = serde_json::from_value(serde_json::json!([
+        let items: Vec<Location> = serde_json::from_value(serde_json::json!([
             {"id":"a","name":"a","enabled":true,"mode":"pull","expires_at":0},
-            {"id":"b","name":"b","enabled":true,"mode":"pull","expires_at":0},
+            {"id":"b","name":"b","enabled":true,"mode":"pull","expires_at":0,
+              "retention":{"automatic":false,"recent":99,"days":0,"weeks":0,"months":0}},
             {"id":"c","name":"c","enabled":true,"mode":"push","expires_at":0,
               "dav":{"url":"https://example.org","username":"u","password":"p"}}
         ]))
@@ -860,11 +828,8 @@ mod tests {
         assert!(writable_archive_location(&items, "b").is_ok());
         assert!(writable_archive_location(&items, "c").is_err());
         assert!(writable_archive_location(&items, "absent").is_err());
-        assert!(!items[0].retention.automatic);
-        items[1].retention.automatic = true;
-        let dir = tempfile::tempdir().unwrap();
-        save(dir.path(), &items).unwrap();
-        assert_eq!(load(dir.path()).unwrap()[1].retention, items[1].retention);
+        assert!(items[1].summary().get("retention").is_none());
+        assert!(serde_json::to_value(&items[1]).unwrap().get("retention").is_none());
     }
 
     #[test]
@@ -908,12 +873,10 @@ mod tests {
             "synced_ms":100,"synced_state":"old-confirmed-fingerprint","backup":{"paused":true}
         }])).unwrap();
         let edit = Edit { id: Some("b".into()), name: "Baidu".into(), enabled: true, mode: "push".into() };
-        items[0].retention.automatic = true;
         upsert(&mut items, edit, None, None, Some("new".into()), 9999999999).unwrap();
         assert_eq!(items[0].synced_ms, Some(100));
         assert_eq!(items[0].synced_state.as_deref(), Some("old-confirmed-fingerprint"));
         assert!(items[0].needs_verification);
-        assert!(!items[0].retention.automatic);
         assert!(!items[0].backup.paused);
     }
     #[test]
@@ -1403,21 +1366,27 @@ mod tests {
                     0,
                 )
                 .unwrap();
-                crate::webdav::sync_location(
-                    &dir,
-                    config,
-                    &mut if name == "original" {
-                        SyncPlan::default()
-                    } else {
-                        SyncPlan::replica(100)
-                    },
-                    db,
-                    |_| Ok(()),
-                )
-                .await
-                .unwrap();
-                let map = files.lock().unwrap();
+                save(&dir, &items).unwrap();
+                let mut plan = if name == "original" {
+                    SyncPlan::default()
+                } else {
+                    SyncPlan::replica(100)
+                };
+                crate::webdav::sync_location(&dir, config, &mut plan, db, |_| Ok(()))
+                    .await
+                    .unwrap();
                 let base = format!("/{name}/app/pagehub");
+                let asset = format!("{base}/assets/{}", image.hash);
+                assert!(files.lock().unwrap().contains_key(&format!("{base}/pagehub.sync.json")));
+                assert!(!files.lock().unwrap().contains_key(&asset));
+                assert!(plan.image_snapshot.is_some());
+                images::schedule(dir.clone(), items.last().unwrap(), &mut plan);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !files.lock().unwrap().contains_key(&asset) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                }).await.expect("background image upload");
+                let map = files.lock().unwrap();
                 assert_eq!(map[&format!("{base}/assets/{}", image.hash)].as_ref(), png);
                 let clock: serde_json::Value =
                     serde_json::from_slice(&map[&format!("{base}/pagehub.sync.json")]).unwrap();

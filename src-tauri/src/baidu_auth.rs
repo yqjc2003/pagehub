@@ -362,7 +362,7 @@ async fn exclusive_publish<T>(client:&reqwest::Client,token:&str,api:&str,upload
     result
 }
 
-// Only swap the bounded clock after all image uploads have finished.
+// Replace just the bounded clock for an incremental update.
 // A failed rename must put the old clock back without touching pagehub.db.
 async fn publish_batch_at(client:&reqwest::Client,token:&str,source:&SourceSnapshot,bytes:&[u8],api:&str,uploads:&str)->Result<(),String> {
     let suffix=uuid::Uuid::new_v4().simple().to_string();
@@ -550,31 +550,38 @@ pub(crate) async fn fetch_image(
     download_cloud(&client, &token, &remote, None).await
 }
 
-async fn upload_images(
-    app: Option<&tauri::AppHandle>,
+pub(crate) async fn upload_images(
+    dir: &std::path::Path,
+    token: &str,
+    images: Vec<crate::image_store::ImageRef>,
+    deep: bool,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|_| "无法启动网络连接")?;
+    upload_images_at(dir, &client, token, images, deep, FILE_API, UPLOAD_API).await
+}
+
+async fn upload_images_at(
     dir: &std::path::Path,
     client: &reqwest::Client,
     token: &str,
-    snapshot: &std::path::Path,
+    images: Vec<crate::image_store::ImageRef>,
     deep: bool,
     file_api: &str,
     upload_api: &str,
 ) -> Result<(), String> {
-    let images = crate::image_store::snapshot_refs(snapshot)?;
     if images.is_empty() {
         return Ok(());
     }
     ensure_assets(client,token,file_api).await?;
-    let count = images.len();
     let existing = retention::inventory(client,token,file_api,IMAGE_DIR,crate::image_store::valid_hash).await?;
-    for (index,image) in images.into_iter().enumerate() {
+    let existing = &existing;
+    crate::cloud::images::transfer(images, 1, |image| async move {
         let file=existing.get(&image.hash);
         if file.is_some_and(|f| deep || f.size != image.size as u64) {
             image_repair::verify(client,token,file_api,upload_api,Some(dir),&image,file,&|f| async move {download_cloud(client,token,&f,None).await}).await?;
-            continue;
+            return Ok(());
         }
-        if file.is_some() {continue;}
-        report_optional(app, "正在上传缺少的图片", Some((100 * index / count) as u8));
+        if file.is_some() {return Ok(());}
         let bytes = image.bytes(dir).await?;
         let fs_id = upload_bytes(None,client,token,&format!("{IMAGE_DIR}/{}",image.hash),&bytes,None,file_api,upload_api).await?;
         if deep {
@@ -583,8 +590,8 @@ async fn upload_images(
             let uploaded = CloudFile { fs_id, size: bytes.len() as u64, server_mtime: 0, md5: None };
             image.verify(&download_cloud(client,token,&uploaded,None).await?)?;
         }
-    }
-    Ok(())
+        Ok(())
+    }).await
 }
 
 async fn ensure_assets(client:&reqwest::Client,token:&str,file_api:&str)->Result<(),String>{
@@ -626,11 +633,11 @@ pub(crate) async fn baidu_recover_incomplete_snapshot(app: tauri::AppHandle, loc
     crate::local_backup::snapshot(&observer, &temp)?;
     let timestamp = snapshot_time(&temp)?;
     crate::save_sync_backup(&app, &local_storage, Some(&temp))?;
-    upload_images(Some(&app), &dir, &client, token, &temp, true, FILE_API, UPLOAD_API).await?;
     crate::sync_decision::check_restore(&observer, version)?;
     let bytes = std::fs::read(&temp).map_err(|_| "无法读取恢复快照")?;
     let old_time = old_db.as_ref().map(|f| f.server_mtime.saturating_mul(1000));
     publish_cloud_snapshot(&crate::sync_pair::file_state(&temp)?, &app, &client, token, &bytes, timestamp, old_time, old_db.as_ref(), old_clock.as_ref()).await?;
+    crate::cloud::images::recovered(&dir, primary, &temp);
     Ok("已使用本地快照重建云端同步文件，原有文件已保留。".into())
 }
 
@@ -696,11 +703,6 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
         match decision {
             None => Ok(("当前同步方向不允许覆盖较旧的一端，已跳过".into(),None)),
             Some(crate::sync_decision::SyncDecision::Unchanged) => {
-                if mode!="pull" && (plan.replica.is_some() || !plan.automatic) {
-                    crate::local_backup::snapshot(&observer, &local)?;
-                    if snapshot_time(&local)? != local_time {return Err(crate::sync_decision::LOCAL_CHANGED.into());}
-                    upload_images(Some(&app),&dir,&client,&token,&local,!plan.automatic,FILE_API,UPLOAD_API).await?;
-                }
                 if !plan.automatic && mode!="pull" && metadata["version"]==2 {
                     if let Some(hash)=remote_hash.as_deref() {
                         crate::sync_cleanup::sweep(cleanup::sweep(&client,&token,hash,&source,FILE_API)).await;
@@ -734,11 +736,11 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                 if snapshot_time(&local)? != local_time || crate::database_version(&observer).map_err(|e| e.to_string())? != version { return Err(crate::sync_decision::LOCAL_CHANGED.into()); }
                 if source_snapshot(&client, &token, FILE_API).await? != source { return Err("同步期间云端数据发生变化，请重试".into()); }
                 if plan.replica.is_none() { crate::save_sync_backup(&app, local_storage, Some(&local))?; }
-                upload_images(Some(&app),&dir,&client,&token,&local,!plan.automatic,FILE_API,UPLOAD_API).await?;
                 if !source.old_name && crate::sync_batch::candidate(plan,&mode,local_time,&metadata,batch.as_ref()) {
                     if let Some(next)=crate::sync_batch::prepare(&observer,plan,&local,&metadata) {
                         plan.accepted=crate::sync_pair::state(&next).map(str::to_owned);
                         publish_batch_at(&client,&token,&source,next.to_string().as_bytes(),FILE_API,UPLOAD_API).await?;
+                        plan.image_snapshot = crate::cloud::images::handoff(&dir, &local);
                         return Ok(("已增量上传到百度网盘".into(),Some(local_time)))
                     }
                 }
@@ -767,6 +769,7 @@ pub(crate) async fn sync(app: tauri::AppHandle, local_storage: &std::collections
                         upload_bytes(None,&client,&token,&path,&delta,None,FILE_API,UPLOAD_API).await.is_ok()
                     }).await);
                 }
+                plan.image_snapshot = crate::cloud::images::handoff(&dir, &local);
                 Ok((message,Some(local_time)))
             }
             Some(crate::sync_decision::SyncDecision::Download | crate::sync_decision::SyncDecision::Merge) => {
@@ -948,9 +951,9 @@ mod cloud_publication_tests {
             crate::image_store::insert(&db,crate::identity::ID2,&image).unwrap();
             drop(db);
             let client = reqwest::Client::new();
-            upload_images(None,&dir,&client,"test",&path,false,&file_api,&upload_api).await.unwrap();
+            upload_images_at(&dir,&client,"test",crate::image_store::snapshot_refs(&path).unwrap(),false,&file_api,&upload_api).await.unwrap();
             let id = state.lock().unwrap().next_id;
-            upload_images(None,&dir,&client,"test",&path,false,&file_api,&upload_api).await.unwrap();
+            upload_images_at(&dir,&client,"test",crate::image_store::snapshot_refs(&path).unwrap(),false,&file_api,&upload_api).await.unwrap();
             let asset=format!("{IMAGE_DIR}/{}",image.hash);
             let old={
                 let mut remote=state.lock().unwrap();
@@ -990,7 +993,7 @@ mod cloud_publication_tests {
 
     #[test]
     fn baidu_archive_retention_preserves_pair_and_requires_matching_preview(){
-        use crate::retention::{Action,Job,Policy};
+        use crate::retention::{Action,Job};
         tauri::async_runtime::block_on(async{
             let mut cloud=FakeCloud::default();
             let data=crate::retention::fixture();
@@ -1010,7 +1013,7 @@ mod cloud_publication_tests {
             let (api,upload,server)=fake_server(state.clone()).await;
             let client=reqwest::Client::new();
             let source=source_snapshot(&client,"test",&api).await.unwrap();
-            let job=Job{repair_dir:None,location:"baidu",policy:Policy::default(),action:Action::Preview};
+            let job=Job{repair_dir:None,location:"baidu",action:Action::Preview};
             let run=async |job:&Job<'_>|retention::retain_at(&client,"test",&api,&upload,&source,clock.as_bytes(),job,
                 |file:CloudFile| std::future::ready(state.lock().unwrap().files.values().find(|e|e.file==file).map(|e|e.bytes.clone()).ok_or_else(||"missing".into()))).await;
             assert!(run(&job).await.err().unwrap().contains("图片"));

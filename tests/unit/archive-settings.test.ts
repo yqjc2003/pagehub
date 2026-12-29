@@ -15,9 +15,7 @@ describe('archive retention', () => {
     const elements = new Map();
     const get = (id: string) => {
       if (!elements.has(id)) elements.set(id, {
-        value: '', get valueAsNumber() { return Number(this.value); },
-        append: vi.fn(), replaceChildren: vi.fn(), reportValidity: () => true,
-        elements: { namedItem: (key: string) => get(key) },
+        value: '', append: vi.fn(), replaceChildren: vi.fn(),
       });
       return elements.get(id);
     };
@@ -27,13 +25,12 @@ describe('archive retention', () => {
     const invoke = vi.fn().mockResolvedValue({ files: [{ name: 'pagehub_20200304_010203.db', size: 4096 }], token: 'fresh', kept: 5, deleted: 1 });
     const panel = archiveSettings({ invoke, blocked: () => false, setBusy: vi.fn() });
     get('archive-target').value = 'main';
-    panel.configure([{ id: 'main', provider: 'onedrive', name: 'My drive', mode: 'push',
-      retention: { automatic: false, recent: 5, days: 7, weeks: 4, months: 6 } }]);
+    panel.configure([{ id: 'main', provider: 'onedrive', name: 'My drive', mode: 'push' }]);
     await get('archive-preview').onclick();
     expect(invoke).toHaveBeenCalledWith('manage_archives', { id: 'main', confirm: null });
     await get('archive-delete').onclick();
     expect(invoke).toHaveBeenCalledTimes(1);
-    get('archive-form').oninput();
+    get('archive-target').onchange();
     expect(get('archive-actions').hidden).toBe(true);
     confirm.mockReturnValue(true);
     await get('archive-delete').onclick();

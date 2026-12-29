@@ -2,46 +2,27 @@
 //! checkpoint, inline updates and files used for recovery never enter a plan.
 use crate::image_store::ImageRef;
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 pub const CHANGED: &str = "云端快照或保留规则已变化，请重新预览";
 pub const INVALID: &str = "无法确认云端数据库和同步记录完整，已停止清理";
 
-#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
-pub struct Policy {
-    pub automatic: bool,
+#[derive(Clone, Copy, Serialize)]
+struct Policy {
     recent: u16,
     days: u16,
     weeks: u16,
     months: u16,
 }
 
-impl Default for Policy {
-    fn default() -> Self {
-        Self {
-            automatic: false,
-            recent: 5,
-            days: 7,
-            weeks: 4,
-            months: 6,
-        }
-    }
-}
-
-impl Policy {
-    pub fn validate(self) -> Result<(), String> {
-        if !(1..=1000).contains(&self.recent)
-            || self.days > 366
-            || self.weeks > 104
-            || self.months > 120
-        {
-            return Err("请保留 1–1000 份近期快照，日、周、月的上限分别是 366、104、120".into());
-        }
-        Ok(())
-    }
-}
+const POLICY: Policy = Policy {
+    recent: 5,
+    days: 7,
+    weeks: 4,
+    months: 6,
+};
 
 pub enum Action<'a> {
     Preview,
@@ -69,7 +50,6 @@ pub struct Preview {
 pub struct Job<'a> {
     pub repair_dir: Option<&'a std::path::Path>,
     pub location: &'a str,
-    pub policy: Policy,
     pub action: Action<'a>,
 }
 
@@ -144,7 +124,6 @@ impl Job<'_> {
         head: &str,
         mut entries: Vec<(File, String)>,
     ) -> Result<Preview, String> {
-        self.policy.validate()?;
         let hash = clock["database_sha256"]
             .as_str()
             .filter(|s| crate::image_store::valid_hash(s))
@@ -168,7 +147,7 @@ impl Job<'_> {
             .with_timezone(&Local)
             .naive_local();
         if let Action::Automatic(expected) = self.action {
-            if !self.policy.automatic || expected != hash || clock["version"] != 2 {
+            if expected != hash || clock["version"] != 2 {
                 return Err(CHANGED.into());
             }
         }
@@ -182,7 +161,7 @@ impl Job<'_> {
         let token = crate::sync_delta::hash(
             &serde_json::to_vec(&(
                 self.location,
-                self.policy,
+                POLICY,
                 head,
                 clock,
                 today.to_string(),
@@ -201,7 +180,7 @@ impl Job<'_> {
             .map(|(f, _)| f)
             .filter(|f| archive_name(&f.name).is_some() && f.size >= 512 && f.size % 512 == 0)
             .collect();
-        let keep = selected(self.policy, &files, today, checkpoint);
+        let keep = selected(POLICY, &files, today, checkpoint);
         files.retain(|f| !keep.contains(&f.name));
         Ok(Preview {
             kept: keep.len(),
@@ -421,7 +400,6 @@ mod tests {
         ];
         let files = all.iter().rev().map(|s| file(s)).collect::<Vec<_>>();
         let policy = Policy {
-            automatic: false,
             recent: 2,
             days: 2,
             weeks: 2,
@@ -435,45 +413,27 @@ mod tests {
             days: 0,
             weeks: 0,
             months: 0,
-            ..policy
         };
         let kept = selected(only_recent, &files, today, head);
         assert_eq!(kept, HashSet::from([0, 9, 10].map(|i| file(all[i]).name)));
     }
 
     #[test]
-    fn confirmation_bound_to_inventory_policy_and_checkpoint() {
-        let policy = Policy {
-            automatic: false,
-            recent: 1,
-            days: 0,
-            weeks: 0,
-            months: 0,
-        };
-        assert!(Policy {
-            recent: 0,
-            ..policy
-        }
-        .validate()
-        .is_err());
+    fn confirmation_bound_to_inventory_and_checkpoint() {
         let job = Job {
             repair_dir: None,
             location: "a",
-            policy,
             action: Action::Preview,
         };
         let hash = "a".repeat(64);
         let mut clock =
             serde_json::json!({"version":2,"database_sha256":hash,"updated_ms":1735689600000i64});
         let inventory = || {
-            vec![
-                (file("20221231_120000"), "old".to_string()),
-                (file("20231231_120000"), "new".to_string()),
-            ]
+            (1..=6).map(|i| (file(&format!("20221231_12000{i}")), i.to_string())).collect()
         };
         let preview = job.plan(&clock, "head", inventory()).unwrap();
         assert_eq!(preview.files.len(), 1);
-        assert_eq!(preview.kept, 1);
+        assert_eq!(preview.kept, 5);
         assert_eq!(job.limit(), 0);
         let confirm = Job {
             action: Action::Confirm(&preview.token),
@@ -488,21 +448,8 @@ mod tests {
             action: Action::Automatic(&hash),
             ..job
         };
-        assert!(auto.plan(&clock, "head", inventory()).is_err());
-        let auto = Job {
-            policy: Policy {
-                automatic: true,
-                ..policy
-            },
-            ..auto
-        };
         assert!(auto.plan(&clock, "head", inventory()).is_ok());
         assert_eq!(auto.limit(), 12);
-        let updated = Job {
-            policy: Policy::default(),
-            ..confirm
-        };
-        assert!(updated.plan(&clock, "head", inventory()).is_err());
         clock["checkpoint_pending"] = serde_json::json!(hash);
         assert!(auto.plan(&clock, "head", inventory()).is_err());
     }

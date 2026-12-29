@@ -295,35 +295,21 @@
           <button id="cloud-recover-local" class="backup-secondary" type="button">用本地重建云端</button>
         </div>
       </section>
-      <div><h3 id="location-title">备份位置</h3>
-        <p class="hint">双向主库自动同步时优先上传增量，自动合并互不冲突的修改。要生成完整快照并校验、修复上传端的图片，请在资料最新的设备上点「同步全部」。从库只用于备份。主库确认的版本有变化时，每小时自动备份一次，也可点「立即备份」。即使从库版本更新或内容不同，也会直接覆盖，不会还原到本机。临时失败后 5 分钟重试，授权过期或文件校验失败时暂停。编辑位置或授权期间不会启动新同步。开启自动同步后，启动时和每小时检查主库，修改后等待 60 秒同步，最小化时缩短至 5 秒。</p>
-      </div>
+      <h3 id="location-title">备份位置</h3>
       <div id="locations"></div>
       <details id="archive-settings" class="backup-help" hidden>
-        <summary>历史快照保留策略</summary>
-        <form id="archive-form">
-          <fieldset id="archive-fields">
+        <summary>历史快照清理</summary>
+        <fieldset id="archive-fields">
+          <div class="field-action">
             <label>备份位置<select id="archive-target"></select></label>
-            <div class="archive-counts">
-              <label>最近几份<input name="recent" type="number" required min="1" max="1000"></label>
-              <label>近几天<input name="days" type="number" required min="0" max="366"></label>
-              <label>近几周<input name="weeks" type="number" required min="0" max="104"></label>
-              <label>近几个月<input name="months" type="number" required min="0" max="120"></label>
-            </div>
-            <p class="hint">每天、每周、每月各保留最后一份，与最近几份合并去重。填 0 可关闭对应周期。周一为每周第一天。</p>
-            <label class="mcp-switch"><input id="archive-auto" type="checkbox">写入新完整快照后自动清理此位置</label>
-            <p class="hint">预览和清理前会试还原当前数据库与拟保留的快照，并校验此网盘中的图片。发现缺失或损坏时，会从本机或其他已连接网盘自动修复。校验和修复可能消耗较多流量。删除前还会核验待删除的文件，校验失败时停止清理。自动清理每次最多删除 12 份，不删除图片或本地备份。</p>
-            <div class="backup-buttons">
-              <button class="backup-secondary" type="submit" id="archive-save">保存策略</button>
-              <button class="backup-secondary" type="button" id="archive-preview">预览清理</button>
-            </div>
-            <div id="archive-status" role="status"></div>
-            <ul id="archive-files" aria-label="待删除的历史快照" hidden></ul>
-            <div class="backup-buttons" id="archive-actions" hidden>
-              <button class="backup-secondary" type="button" id="archive-delete">删除以上快照</button>
-            </div>
-          </fieldset>
-        </form>
+            <button class="backup-secondary" type="button" id="archive-preview">预览清理</button>
+          </div>
+          <div id="archive-status" role="status"></div>
+          <ul id="archive-files" aria-label="待删除的历史快照" hidden></ul>
+          <div class="backup-buttons" id="archive-actions" hidden>
+            <button class="backup-secondary" type="button" id="archive-delete">删除以上快照</button>
+          </div>
+        </fieldset>
       </details>
       <p id="cloud-progress-text" role="status"></p>
       <div id="cloud-progress-container" class="cloud-progress" hidden><progress id="cloud-progress" max="100" aria-label="云端同步进度"></progress><span id="cloud-progress-percent" aria-hidden="true"></span></div>

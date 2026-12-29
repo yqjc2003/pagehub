@@ -60,6 +60,7 @@ pub struct SyncPlan {
     pub staged_hash: Option<String>,
     pub checkpoint: Option<String>,
     pub archived: bool,
+    pub image_snapshot: Option<tempfile::TempDir>,
     pub conflict_reason: Option<String>,
     pub replica: Option<i64>,
     pub started: Option<i64>,
