@@ -174,7 +174,7 @@ PageHub 已内置 OneDrive 应用 ID，使用者无需注册 Azure。在「备�
 
 PageHub 通过 Microsoft Graph 读写[应用文件夹](https://learn.microsoft.com/graph/onedrive-sharepoint-appfolder)，通常为 `Apps/PageHub/`。设备间需要使用同一应用 ID 和同一账号。数据库快照上限为 512 MiB，图片独立保存。Windows 使用当前用户的 DPAPI 加密保存令牌。移除位置会清除本机配置，云端文件仍会保留。可在 Microsoft 账号中撤销授权。
 
-OneDrive 作为主库或从库时，PageHub 在覆盖 `pagehub.db` 前会先将旧库归档到同一目录。文件名与百度网盘一致，按旧库的更新时间命名为 `pagehub_YYYYMMDD_HHMMSS.db`。同秒的不同版本会追加 `_2`、`_3` 等序号。归档失败会停止覆盖。默认保留所有历史文件，可按位置开启清理。
+OneDrive 作为主库或从库时，PageHub 在覆盖 `pagehub.db` 前会先将旧库归档到同一目录。文件名与百度网盘一致，按旧库的更新时间命名为 `pagehub_YYYYMMDD_HHMMSS.db`。同秒的不同版本会追加 `_2`、`_3` 等序号。归档失败会停止覆盖。历史快照按下述统一固定策略自动清理；需要长期保留的里程碑备份应复制到应用管理目录之外。
 
 ### 历史快照保留策略
 
