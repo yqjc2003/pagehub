@@ -155,6 +155,89 @@ describe('浏览器扩展', () => {
   });
 });
 
+describe('收录传输边界与并发状态', () => {
+  const url = 'https://example.com/article';
+  const tab = { id: 1, url };
+  function setup() {
+    const listener = { addListener: vi.fn() };
+    const page = { url, title: '文章', html: '<p>正文</p>', text: '', metadata: '', readyToSave: true };
+    const executeScript = vi.fn().mockResolvedValue([{ result: page }]);
+    const send = vi.fn().mockResolvedValue({ ok: true, data: { status: 'created' } });
+    const action = {
+      onClicked: listener, setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn(), setTitle: vi.fn(),
+    };
+    const runtime = { onInstalled: listener, onMessage: listener, ...nativeApi(send) };
+    const chrome = {
+      runtime, action, i18n: { getMessage: (key: string) => key },
+      contextMenus: { onClicked: listener }, scripting: { executeScript },
+    };
+    const functions = runInNewContext(script + '\n({ capture, captureAndReport, capturePorts, savePage, latestCapture })', { chrome, URL, TextEncoder });
+    return { ...functions, page, executeScript, send, action, runtime };
+  }
+
+  it('整篇收录以 UTF-8 字节计量正文，不把过大中文正文交给本机', async () => {
+    const task = setup();
+    task.page.html = '文'.repeat(Math.floor(2 * 1024 * 1024 / 3) + 1);
+    await expect(task.capture(tab)).rejects.toThrow('articleTooLarge');
+    expect(task.send).not.toHaveBeenCalled();
+    task.page.html = 'x'.repeat(2 * 1024 * 1024);
+    // The first capture deletes readyToSave; subsequent calls use a fresh payload.
+    task.page.readyToSave = true;
+    await expect(task.capture(tab)).resolves.toBe('saved');
+    expect(task.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('校验其他浏览器正文入口、文本和元数据与 Rust 限制一致', async () => {
+    const task = setup();
+    await expect(task.savePage(url, { readme: '文'.repeat(699051) })).rejects.toThrow('articleTooLarge');
+    await expect(task.savePage(url, { metadata: '文'.repeat(128001) })).rejects.toThrow('tooLarge');
+    await expect(task.savePage(url, { text: '文'.repeat(8001) })).rejects.toThrow('tooLarge');
+    expect(task.send).not.toHaveBeenCalled();
+  });
+
+  it('关闭标签页造成的同步或异步徽标错误不影响收录', async () => {
+    const task = setup();
+    task.action.setBadgeText.mockRejectedValue(new Error('No tab with id'));
+    task.action.setTitle.mockImplementation(() => { throw new Error('No tab with id'); });
+    await expect(task.captureAndReport(tab)).resolves.toEqual({ ok: true, title: 'saved' });
+    expect(task.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('同一标签页第二次收录的结果不被先前的慢操作覆盖', async () => {
+    const task = setup();
+    let completeFirst!: (title: string) => void;
+    const first = task.captureAndReport(tab, () => new Promise(resolve => { completeFirst = resolve; }));
+    const second = task.captureAndReport(tab, async () => 'second');
+    await expect(second).resolves.toEqual({ ok: true, title: 'second' });
+    completeFirst('first');
+    await expect(first).resolves.toEqual({ ok: true, title: 'first' });
+    expect(task.action.setTitle).toHaveBeenLastCalledWith({ tabId: tab.id, title: 'second' });
+    expect(task.latestCapture.size).toBe(0);
+  });
+
+  it('本机回复缺少数据或异常断开时，显示可读错误，不产生虚假成功', async () => {
+    const task = setup();
+    task.send.mockResolvedValueOnce({ ok: true });
+    await expect(task.savePage(url, task.page)).rejects.toThrow('failed');
+    task.send.mockRejectedValueOnce(new Error('closed'));
+    await expect(task.savePage(url, task.page)).rejects.toThrow('unavailable');
+    const lastPort = [...task.capturePorts][0];
+    lastPort.disconnect();
+    expect(task.capturePorts.size).toBe(0);
+  });
+
+  it('发送失败且端口已关闭时仍释放端口并统一为连接错误', async () => {
+    const task = setup();
+    vi.spyOn(task.runtime, 'connectNative').mockImplementation(() => ({
+      onMessage: { addListener: vi.fn() }, onDisconnect: { addListener: vi.fn() },
+      postMessage() { throw new Error('Port closed'); },
+      disconnect() { throw new Error('Already disconnected'); },
+    }));
+    await expect(task.savePage(url, task.page)).rejects.toThrow('unavailable');
+    expect(task.capturePorts.size).toBe(0);
+  });
+});
+
 describe('收录指定元素', () => {
   function setup() {
     const tab = { id: 3, url: 'https://github.com/user/project' };
