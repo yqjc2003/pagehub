@@ -3,119 +3,233 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="PageHub 把网页、笔记和批注收进本地资料库。离线阅读，在上次停下的地方继续。">
-  <meta name="theme-color" content="#fcfcf9">
+  <meta name="description" content="PageHub 是本地优先的网页收藏与阅读应用。收录网页、离线阅读、标注摘录、整理灵感，让值得记住的内容随时可以找回。">
+  <meta name="theme-color" content="#f7f8f4">
+  <meta property="og:title" content="PageHub — 给每一次阅读，留一处归宿">
+  <meta property="og:description" content="收藏网页、离线阅读、记录灵感。资料库始终在你的电脑上。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://pagehub.sxyicheng.tech/">
+  <link rel="canonical" href="https://pagehub.sxyicheng.tech/">
   <link rel="icon" href="icon.png">
   <link rel="stylesheet" href="style.css">
   <title>PageHub — All You Need Is Calm.</title>
 </head>
 <body>
+  <a class="skip-link" href="#top">跳到主要内容</a>
   <header class="mast wrap">
-    <a class="brand" href="#top"><img src="icon.png" width="34" height="34" alt="">PageHub</a>
-    <nav aria-label="主导航"><a href="#library">功能</a><a href="#connections">接入方式</a><a href="https://github.com/yqjc2003/catch-linger">GitHub ↗</a></nav>
+    <a class="brand" href="#top" aria-label="PageHub 首页"><img src="icon.png" width="36" height="36" alt="">PageHub</a>
+    <nav aria-label="主导航">
+      <a href="#library">功能</a>
+      <a href="#connections">接入方式</a>
+      <a href="https://github.com/yqjc2003/pagehub">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+    <a class="nav-download" href="https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe">下载 Windows 版 <span aria-hidden="true">↓</span></a>
   </header>
 
   <main id="top">
-    <section class="hero wrap">
+    <section class="hero wrap" aria-labelledby="hero-title">
       <div class="intro">
-        <h1 lang="en">All You Need<br>Is Calm.</h1>
-        <p class="summary">把打开的标签页，收成自己的书架。</p>
-        <p class="details">在 PageHub 收藏网页、离线读完长文，再把读到一半冒出的念头写在原文旁边。</p>
-        <a class="download" href="https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe"><span aria-hidden="true">↓</span> 下载 Windows 版</a>
-        <p class="platform">Windows x64 安装程序</p>
+        <p class="eyebrow"><span class="status-dot"></span> 本地优先的个人阅读空间</p>
+        <h1 id="hero-title">给每一次阅读，<br>留一处<span>归宿。</span></h1>
+        <p class="motto" lang="en">All You Need Is Calm.</p>
+        <p class="details">把值得留下的网页收进 PageHub，离线读完，随手批注，让灵感不再散落在无数个标签页里。</p>
+        <div class="actions">
+          <a class="download" href="https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe">下载 Windows 版 <span aria-hidden="true">↓</span></a>
+          <a class="subtle-link" href="#connections">安装浏览器扩展 <span aria-hidden="true">→</span></a>
+        </div>
+        <p class="platform">Windows x64 · 无需在线账户</p>
       </div>
 
-      <div class="frame">
-        <div class="app">
-          <div class="app-list">
-            <div class="app-bar">
-              <strong>首页</strong>
-              <label class="app-search">
-                <span style="position:absolute;left:-9999px">搜索收藏</span>
-                <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>
-                <input type="search" placeholder="搜索收藏" readonly>
-              </label>
-            </div>
-
-            <div class="entries" aria-label="示例收藏"></div>
+      <div class="preview-shell">
+        <div class="preview-label"><span><span class="status-dot"></span> 产品界面 · 可交互示例</span><span lang="en">YOUR READING SPACE</span></div>
+        <div class="frame">
+          <div class="window-bar">
+            <div class="window-name"><img src="icon.png" width="18" height="18" alt=""> PageHub</div>
+            <span class="window-controls" aria-hidden="true">−　□　×</span>
           </div>
-
-          <div class="app-reader">
-            <div class="app-bar">
-              <strong>阅读区</strong>
-              <span>界面示例</span>
-              <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+          <div class="app">
+            <aside class="app-sidebar" aria-label="应用导航示意">
+              <span class="app-section-label">资料库</span>
+              <span class="sidebar-active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3Z"/></svg>首页</span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 9c0 4.4-8.8 10.3-8.8 10.3S3.2 13.4 3.2 9a4.5 4.5 0 0 1 8.8-1 4.5 4.5 0 0 1 8.8 1Z"/></svg>喜欢</span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9v12h14V9M3 4h18v5H3Zm6 9h6"/></svg>归档</span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 14.7 9l6.5 3-6.5 2.6L12 21l-2.7-6.4L3 12l6.3-3Z"/></svg>灵感</span>
+              <span class="app-section-label tags-label">标签</span>
+              <span><i class="tag-dot tag-dot-green"></i>人工智能</span>
+              <span><i class="tag-dot tag-dot-gold"></i>心理学</span>
+              <span><i class="tag-dot tag-dot-blue"></i>天文学</span>
+              <span class="demo-local"><span class="status-dot"></span> 本地资料库</span>
+            </aside>
+            <div class="app-list">
+              <div class="app-bar">
+                <strong>首页</strong>
+                <label class="app-search">
+                  <span class="sr-only">搜索示例收藏</span>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>
+                  <input type="search" placeholder="搜索收藏">
+                </label>
+              </div>
+              <p class="list-count" aria-live="polite">3 条收藏</p>
+              <div class="entries" aria-label="示例收藏"></div>
+              <p class="empty-list" hidden>没有找到匹配的收藏。</p>
             </div>
-
-            <div class="views" role="group" aria-label="切换阅读示例">
-              <button type="button" aria-pressed="true" data-view="article">正文</button>
-              <button type="button" aria-pressed="false" data-view="notes">批注</button>
-              <button type="button" aria-pressed="false" data-view="saved">收藏</button>
-            </div>
-
-            <div class="reading" aria-live="polite">
-              <h2></h2>
-              <a target="_blank" rel="noopener"></a>
-              <div id="article"></div>
-              <p id="notes" hidden></p>
-              <p id="saved" hidden></p>
+            <div class="app-reader">
+              <div class="app-bar">
+                <strong>阅读区</strong>
+                <span class="reader-status"><span class="status-dot"></span> 已保存</span>
+              </div>
+              <div class="views" role="group" aria-label="切换阅读示例">
+                <button type="button" aria-pressed="true" aria-controls="article" data-view="article">正文</button>
+                <button type="button" aria-pressed="false" aria-controls="notes" data-view="notes">批注</button>
+                <button type="button" aria-pressed="false" aria-controls="saved" data-view="saved">收藏</button>
+              </div>
+              <p class="reader-empty" role="status" hidden>试试其他关键词，或清空搜索。</p>
+              <div class="reading" aria-live="polite">
+                <div class="article-meta" id="reading-meta">文章 · 离线可读</div>
+                <h2></h2>
+                <a target="_blank" rel="noopener noreferrer"></a>
+                <div id="article"></div>
+                <section id="notes" hidden aria-label="示例批注">
+                  <p class="note-label">我的笔记</p>
+                  <p class="note-text"></p>
+                </section>
+                <div id="saved" hidden></div>
+              </div>
             </div>
           </div>
+        </div>
+        <p class="preview-hint">试试搜索、切换收藏或查看批注。示例内容为演示摘要。</p>
+      </div>
+    </section>
+
+    <div class="principles wrap" aria-label="产品特点">
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 15h18M7 17.5h2"/></svg>本机 SQLite 资料库</span>
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6M4 4v16h16"/></svg>离线阅读已存正文与图片</span>
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 14.5 9.5 21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>AI 能力按需启用</span>
+    </div>
+
+    <section class="section wrap" id="library" aria-labelledby="library-title">
+      <header class="section-heading">
+        <div><p class="eyebrow">01 / 阅读工作流</p><h2 id="library-title">收得轻松，<br>读得专注。</h2></div>
+        <p>从发现一篇文章到形成自己的思考，PageHub 把收藏、阅读、灵感和整理串成一条连续的路径。</p>
+      </header>
+      <div class="feature-grid">
+        <article class="feature feature-capture">
+          <div class="feature-copy">
+            <p class="feature-index">01 · 收录</p>
+            <h3>值得留下的，一键收藏。</h3>
+            <p>收藏文章、网站、视频简介或代码库 README，也可手写 HTML、Markdown。支持收录全文或指定页面元素。通过新版浏览器扩展收录后，正文整理可在后台完成。</p>
+          </div>
+          <div class="capture-visual" aria-hidden="true">
+            <div class="capture-sheet">
+              <svg viewBox="0 0 24 24"><path d="M14 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-9l-7-7ZM14 3v7h7M7 14h10M7 17h7"/></svg>
+              <div><strong>一篇想慢慢读的文章</strong><span>正文 · 图片 · 来源</span></div><span class="saved-check">✓</span>
+            </div>
+            <div class="capture-types"><span>网页</span><span>Markdown</span><span>视频</span><span>README</span></div>
+          </div>
+        </article>
+        <article class="feature feature-reading">
+          <div class="feature-copy">
+            <p class="feature-index">02 · 阅读</p>
+            <h3>回到上一次停下的地方。</h3>
+            <p>调整字体、字号与阅读底色，自动记录阅读位置。已保存的正文和图片，无需网络也能继续读。</p>
+          </div>
+          <div class="reading-visual" aria-hidden="true">
+            <div class="reading-controls"><span>Aa</span><i></i><i></i><i></i></div>
+            <div class="book-lines"><i></i><i></i><i></i><i></i></div>
+            <span class="progress-label"><i></i> 上次阅读位置</span>
+          </div>
+        </article>
+        <article class="feature feature-inspiration">
+          <div class="feature-copy">
+            <p class="feature-index">03 · 灵感</p>
+            <h3>让念头回到它的出处。</h3>
+            <p>在已收藏的正文里添加批注，或在浏览器选中文字直接收成独立灵感。文章与灵感共享标签，随时回到原文。</p>
+          </div>
+          <div class="inspiration-visual" aria-hidden="true">
+            <p class="quote-visual">“把阅读变成日常，<mark>把思考留下来。</mark>”</p>
+            <div class="mini-note"><span class="note-mark">✳</span><div><strong>我的灵感</strong><p>先记下，再慢慢连接。</p><small>阅读 · 日常</small></div></div>
+          </div>
+        </article>
+        <article class="feature feature-search">
+          <div class="feature-copy">
+            <p class="feature-index">04 · 整理</p>
+            <h3>记得几个字，就能找回。</h3>
+            <p>中文全文搜索可匹配标题、摘要、标签和正文，多个关键词与标签组合筛选。也可以导出 Markdown 或 PDF。</p>
+          </div>
+          <div class="search-visual" aria-hidden="true">
+            <div class="mini-search"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><span>Rust 并发</span><span>⌕</span></div>
+            <div class="mini-result"><strong>Rust 的异步与并发</strong><small>正文命中 · 技术学习</small></div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="connection-band" id="connections" aria-labelledby="connections-title">
+      <div class="wrap section">
+        <header class="section-heading">
+          <div><p class="eyebrow">02 / 开始使用</p><h2 id="connections-title">从哪里看到，<br>就从哪里收。</h2></div>
+          <p>适配日常浏览器，也为你的 AI Agent 提供本地入口。先安装最新版 Windows 客户端，即可连接你的工作流。</p>
+        </header>
+        <div class="connection-grid">
+          <article class="connection-card">
+            <span class="connection-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18M6 6.5h.1m3 0h.1"/></svg></span>
+            <h3>浏览器扩展</h3>
+            <p>点击扩展图标收录当前网页，或右键保存选中的文字灵感。配套新版客户端与 0.5.0 或以上扩展，收录确认无需等待后台处理完成。</p>
+            <div class="store-links">
+              <a href="https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj"><span class="store-icon chrome-icon" aria-hidden="true"></span><span>Chrome<small>应用商店</small></span><span aria-hidden="true">↗</span></a>
+              <a href="https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk"><span class="store-icon edge-icon" aria-hidden="true">E</span><span>Edge<small>加载项</small></span><span aria-hidden="true">↗</span></a>
+              <a href="https://addons.mozilla.org/firefox/addon/pagehub/"><span class="store-icon firefox-icon" aria-hidden="true">F</span><span>Firefox<small>附加组件</small></span><span aria-hidden="true">↗</span></a>
+            </div>
+          </article>
+          <article class="connection-card">
+            <span class="connection-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5-5 7 5 7m8-14 5 7-5 7M14 4l-4 16"/></svg></span>
+            <h3>Agent 与 MCP</h3>
+            <p>通过 PageHub Skill 或本地 MCP，让可信的 Agent 收录网址、检索收藏并按权限读取文章正文与批注。</p>
+            <div class="tech-chip-list"><span>PageHub Skill</span><span>Streamable HTTP</span><span>stdio MCP</span></div>
+            <dl class="agent-tools">
+              <div><dt><code>pagehub_save</code></dt><dd>收录网址</dd></div>
+              <div><dt><code>pagehub_search</code></dt><dd>检索收藏</dd></div>
+              <div><dt><code>pagehub_read</code></dt><dd>按权限阅读</dd></div>
+            </dl>
+            <a class="subtle-link" href="https://github.com/yqjc2003/pagehub/tree/main/skills/pagehub">查看 PageHub Skill <span aria-hidden="true">↗</span></a>
+          </article>
         </div>
       </div>
     </section>
 
-    <section class="library" id="library">
-      <div class="wrap spread">
-        <h2>读过的，还能找回来。</h2>
-        <div class="chapters">
-          <article>
-            <h3>把这一页留下</h3>
-            <p>收录文章、视频（含封面图）与代码库 README，也可以直接写 Markdown 笔记。正文和已保存的图片都能离线打开。</p>
-          </article>
-          <article>
-            <h3>从上次那一行接着读</h3>
-            <p>选好字体和底色，PageHub 会记住阅读位置。选中文字或代码就能写批注，回到笔记里还能找到对应的文章。</p>
-          </article>
-          <article>
-            <h3>用记得的几个字找它</h3>
-            <p>按标题、标签或正文搜索，用多个标签缩小范围。想带走某一篇，可以导出 Markdown 或 PDF。</p>
-          </article>
-        </div>
+    <section class="section wrap privacy-section" aria-labelledby="privacy-title">
+      <div class="privacy-image" role="img" aria-label="窗边阳光下摊开的书"></div>
+      <div class="privacy-copy">
+        <p class="eyebrow">03 / 本地优先</p>
+        <h2 id="privacy-title">资料库属于你。</h2>
+        <p>无需注册在线账户，收藏与灵感保存在你的电脑上。可以导出本地备份，或接入自己的 OneDrive、百度网盘或 WebDAV。</p>
+        <p>配置兼容的 AI 服务后可选用摘要与标签功能；启用时，参与分析的内容会发送给你配置的服务。</p>
+        <a class="subtle-link" href="https://github.com/yqjc2003/pagehub/blob/main/README.md">阅读完整使用文档 <span aria-hidden="true">↗</span></a>
       </div>
     </section>
 
-    <section class="wrap connections" id="connections">
-      <h2>从哪里看到，就从哪里收。</h2>
-      <div class="pair">
-        <article>
-          <h3>浏览器扩展</h3>
-          <p>先安装最新版 Windows 客户端，再用 Chrome、Edge 或 Firefox 打开对应商店添加扩展。点击扩展图标，即可将当前网页收进本机资料库。</p>
-          <div class="store-links">
-            <a href="https://chromewebstore.google.com/detail/kdifiohjoggipnfbbhkhlkdkomaekajj">Chrome 应用商店 ↗</a>
-            <a href="https://microsoftedge.microsoft.com/addons/detail/phnicdbfpkjcbfgfbgijaaclmfncibdk">Microsoft Edge 加载项 ↗</a>
-            <a href="https://addons.mozilla.org/firefox/addon/pagehub/">Firefox 附加组件 ↗</a>
-          </div>
-        </article>
-        <article>
-          <h3>Agent 与 MCP</h3>
-          <p>把链接交给你的 Agent。通过 PageHub Skill 或本地 MCP 收录，也可以让 Agent 搜索已有收藏。</p>
-          <a href="https://github.com/yqjc2003/catch-linger/tree/main/skills/pagehub">查看 PageHub Skill ↗</a>
-        </article>
+    <section class="closing wrap" aria-label="下载 PageHub">
+      <div>
+        <p class="eyebrow">PAGEHUB · ALL YOU NEED IS CALM</p>
+        <h2>留下一点时间，给真正想读的内容。</h2>
       </div>
-      <aside class="local">
-        <h3>资料库在你的电脑上。</h3>
-        <p>无需在线账户。需要备份时，可以导出本地文件，或连接自己的 WebDAV、百度网盘或 OneDrive。配置 AI 服务后，也可以生成摘要和标签。</p>
-        <a href="https://github.com/yqjc2003/catch-linger/blob/main/README.md">阅读使用文档 ↗</a>
-      </aside>
+      <div class="closing-actions">
+        <a class="download" href="https://github.com/yqjc2003/pagehub/releases/latest/download/PageHub-Windows-Setup.exe">下载 Windows 版 <span aria-hidden="true">↓</span></a>
+        <a class="subtle-link" href="https://github.com/yqjc2003/pagehub/releases">查看版本与构建记录 <span aria-hidden="true">↗</span></a>
+      </div>
     </section>
   </main>
 
   <footer class="wrap">
-    <a class="brand" href="#top">PageHub</a>
-    <a href="privacy.html">隐私政策</a>
+    <a class="brand" href="#top"><img src="icon.png" width="28" height="28" alt="">PageHub</a>
+    <nav aria-label="页脚导航">
+      <a href="https://github.com/yqjc2003/pagehub">GitHub</a>
+      <a href="privacy.zh-CN.html">隐私政策（中文）</a>
+      <a href="privacy.html" lang="en">Privacy EN</a>
+    </nav>
     <span lang="en">All You Need Is Calm.</span>
   </footer>
-  <script src="preview.js"></script>
+  <script src="preview.js" defer></script>
 </body>
 </html>
