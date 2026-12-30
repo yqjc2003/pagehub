@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from '../../src/library-filter.mjs';
+import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows, tagCatalog } from '../../src/library-filter.mjs';
 
 describe('桌面收藏筛选', () => {
   it('保留后端相关性顺序，仍可选择时间排序', () => {
@@ -97,5 +97,31 @@ describe('桌面收藏筛选', () => {
     expect(countTagItems(items, 'liked', '工具')).toBe(1);
     expect(countTagItems(items, 'archive', '工具')).toBe(1);
     expect(countTagItems(items, 'notes', '工具')).toBe(0);
+  });
+});
+
+describe('标签目录单次统计', () => {
+  it('按入口统计数量但保留全部文章的首次/最近使用时间，并去重大小写', () => {
+    const items = [
+      { tags: ['A', 'a', 'B'], created_at: '2026-01-02', archived: false },
+      { tags: ['a'], created_at: '2026-01-01', archived: true },
+      { tags: ['B'], created_at: '2026-01-03', archived: false },
+    ];
+    const names = ['A', 'B', 'C'];
+    expect(tagCatalog(names, items, 'unread', [], 'count').map(x => [x.name, x.count])).toEqual([['B', 2], ['A', 1], ['C', 0]]);
+    expect(tagCatalog(names, items, 'unread', [], 'oldest').map(x => x.name)).toEqual(['C', 'A', 'B']);
+    expect(tagCatalog(names, items, 'unread', [], 'newest').map(x => x.name)).toEqual(['B', 'A', 'C']);
+    expect(tagCatalog(names, items, 'unread', [], 'recent').map(x => x.name)).toEqual(['B', 'A', 'C']);
+  });
+
+  it('灵感统计逐条摘录和笔记，不把来源文章自身标签混入', () => {
+    const clip = { id: 'clip', tags: ['A'], created_at: '2026-01-03', inspiration: {} };
+    const article = { id: 'article', tags: ['来源'], created_at: '2026-01-01' };
+    const notes = [{ item_id: 'article', tags: ['a'], created_at: '2026-01-02' }, { item_id: 'article', tags: ['A','a'], created_at: '2026-01-04' }];
+    const groups = inspirationGroups([clip, article], notes);
+    expect(tagCatalog(['A', '来源'], [], 'notes', groups, 'count')).toEqual([
+      { name: 'A', count: 3, first: '2026-01-02', last: '2026-01-04' },
+      { name: '来源', count: 0, first: '', last: '' },
+    ]);
   });
 });

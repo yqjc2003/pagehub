@@ -3,7 +3,7 @@ import { parseBookmarks } from './bookmarks.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
-import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
+import { tagCatalog, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
 import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from './cloud-scheduler.mjs';
 import { initColumnResize } from './column-resize.mjs';
@@ -12,6 +12,8 @@ import { readerNoticePresentation } from './reader-notice.mjs';
 import { repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
+import { initSettingsHub } from './settings-hub.mjs';
+import { noteTime, collectionDate } from './collection-date.mjs';
 
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 document.querySelector('#window-minimize').addEventListener('click', () => appWindow.minimize());
@@ -22,22 +24,16 @@ document.querySelectorAll('[data-resize]').forEach((edge) => edge.addEventListen
 }));
 
 initColumnResize(document.querySelector('.workspace'));
+initSettingsHub(document);
 
-const brand = document.querySelector('.brand-button');
-brand.addEventListener('mousedown', (event) => {
-  if (event.button === 0 && event.detail === 1) appWindow.startDragging();
-});
 const libraryToolbar = document.querySelector('.library-toolbar');
-for (const area of [libraryToolbar, document.querySelector('.reader-actions')]) {
+for (const area of [document.querySelector('.window-drag-area'), libraryToolbar, document.querySelector('.reader-actions')]) {
   area.addEventListener('mousedown', (event) => {
     if (event.button !== 0 || event.target.closest('button, input, select, textarea, a, summary, details')) return;
     if (event.detail === 2) appWindow.toggleMaximize();
     else if (event.detail === 1) appWindow.startDragging();
   });
 }
-new ResizeObserver(() => {
-  libraryToolbar.style.setProperty('--brand-height', `${brand.getBoundingClientRect().height}px`);
-}).observe(brand);
 
 const compactNavigation = window.matchMedia('(max-width: 820px)');
 const sidebar = document.querySelector('#sidebar');
@@ -579,8 +575,6 @@ document.querySelector('#cloud-auth-finish').addEventListener('click', async () 
 const aboutDialog = document.querySelector('#about-dialog');
 const aboutStatus = document.querySelector('#about-status');
 document.querySelector('#open-about').addEventListener('click', async () => {
-  document.querySelector('#settings-menu').open = false;
-  document.querySelector('#settings-menu summary').focus();
   aboutStatus.textContent = '';
   aboutDialog.showModal();
   const version = document.querySelector('#about-version');
@@ -603,7 +597,6 @@ for (const link of aboutDialog.querySelectorAll('a')) {
 
 const extensionStatus = document.querySelector('#extension-status');
 document.querySelector('#open-extension').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   extensionStatus.textContent = '';
   document.querySelector('#extension-dialog details').open = false;
   document.querySelector('#extension-dialog').showModal();
@@ -667,7 +660,6 @@ function positionItemMenu(more, menu) {
 const libraryMessage = document.querySelector('#library-message');
 document.querySelector('#library-notice-dismiss').addEventListener('click', () => { libraryMessage.textContent = ''; });
 document.querySelector('#backup-now').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   document.querySelector('#backup-form').reset();
   document.querySelector('#backup-message').textContent = '';
   document.querySelector('#backup-message').hidden = true;
@@ -838,7 +830,7 @@ const bulkSourceDetails = {
   youtube: ['YouTube 播放列表', '收录公开播放列表中的视频。', '播放列表链接或 ID', 'https://www.youtube.com/playlist?list=…'],
   bilibili: ['哔哩哔哩收藏夹', '收录公开收藏夹中的视频。', '收藏夹链接或 ID', '收藏夹链接，或 fid 后的数字'],
 };
-document.querySelector('#open-bookmark-import').addEventListener('click', () => { document.querySelector('#settings-menu').open = false; bookmarkImportMessage.textContent = ''; bookmarkImportDialog.showModal(); });
+document.querySelector('#open-bookmark-import').addEventListener('click', () => { bookmarkImportMessage.textContent = ''; bookmarkImportDialog.showModal(); });
 document.querySelector('#close-bookmark-import').addEventListener('click', () => bookmarkImportDialog.close());
 bookmarkImportDialog.addEventListener('close', () => { document.querySelector('#youtube-api-key').value = ''; });
 document.querySelectorAll('[data-bulk-source]').forEach((button) => button.addEventListener('click', () => {
@@ -1001,7 +993,6 @@ async function contentSaved({ mode, item, note, noteId, tags }) {
   }
 }
 document.querySelector('#open-ai').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   showSettingsFeedback('settings');
   aiDialog.showModal();
 });
@@ -1027,7 +1018,6 @@ async function showMcpSettings() {
   showSettingsFeedback('mcp', settings.error || '');
 }
 document.querySelector('#open-mcp').addEventListener('click', async () => {
-  document.querySelector('#settings-menu').open = false;
   mcpDialog.showModal();
   try { await showMcpSettings(); } catch (error) { showSettingsFeedback('mcp', String(error)); }
 });
@@ -1053,7 +1043,6 @@ document.querySelector('#mcp-form').addEventListener('submit', async (event) => 
   finally { submit.disabled = false; }
 });
 document.querySelector('#open-reader-settings').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   readerSettingsDialog.showModal();
 });
 document.querySelector('#close-reader-settings').addEventListener('click', () => readerSettingsDialog.close());
@@ -1198,20 +1187,16 @@ async function deleteCollectionItem(item) {
     if (currentItem?.id === item.id) setReaderStatus(error); else libraryMessage.textContent = String(error);
   }
 }
-document.querySelector('#clear-tag-filters').addEventListener('click', () => {
+function clearTagFilters() {
   selectedTags = [];
   selectedUncategorized = false;
   renderItems();
+}
+document.querySelector('#clear-visible-filters').addEventListener('click', () => {
+  clearTagFilters();
+  document.querySelector('#search').focus();
 });
-function noteTime(value) {
-  const date = new Date(`${value.replace(' ', 'T')}Z`);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-function collectionDate(value) {
-  const date = new Date(`${value.replace(' ', 'T')}Z`);
-  if (Number.isNaN(date.getTime())) return value;
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
+document.querySelector('#clear-tag-filters').addEventListener('click', clearTagFilters);
 function bindTagFilter(button, tag) {
   const selected = selectedTags.some(value => value.toLowerCase() === tag.toLowerCase());
   button.classList.toggle('active', selected);
@@ -1219,7 +1204,13 @@ function bindTagFilter(button, tag) {
   button.addEventListener('click', (event) => {
     selectedUncategorized = false;
     selectedTags = selected || event.shiftKey ? toggleTag(selectedTags, tag) : [tag];
+    const fromSidebar = button.classList.contains('tag-filter');
     renderItems();
+    if (fromSidebar && event.detail === 0) {
+      [...document.querySelectorAll('#tag-filters .tag-filter')].find(
+        row => row.querySelector('.tag-name')?.textContent === tag
+      )?.focus();
+    }
   });
 }
 function tagLabels(tags = [], filterable = false) {
@@ -1357,33 +1348,44 @@ function renderItems() {
   document.querySelector('#list-sort-heading').textContent = currentView === 'notes' ? '排序灵感' : '排序文章';
   openAddButton.title = currentView === 'notes' ? '记录灵感' : '新增内容';
   openAddButton.setAttribute('aria-label', openAddButton.title);
-  document.querySelector('#clear-tag-filters').hidden = selectedTags.length === 0 && !selectedUncategorized;
+  openAddButton.querySelector('.add-label').textContent = currentView === 'notes' ? '记录' : '新增';
+  const hasFilters = selectedTags.length > 0 || selectedUncategorized;
+  document.querySelector('#clear-tag-filters').hidden = !hasFilters;
+  document.querySelector('#active-filters').hidden = !hasFilters;
+  const chips = document.querySelector('#filter-chips');
+  chips.replaceChildren();
+  for (const tag of selectedUncategorized ? ['无标签'] : selectedTags) {
+    const chip = document.createElement('button');
+    chip.type = 'button'; chip.className = 'filter-chip';
+    chip.textContent = tag + ' ×';
+    chip.setAttribute('aria-label', '移除筛选：' + tag);
+    chip.addEventListener('click', () => {
+      if (selectedUncategorized) selectedUncategorized = false;
+      else selectedTags = toggleTag(selectedTags, tag);
+      renderItems();
+      (chips.querySelector('button') || document.querySelector('#search')).focus();
+    });
+    chips.append(chip);
+  }
   document.querySelector('#count-unread').textContent = allItems.filter((item) => matchesLibraryView(item, 'unread', [])).length;
   document.querySelector('#count-liked').textContent = allItems.filter((item) => item.liked && !item.archived).length;
   document.querySelector('#count-archive').textContent = allItems.filter((item) => item.archived).length;
-  const groupsFor = (tags = [], uncategorized = false) => inspirationGroups(allInspirationItems, allNotes, tags, uncategorized, activeQuery, new Set(allItems.map(item => item.id)));
+  const matchedItemIds = new Set(allItems.map(item => item.id));
+  const groupsFor = (tags = [], uncategorized = false) => inspirationGroups(allInspirationItems, allNotes, tags, uncategorized, activeQuery, matchedItemIds);
   const countGroups = groups => groups.reduce((count, group) => count + Number(group.standalone) + group.entries.length, 0);
-  const countFor = tag => currentView === 'notes' ? countGroups(groupsFor([tag])) : countTagItems(allItems, currentView, tag);
-  document.querySelector('#count-notes').textContent = countGroups(groupsFor());
+  const baseGroups = groupsFor();
+  document.querySelector('#count-notes').textContent = countGroups(baseGroups);
   const tagFilters = document.querySelector('#tag-filters');
   tagFilters.replaceChildren();
-  const tagDates = (tag) => currentView === 'notes'
-    ? groupsFor([tag]).flatMap(group => [...(group.standalone ? [group.item.created_at || ''] : []), ...group.entries.map(note => note.created_at || '')]).sort()
-    : allItems.filter((item) => item.tags.some((value) => value.toLowerCase() === tag.toLowerCase())).map((item) => item.created_at || '').sort();
-  const orderedTags = [...availableTags].sort((a, b) => {
-    if (tagSort === 'count') return countFor(b) - countFor(a) || a.localeCompare(b);
-    if (tagSort === 'oldest') return (tagDates(a)[0] || '').localeCompare(tagDates(b)[0] || '') || a.localeCompare(b);
-    if (tagSort === 'newest') return (tagDates(b)[0] || '').localeCompare(tagDates(a)[0] || '') || a.localeCompare(b);
-    if (tagSort === 'recent') return (tagDates(b).at(-1) || '').localeCompare(tagDates(a).at(-1) || '') || a.localeCompare(b);
-    return a.localeCompare(b, undefined, { sensitivity: 'base' });
-  });
-  for (const tag of orderedTags) {
+  const orderedTags = tagCatalog(availableTags, allItems, currentView, baseGroups, tagSort);
+  for (const { name: tag, count: total } of orderedTags) {
     const row = document.createElement('div');
     row.className = 'tag-row';
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'tag-filter';
     const name = document.createElement('span'); name.className = 'tag-name'; name.textContent = tag;
-    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${countFor(tag)})`;
+    button.title = tag + ' · 点击筛选，按住 Shift 多选';
+    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${total})`;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true'); icon.classList.add('tag-row-icon');
     const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path'); shape.setAttribute('d', 'M4 5h7l9 9-6 6-9-9z M8 8h.01'); icon.append(shape);
@@ -1418,7 +1420,12 @@ function renderItems() {
     button.hidden = button.dataset.listSort === 'relevance' && !activeQuery;
     button.dataset.selected = String(button.dataset.listSort === order);
   });
-  document.querySelectorAll('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === currentView));
+  document.querySelectorAll('.nav-item').forEach((button) => {
+    const active = button.dataset.view === currentView;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
   const groups = currentView === 'notes' ? groupsFor(selectedTags, selectedUncategorized) : [];
   const result = currentView === 'notes'
     ? inspirationRows(groups, order)

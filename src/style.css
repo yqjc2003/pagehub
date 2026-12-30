@@ -85,22 +85,16 @@ body.reader-fullscreen .column-resizer { display: none; }
 .library-scroll { isolation: isolate; background: var(--sidebar-background); flex: 1; min-height: 0; overflow-y: auto; }
 .sidebar, .library-content { user-select: none; }
 .library-content input[type="search"] { user-select: text; }
-.library-toolbar { flex: none; min-height: var(--brand-height, 56px); display: flex; align-items: center; justify-content: space-between; padding: 0 18px 0 22px; }
+.library-toolbar { flex: none; min-height: 56px; display: flex; align-items: center; justify-content: space-between; padding: 0 18px 0 22px; }
 .list-title { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .list-title h1 { margin: 0; font-size: 17px; font-weight: 600; overflow-wrap: anywhere; }
 .list-title span { color: #a3aaa5; font-size: 12px; white-space: nowrap; }
 .top-actions { display: flex; align-items: center; gap: 10px; }
-.icon-button, .settings-menu summary { border: 0; background: transparent; color: #6f7973; padding: 6px; line-height: 1; }
+.icon-button { border: 0; background: transparent; color: #6f7973; padding: 6px; line-height: 1; }
 .library-settings-menu summary { display: grid; place-items: center; width: 32px; height: 32px; list-style: none; }
 .add-button:hover, .library-settings-menu summary:hover, .library-settings-menu[open] summary { background: color-mix(in srgb, var(--page-background), #89968f 12%); }
 .library-settings-menu summary svg { width: 18px; height: 18px; fill: currentColor; stroke: none; }
 .add-button { display: grid; place-items: center; width: 36px; height: 36px; font-size: 22px; }
-.settings-menu { position: relative; z-index: 5; }
-.settings-menu summary { display: flex; align-items: center; gap: 10px; min-height: 42px; padding: 8px 12px; cursor: pointer; list-style: none; color: #505a54; font-size: 14px; }
-.settings-menu summary span { font-size: 18px; line-height: 1; }
-.settings-menu summary::-webkit-details-marker { display: none; }
-.menu-panel { position: absolute; left: 0; bottom: calc(100% + 4px); z-index: 3; width: min(190px, 100%); padding: 6px; background: var(--page-background); border: 1px solid var(--rule); }
-.menu-panel button { display: block; width: 100%; padding: 10px; background: transparent; border: 0; color: #39423d; text-align: left; font-size: 13px; }
 .search-label { position: relative; display: block; }
 .search-icon { position: absolute; left: 12px; top: 50%; width: 16px; height: 16px; transform: translateY(-50%); fill: none; stroke: #687a6e; stroke-width: 1.7; stroke-linecap: round; pointer-events: none; }
 .search-label input { width: 100%; height: 38px; background: var(--page-background); border: 1px solid color-mix(in srgb, var(--rule), #829588 20%); border-radius: 6px; padding: 8px 12px 8px 37px; font-size: 13px; color: inherit; }
@@ -425,7 +419,6 @@ html[data-theme="kindle"] { --page-background: #e4e4e1; }
 .tag-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tag-count, .nav-item > span:last-child { color: var(--ink-4); font-size: 11px; }
 .sidebar-foot { margin-top: auto; padding: 10px 0 12px; border-top: 1px solid var(--rule); }
-.settings-menu summary { min-height: 32px; padding: 0 8px; font-size: 13px; }
 .library-toolbar { min-height: 52px; height: 52px; gap: 12px; padding: 0 14px 0 20px; }
 .list-title { flex: 0 1 auto; }
 .list-title h1 { font-size: 16px; white-space: nowrap; }
@@ -588,10 +581,6 @@ dialog .hint { color: var(--ink-4); font-size: 11.5px; line-height: 1.6; font-we
 .reader-swatches i { width: 100%; height: 30px; border: 1px solid var(--rule-2); border-radius: 2px; }
 .reader-swatches button:nth-child(1) i { background: #fcfcf9; }.reader-swatches button:nth-child(2) i { background: #e9f0e4; }.reader-swatches button:nth-child(3) i { background: #f9f5ec; }.reader-swatches button:nth-child(4) i { background: #e4e4e1; }
 .item-tag.is-filtered, .item-tag[aria-pressed="true"] { border-color: var(--lime); background: var(--lime-2); color: var(--lime-ink); }
-.menu-panel { width: 200px; max-width: calc(100vw - 24px); padding: 6px; border-radius: 9px; box-shadow: 0 12px 36px #1f37381a; }
-.settings-group-label { padding: 9px 10px 3px; color: var(--ink-4); font-size: 11px; }
-.menu-panel button { padding: 8px 10px; border-radius: 5px; color: var(--ink-2); }
-.menu-panel button:hover { background: var(--inset); color: var(--ink); }
 
 /* 笔记栏独立滚动，序号留在正文侧边空白处。 */
 #toggle-notes { min-width: 30px; height: 30px; padding: 0 8px; border: 0; border-radius: 5px; font-variant-numeric: tabular-nums; color: var(--ink-2); }
@@ -822,8 +811,6 @@ html[data-theme="kindle"] { --rail-surface: #d5d6d2; --catalog-surface: #ddddda;
 .preferences .bulk-source.active { color: var(--ink); background: var(--paper); }
 .bulk-source-icon { border-radius: 6px; color: var(--ink-2); border-color: var(--rule); }
 .preferences .bulk-description { margin-top: -12px; }
-.settings-menu .menu-panel { max-height: calc(100vh - 90px); overflow: auto; }
-.settings-menu .settings-group-label { color: var(--ink-3); }
 
 /* 灵感沿用目录项目的选中状态、来源行、标签和操作区。 */
 button.item-tag:not([aria-pressed="true"]):hover { background: var(--catalog-search); }
