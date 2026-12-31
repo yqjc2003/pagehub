@@ -4,7 +4,10 @@
 <body>
 <div class="window-resize north" data-resize="North"></div><div class="window-resize south" data-resize="South"></div><div class="window-resize east" data-resize="East"></div><div class="window-resize west" data-resize="West"></div><div class="window-resize north-east" data-resize="NorthEast"></div><div class="window-resize north-west" data-resize="NorthWest"></div><div class="window-resize south-east" data-resize="SouthEast"></div><div class="window-resize south-west" data-resize="SouthWest"></div>
 <header class="window-bar">
-  <div class="window-drag-area"><img src="pagehub.svg" alt="" width="17" height="17"><span>PageHub</span><span class="window-caption">本地资料库</span></div>
+  <div class="window-drag-area"><img src="pagehub.svg" alt="" width="17" height="17"></div>
+  <span id="sync-indicator" role="img" aria-label="正在读取云同步状态">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a5 5 0 0 1-1-9.9 7 7 0 0 1 13.6 1A4.5 4.5 0 0 1 18 19Z"/><path id="sync-mark"/></svg>
+  </span>
   <div class="window-controls" aria-label="窗口控制">
     <button id="window-minimize" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
     <button id="window-maximize" type="button" aria-label="最大化或还原" title="最大化或还原"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button>
@@ -47,7 +50,7 @@
       <div class="list-title"><button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="list-heading">首页</h1><span id="count" aria-live="polite"></span></div>
       <div class="top-actions">
 
-        <button id="open-add" class="icon-button add-button" type="button" aria-label="新增内容" title="新增内容"><span aria-hidden="true">＋</span><span class="add-label">新增</span></button>
+        <button id="open-add" class="icon-button add-button" type="button" aria-label="新增内容" title="新增内容">＋</button>
         <details id="library-settings-menu" class="library-settings-menu">
           <summary class="icon-button" aria-label="列表设置" title="列表设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>
           <div class="library-settings-panel">

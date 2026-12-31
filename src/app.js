@@ -133,7 +133,33 @@ backupDialog.addEventListener('close', () => {
 let provider = initialBackupProvider(savedBackupProvider, false);
 let editorOpen = false;
 const backupBody = backupDialog.querySelector('.backup-body');
+let syncIssue = '';
+let replicaIssue = false;
+let syncPending = false;
+const syncMarks = {
+  off: 'M5 4l14 17', busy: 'M9 12l3-3 3 3m-3-3v7',
+  pending: 'M12 9v4l2 1', error: 'M12 9v4m0 2.5v.1', ok: 'M8.5 12.5l2.5 2.5 5-5',
+};
+function renderSyncIndicator() {
+  const primary = locations[0];
+  const icon = cloudEl('sync-indicator');
+  const last = primary && localStorage.getItem('sync-success-' + primary.id);
+  const [state, label] = cloudSyncRunning ? ['busy', '正在同步']
+    : cloudConflict ? ['error', '同步冲突']
+    : syncIssue ? ['error', syncIssue]
+    : !primary ? ['off', '未配置云同步']
+    : primary.expired ? ['error', '云同步授权已过期']
+    : replicaIssue || locations.some(item => item.backupPaused) ? ['error', '从库备份异常']
+    : syncPending ? ['pending', '有待同步的修改']
+    : !primary.enabled ? ['off', '自动同步已关闭']
+    : primary.synced != null ? ['ok', '主库已同步'] : ['pending', '等待同步'];
+  icon.dataset.state = state;
+  cloudEl('sync-mark').setAttribute('d', syncMarks[state]);
+  icon.title = label + (last ? ' · 上次主库同步 ' + new Date(Number(last)).toLocaleString() : '');
+  icon.setAttribute('aria-label', icon.title);
+}
 function updateBackupProvider() {
+  renderSyncIndicator();
   const manual = provider === 'manual';
   cloudEl('backup-tabs').hidden = editorOpen;
   cloudEl('tab-cloud').setAttribute('aria-pressed', String(!manual));
@@ -260,10 +286,15 @@ async function runReplicas(target) {
     const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
     updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
-    if (report.pending) scheduler.retry();
+    replicaIssue = report.messages.some(s => s.includes('备份失败'));
+    if (report.pending) {
+      syncPending = true;
+      scheduler.retry();
+    }
     syncResult.textContent = report.messages.join('\n') || (report.pending ? '本地有修改，请先同步主库。' : '从库暂无待备份的修改。');
     if (report.messages.some(s => s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
+    replicaIssue = true;
     syncResult.textContent = libraryMessage.textContent = '从库备份失败：' + error;
     if (!target) replicaScheduler.schedule(/主库同步文件尚未通过校验|本机内容与主库上次确认的版本不一致/.test(String(error)) ? null : Date.now() + 300_000);
   } finally {
@@ -278,6 +309,8 @@ function notifyEditing() {
 new MutationObserver(notifyEditing).observe(contentDialog, { attributes: true, attributeFilter: ['open'] });
 window.__TAURI__.event.listen('sync-clock-changed', ({ payload }) => {
   observedClock = payload;
+  syncPending = payload !== locations[0]?.synced;
+  renderSyncIndicator();
   if (!restoreRunning && !cloudConflict && payload !== locations[0]?.synced) scheduler.changed();
 });
 async function updateMinimized() {
@@ -304,7 +337,12 @@ async function reloadLocations() {
   oneDriveClientId = await invoke('onedrive_client_id');
   const legacy = { selected: savedBackupProvider || '', mode: localStorage.getItem('backup-mode-baidu') || 'bidirectional' };
   for (const k of ['webdav','baidu']) legacy[k] = localStorage.getItem('backup-enabled-'+k) ?? String(savedBackupProvider === k);
+  const previous = locations[0]?.id;
   locations = await invoke('cloud_locations',{legacy});
+  if (previous !== locations[0]?.id) {
+    syncIssue = '';
+    replicaIssue = syncPending = false;
+  }
   cloudConflict = null;
   cloudEl('cloud-conflict').hidden = true;
 
@@ -412,7 +450,13 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
       syncResult.textContent = libraryMessage.textContent = '同步冲突，已保留两端数据。请在「备份与同步」中选择要保留的版本。';
       return;
     }
+    syncIssue = '';
+    syncPending = Boolean(report.pending);
+    replicaIssue = report.messages.some(s => s.includes('备份失败'));
     if (report.synced != null) {
+      if (!report.pending) {
+        try { localStorage.setItem('sync-success-' + primary.id, String(Date.now())); } catch { /* Optional display metadata. */ }
+      }
       primary.synced = report.synced;
       updateReplicaStatus(report);
       replicaScheduler.schedule(report.next_replica_ms);
@@ -432,6 +476,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     if (report.pending) syncResult.textContent += primary.enabled ? '\n有待同步的修改，稍后自动重试。' : '\n本地已修改，请再次手动同步。';
     if (report.messages.some(s=>s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
+    syncIssue = '同步失败';
     syncResult.textContent = libraryMessage.textContent = '同步失败：'+error;
     replicaScheduler.schedule(null);
     cloudEl('cloud-recovery').hidden = !String(error).includes('云端数据库和时间文件不完整');
@@ -624,7 +669,7 @@ function snapshotLocalStorage() {
   const snapshot = {};
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
-    if (key !== 'ai-diagnostics-enabled') snapshot[key] = localStorage.getItem(key);
+    if (key !== 'ai-diagnostics-enabled' && !key.startsWith('sync-success-')) snapshot[key] = localStorage.getItem(key);
   }
   return snapshot;
 }
@@ -1348,7 +1393,6 @@ function renderItems() {
   document.querySelector('#list-sort-heading').textContent = currentView === 'notes' ? '排序灵感' : '排序文章';
   openAddButton.title = currentView === 'notes' ? '记录灵感' : '新增内容';
   openAddButton.setAttribute('aria-label', openAddButton.title);
-  openAddButton.querySelector('.add-label').textContent = currentView === 'notes' ? '记录' : '新增';
   const hasFilters = selectedTags.length > 0 || selectedUncategorized;
   document.querySelector('#clear-tag-filters').hidden = !hasFilters;
   document.querySelector('#active-filters').hidden = !hasFilters;
@@ -1548,7 +1592,7 @@ reloadLocations().then(() => {
   // Leave time to review the restored library before the next scheduled sync.
   if (sessionStorage.getItem('pagehub-restored')) sessionStorage.removeItem('pagehub-restored');
   else if (locations[0]?.enabled) runCloudSync(true, null, true);
-}).catch(error => { libraryMessage.textContent = '读取云备份位置失败：'+error; });
+}).catch(error => { syncIssue = '读取云备份位置失败'; renderSyncIndicator(); libraryMessage.textContent = '读取云备份位置失败：'+error; });
 window.__TAURI__.event.listen('collection-changed', () => {
   refresh().catch((error) => { libraryMessage.textContent = String(error); });
   if (currentReaderData?.capture_pending) void refreshPendingCapture(currentItem, readerVersion);

@@ -1,7 +1,7 @@
 /* PageHub workspace shell. Keep the reader's saved themes and document styles
  * in style.css; this layer owns navigation, toolbars and settings navigation. */
 :root {
-  --titlebar-height: 34px;
+  --titlebar-height: 30px;
   --toolbar-height: 54px;
   --soft-border: color-mix(in srgb, var(--ink) 12%, var(--page-background));
   --secondary-text: #5e6e67;
@@ -22,8 +22,8 @@ button:focus-visible, summary:focus-visible, a:focus-visible {
   align-items: stretch;
   height: var(--titlebar-height);
   padding: 0 4px 0 0;
-  border-bottom: 1px solid var(--soft-border);
-  background: var(--rail-surface);
+  border-bottom: 1px solid color-mix(in srgb, var(--ink) 7%, transparent);
+  background: color-mix(in srgb, var(--rail-surface) 50%, var(--page-background));
   pointer-events: auto;
 }
 .window-drag-area {
@@ -37,8 +37,11 @@ button:focus-visible, summary:focus-visible, a:focus-visible {
   color: var(--ink);
 }
 .window-drag-area img { flex: none; }
-.window-drag-area > span:first-of-type { font-weight: 600; }
-.window-caption { margin-left: 4px; padding-left: 10px; border-left: 1px solid var(--soft-border); color: var(--secondary-text); font-size: 11px; }
+#sync-indicator { display: grid; place-items: center; width: 34px; color: var(--secondary-text); }
+#sync-indicator svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round; }
+#sync-indicator[data-state="error"] { color: #b44934; }
+#sync-indicator[data-state="ok"] { color: var(--focus-ring); }
+#sync-indicator[data-state="off"] { opacity: .65; }
 .window-controls { height: 100%; padding: 0; border: 0; }
 .window-controls button { width: 42px; height: 100%; border-radius: 0; color: var(--secondary-text); }
 .workspace { height: calc(100dvh - var(--titlebar-height)); min-height: 0; }
@@ -100,23 +103,6 @@ body.reader-fullscreen #reader { height: 100%; }
 .list-title h1 { min-width: 0; max-width: 100%; font-size: 17px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; }
 .list-title #count { display: inline; font-size: 11px; color: var(--secondary-text); }
 .top-actions { flex: none; gap: 5px; }
-.add-button {
-  width: auto;
-  min-height: 33px;
-  height: 33px;
-  display: inline-flex;
-  gap: 3px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 9px;
-  border-radius: 7px;
-  background: var(--ink);
-  color: #fff;
-  font-size: 18px;
-  font-weight: 500;
-}
-.add-button .add-label { font-size: 12px; }
-.add-button:hover { background: #365657; color: #fff; }
 .library-settings-menu summary { min-width: 33px; width: 33px; height: 33px; min-height: 33px; color: var(--secondary-text); }
 .library-search-row { flex: none; padding: 0 14px 11px 16px; border-bottom: 1px solid var(--soft-border); }
 .search-drawer { max-width: none; min-width: 0; }
@@ -228,7 +214,6 @@ body.reader-fullscreen #reader { height: 100%; }
   .reader-actions .reader-icon-button, .reader-operations > summary { width: 30px; min-width: 30px; }
 }
 @media (max-width: 540px) {
-  .window-caption { display: none; }
   .settings-card-grid { grid-template-columns: 1fr; }
   .settings-card { min-height: 66px; }
   .settings-hub-content { gap: 15px; }
