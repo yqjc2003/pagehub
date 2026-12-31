@@ -213,7 +213,9 @@
       <div id="link-fields">
         <div class="fields">
           <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off"></label>
-          <button id="analyze" class="backup-secondary" type="button">解析网页</button>
+          <button id="analyze" class="editor-action" type="button" title="解析网页" aria-label="解析网页">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5M2 8h18"/><circle cx="16" cy="15.5" r="4.5"/><path d="m19.2 18.7 3 3"/></svg>
+          </button>
         </div>
       </div>
       <label id="web-format-field" class="format-field" hidden>保存正文为<select name="webFormat"><option value="html">HTML（保留网页结构）</option><option value="md">Markdown（转换后保存）</option></select></label>
@@ -243,7 +245,9 @@
       <div class="editor-field">
         <div class="format-field">
           <label for="article-summary">摘要</label>
-          <button type="button" class="backup-secondary" id="analyze-article" title="使用已配置的 AI 根据正文生成摘要并匹配已有标签">AI 识别</button>
+          <button type="button" class="editor-action" id="analyze-article" title="AI 识别摘要和标签" aria-label="AI 识别">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4c1 6 2 7 8 9-6 1-7 2-8 9-1-7-2-8-8-9 6-2 7-3 8-9ZM19 2v6m-3-3h6"/></svg>
+          </button>
         </div>
         <textarea id="article-summary" name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea>
       </div>

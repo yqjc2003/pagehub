@@ -79,7 +79,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   function resetDraftRequest() {
     draftRequest = null;
     articleAI.disabled = false;
-    articleAI.textContent = 'AI 识别';
   }
   articleAI.addEventListener('click', async () => {
     if (saving || draftRequest) return;
@@ -91,7 +90,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     }
     const request = draftRequest = { snapshot: snapshot(forms.article) };
     articleAI.disabled = save.disabled = true;
-    articleAI.textContent = '识别中…';
     message.textContent = '';
     try {
       const source = article.body.value;
