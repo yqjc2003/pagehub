@@ -37,7 +37,6 @@ const search = document.querySelector('.app-search input');
 const listCount = document.querySelector('.list-count');
 const emptyList = document.querySelector('.empty-list');
 const emptyReader = document.querySelector('.reader-empty');
-const readerStatus = document.querySelector('.reader-status');
 const views = document.querySelector('.views');
 const viewButtons = Array.from(views.querySelectorAll('button[data-view]'));
 
@@ -51,7 +50,8 @@ function selectArticle(article, selected) {
   reading.querySelector('h2').textContent = article.title;
   const link = reading.querySelector('a');
   link.href = 'https://waitbutwhy.com/' + article.path;
-  link.textContent = '中文摘要 · Wait But Why ↗';
+  reading.querySelector('time').textContent = article.date;
+  reading.querySelector('.demo-summary p').textContent = article.summary;
   document.querySelector('#article').replaceChildren(...[article.body, article.detail].map(text => {
     const paragraph = document.createElement('p');
     paragraph.textContent = text;
@@ -78,18 +78,23 @@ function renderEntries(query = '') {
     metadata.textContent = 'Wait But Why · ' + article.date;
     const summary = document.createElement('span');
     summary.textContent = article.summary;
-    button.append(title, metadata, summary);
+    const footer = document.createElement('span');
+    footer.className = 'entry-footer';
+    const tag = document.createElement('small');
+    tag.textContent = article.tag;
+    footer.append(tag, article === articles[1] ? '↗　♥　⋯' : '↗　♡　⋯');
+    button.append(title, metadata, summary, footer);
     button.setAttribute('aria-pressed', String(article === selection));
     button.addEventListener('click', () => selectArticle(article, button));
     return button;
   });
   entries.replaceChildren(...rows);
-  listCount.textContent = matching.length + ' 条收藏';
+  listCount.textContent = matching.length + ' 条';
   emptyList.hidden = matching.length !== 0;
   if (selection) selectArticle(selection, rows[matching.indexOf(selection)]);
   reading.hidden = !selection;
   emptyReader.hidden = Boolean(selection);
-  readerStatus.hidden = !selection;
+  views.hidden = !selection;
   for (const button of viewButtons) button.disabled = !selection;
 }
 
@@ -99,9 +104,10 @@ renderEntries();
 views.addEventListener('click', (event) => {
   const selected = event.target.closest('button[data-view]');
   if (!selected) return;
+  const target = selected.getAttribute('aria-pressed') === 'true' ? 'article' : selected.dataset.view;
   reading.scrollTop = 0;
   for (const button of viewButtons) {
-    const active = button === selected;
+    const active = button.dataset.view === target;
     button.setAttribute('aria-pressed', String(active));
     document.getElementById(button.dataset.view).hidden = !active;
   }
