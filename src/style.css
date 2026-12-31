@@ -874,7 +874,6 @@ button.item-tag:not([aria-pressed="true"]):hover { background: var(--catalog-sea
   font-size: 12px;
   color: var(--ink-2);
 }
-#add-dialog .settings-foot p:empty::before { content: 'Ctrl + Enter 保存'; color: var(--ink-3); }
 .editor .settings-foot p.error { color: #a6473c; }
 .editor .editor-field { display: grid; gap: 6px; }
 .editor .format-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

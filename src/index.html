@@ -194,7 +194,7 @@
 </dialog>
 <template id="editor-tags">
   <div class="editor-tags">
-    <label>标签<input name="tags" placeholder="选择已有标签，或输入新标签，用逗号分隔" autocomplete="off"></label>
+    <label>标签<input name="tags" placeholder="多个标签用逗号分隔" autocomplete="off"></label>
     <div class="tag-choices" role="group" aria-label="选择已有标签"></div>
   </div>
 </template>
@@ -212,13 +212,12 @@
     <form id="add-form" class="stack" data-mode="link" hidden>
       <div id="link-fields">
         <div class="fields">
-          <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off" aria-describedby="content-kind-hint"></label>
+          <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off"></label>
           <button id="analyze" class="backup-secondary" type="button">解析网页</button>
         </div>
-        <p id="content-kind-hint" class="hint" role="status"></p>
       </div>
       <label id="web-format-field" class="format-field" hidden>保存正文为<select name="webFormat"><option value="html">HTML（保留网页结构）</option><option value="md">Markdown（转换后保存）</option></select></label>
-      <label>标题<input name="title" maxlength="500" placeholder="解析网页或手动填写标题" required></label>
+      <label>标题<input name="title" maxlength="500" placeholder="网页标题" required></label>
       <div id="content-type-field" hidden>
         <label class="format-field">收藏类型
           <select name="contentType" aria-describedby="content-type-hint" disabled required>
@@ -240,7 +239,6 @@
           <select hidden disabled name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
         </div>
         <textarea id="article-body" name="body" rows="7" placeholder="在这里写作或粘贴正文"></textarea>
-        <p class="hint">保存时会下载新增图片，请使用完整的 HTTP 或 HTTPS 图片地址。</p>
       </div>
       <div class="editor-field">
         <div class="format-field">

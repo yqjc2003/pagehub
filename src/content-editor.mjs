@@ -2,15 +2,6 @@ import { readInspiration, writeInspiration } from './inspiration.mjs';
 import { decodeBodySource, detectBodyFormat, encodeBodySource, htmlPrefix } from './html-source.mjs';
 import { toggleTag } from './library-filter.mjs';
 
-const linkHint = '按 Enter 解析网页，也可以手动填写标题后保存链接。';
-const contentHints = {
-  website: '网站只保存链接和简介。',
-  repo: '代码仓库会根据公开资料生成简介。',
-  github_repo: '代码仓库会保存可读取的 README 和简介。',
-  profile: '网站简介会根据 GitHub 公开资料生成。',
-  video: '视频会保存简介和观看链接，并尝试获取封面。',
-};
-
 function parsedTags(value) {
   return value.split(/[,，]/).map(tag => tag.trim()).filter(Boolean);
 }
@@ -76,7 +67,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   const forms = Object.fromEntries([...dialog.querySelectorAll('form')].map(form => [form.dataset.mode, form]));
   const link = forms.link.elements;
   const analyze = dialog.querySelector('#analyze');
-  const hint = dialog.querySelector('#content-kind-hint');
   const webFormat = dialog.querySelector('#web-format-field');
   const typeField = dialog.querySelector('#content-type-field');
   const typeHint = dialog.querySelector('#content-type-hint');
@@ -138,7 +128,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   let context;
   let saving = false;
   let analysis;
-  let classificationTimer;
 
   function renderTags(form) {
     const input = form.elements.tags;
@@ -227,7 +216,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
       link.contentType.value = bookmarkType(item.content_type);
       showTypeHint();
     }
-    link.title.placeholder = item ? '标题' : '解析网页或手动填写标题';
+    link.title.placeholder = item ? '标题' : '网页标题';
     source.hidden = true;
     resetAnalysis();
     if (mode === 'note') {
@@ -272,7 +261,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     return dialog.open && Object.values(forms).some(dirty);
   }
   function close() {
-    clearTimeout(classificationTimer);
     resetDraftRequest();
     analysis = null;
     context = null;
@@ -307,9 +295,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
 
   // Only the current URL's request may fill fields, even after reopening the dialog.
   function resetAnalysis() {
-    clearTimeout(classificationTimer);
     analysis = { status: '', loading: false, generated: {} };
-    hint.textContent = linkHint;
     webFormat.hidden = true;
     link.webFormat.value = 'html';
     analyze.disabled = save.disabled = false;
@@ -331,30 +317,18 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     }
     resetAnalysis();
     renderTags(forms.link);
-    const request = analysis;
-    const url = link.url.value.trim();
-    if (!url || !link.url.validity.valid) return;
-    classificationTimer = setTimeout(async () => {
-      try {
-        const kind = await invoke('classify_url', { url });
-        if (request === analysis) hint.textContent = contentHints[kind] || linkHint;
-      } catch {
-        if (request === analysis) hint.textContent = '请输入有效的 HTTP 或 HTTPS 网址。';
-      }
-    }, 150);
   });
 
   async function analyzeUrl() {
     if (analyze.disabled || saving) return;
     const request = { ...analysis, error: false };
     analysis = request;
-    clearTimeout(classificationTimer);
     try {
       if (!checkUrl()) return;
       message.classList.remove('error');
       request.loading = true;
       analyze.disabled = save.disabled = true;
-      request.status = message.textContent = '正在读取网页，如需登录请在收录窗口完成。';
+      request.status = message.textContent = '正在解析…';
       const result = await invoke('analyze_url', { url: link.url.value.trim() });
       if (analysis !== request) return;
       request.result = result;
@@ -366,8 +340,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
       }
       renderTags(forms.link);
       webFormat.hidden = !result.body.startsWith(htmlPrefix);
-      hint.textContent = result.body.trim() ? '已获取正文，保存时将一并收录。' : contentHints[result.content_type] || '未获取正文，可保存链接和摘要。';
-      request.status = result.warning || '解析完成，请检查后保存。';
+      request.status = result.warning || '';
     } catch (error) {
       request.error = true;
       request.status = String(error);
