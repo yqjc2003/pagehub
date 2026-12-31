@@ -10,7 +10,7 @@ import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from '
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { repairReaderImage, retryOnOpen } from './image-archive.mjs';
+import { createRepairGate, repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
 import { initSettingsHub } from './settings-hub.mjs';
@@ -1617,11 +1617,10 @@ document.querySelector('#reader-notice-edit').addEventListener('click', () => { 
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
 let readerImageObserver;
-function renderReaderImages(html, itemId, version, retryMissing) {
+let repairGate;
+function renderReaderImages(html, itemId, version) {
   readerImageObserver?.disconnect();
-  const ready = retryMissing
-    ? invoke('scan_image_archive', { id: itemId }).then(rows => rows[0]?.pending_hashes).catch(() => null)
-    : Promise.resolve(null);
+  const gate = repairGate;
   const data = currentReaderData;
   const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
@@ -1662,7 +1661,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     } catch {
       if (!image.isConnected || !isCurrent()) return;
       image.hidden = true;
-      if (retryMissing && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
+      if (await gate?.ready && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
     } finally {
       pending.delete(hash);
     }
@@ -1689,17 +1688,18 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     });
   }
   readerBody.replaceChildren(template.content);
-  ready.then(missing => {
-    if (!isCurrent()) return;
-    const keys = [];
-    for (const [key, group] of groups) {
-      if (key.startsWith('missing-') || missing?.[key]) {
-        keys.push(key);
-      } else {
-        for (const image of group.images) observe(image, key);
-      }
+  for (const [key, group] of groups) {
+    if (!key.startsWith('missing-')) {
+      for (const image of group.images) observe(image, key);
     }
-    if (retryMissing) return retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
+  }
+  if (!groups.size) return;
+  gate?.ready.then(async allowed => {
+    if (!allowed || !isCurrent() || readerEditing) return;
+    const missing = await invoke('scan_image_archive', { id: itemId })
+      .then(rows => rows[0]?.pending_hashes).catch(() => null);
+    const keys = [...groups.keys()].filter(key => key.startsWith('missing-') || missing?.[key]);
+    await retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
   });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
@@ -1920,6 +1920,7 @@ reader.addEventListener('scroll', () => {
   const extent = reader.scrollHeight - reader.clientHeight;
   document.querySelector('#reader-progress-fill').style.width = `${extent > 0 ? Math.min(100, reader.scrollTop / extent * 100) : 0}%`;
   scheduleReadingEstimate();
+  if (!restoringPosition && !readerEditing && (readerReady || currentReaderData?.content_type === 'video')) repairGate?.scroll();
   if (!readerReady || restoringPosition) return;
   clearTimeout(positionTimer);
   positionTimer = setTimeout(saveReaderPosition, 200);
@@ -2071,6 +2072,8 @@ async function openReader(item, annotation = null) {
   saveReaderPosition();
   readerReady = false;
   restoringPosition = false;
+  repairGate?.cancel();
+  repairGate = createRepairGate();
   const version = ++readerVersion;
   currentItem = item;
   showReaderItemActions(item);
@@ -2121,7 +2124,8 @@ async function openReader(item, annotation = null) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
-async function loadVideoCover(data, version, retryMissing) {
+async function loadVideoCover(data, version) {
+  const gate = repairGate;
   const current = () => version === readerVersion && data === currentReaderData && !videoCover.hidden;
   const display = async (image) => {
     const src = await invoke('load_reader_image', { id: data.id, hash: image.hash });
@@ -2134,7 +2138,7 @@ async function loadVideoCover(data, version, retryMissing) {
   if (cached) {
     try { return await display(cached); } catch { /* 缓存缺失或无法解码 */ }
   }
-  if (!retryMissing || !current()) return;
+  if (!current() || !(await gate?.ready) || !current() || readerEditing) return;
   try {
     const image = await invoke('repair_video_cover', { id: data.id, failedHash: cached?.hash ?? null });
     if (!current()) return;
@@ -2155,7 +2159,7 @@ async function refreshPendingCapture(item, version) {
   }
 }
 
-async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
+async function showReaderContent(result, item, version, annotation = null) {
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -2181,7 +2185,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
     await refreshNotes(item.id);
     return;
   }
-  if (!videoCover.hidden) void loadVideoCover(result, version, retryMissing);
+  if (!videoCover.hidden) void loadVideoCover(result, version);
   if (isLinkOnly(item)) {
     readerEmpty.hidden = true;
     await refreshNotes(item.id);
@@ -2199,7 +2203,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
   const html = await invoke('render_markdown', { body: result.body, images: result.images || [], url: result.url });
   if (version !== readerVersion) return;
   // 两种正文格式均由 Rust 白名单清理后再插入。
-  renderReaderImages(html, item.id, version, retryMissing);
+  renderReaderImages(html, item.id, version);
   const firstHeading = readerBody.firstElementChild;
   if (item.inspiration?.url) readerBody.querySelector('p')?.replaceWith(inspirationSource(item));
   readerTitle.hidden = !!item.inspiration || repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);
@@ -2245,8 +2249,7 @@ async function retrieveReaderContent(force) {
       const version = ++readerVersion;
       currentItem.title = result.title;
       readerTitle.textContent = result.title;
-      // Only an explicit refresh may add missing image references to the synced library.
-      try { await showReaderContent(result, currentItem, version, null, true); }
+      try { await showReaderContent(result, currentItem, version); }
       catch (error) { if (version === readerVersion) setReaderStatus(error); }
     } else {
       editReaderButton.disabled = !currentReaderData || linkOnly;
@@ -2309,6 +2312,8 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
+  repairGate?.cancel();
+  repairGate = null;
   readerVersion++;
   readerReady = false;
   restoringPosition = false;

@@ -1,3 +1,26 @@
+// Either condition may arrive first. Each opened article gets its own gate.
+export function createRepairGate() {
+  let elapsed = false;
+  let scrolled = false;
+  let finish;
+  const ready = new Promise(resolve => { finish = resolve; });
+  const timer = setTimeout(() => {
+    elapsed = true;
+    if (scrolled) finish(true);
+  }, 5000);
+  return {
+    ready,
+    scroll() {
+      scrolled = true;
+      if (elapsed) finish(true);
+    },
+    cancel() {
+      clearTimeout(timer);
+      finish(false);
+    },
+  };
+}
+
 const activeImages = new Map();
 
 // Reopening an article or rendering a repeated image shares the same download.
