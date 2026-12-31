@@ -4,7 +4,7 @@
 <body>
 <div class="window-resize north" data-resize="North"></div><div class="window-resize south" data-resize="South"></div><div class="window-resize east" data-resize="East"></div><div class="window-resize west" data-resize="West"></div><div class="window-resize north-east" data-resize="NorthEast"></div><div class="window-resize north-west" data-resize="NorthWest"></div><div class="window-resize south-east" data-resize="SouthEast"></div><div class="window-resize south-west" data-resize="SouthWest"></div>
 <header class="window-bar">
-  <div class="window-drag-area"><img src="pagehub.svg" alt="" width="17" height="17"></div>
+  <div class="window-drag-area"><img src="pagehub.svg" alt="" width="17" height="17"><span>PageHub</span></div>
   <span id="sync-indicator" role="img" aria-label="正在读取云同步状态">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a5 5 0 0 1-1-9.9 7 7 0 0 1 13.6 1A4.5 4.5 0 0 1 18 19Z"/><path id="sync-mark"/></svg>
   </span>
@@ -16,7 +16,6 @@
 </header>
 <div class="workspace">
   <nav id="sidebar" class="sidebar" aria-label="收藏导航">
-    <button id="show-library" class="brand-button" type="button"><span class="brand-name">PageHub</span><span class="brand-subtitle" lang="en">All You Need Is Calm.</span></button>
     <div class="navigation">
       <button class="nav-item active" type="button" data-view="unread"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 10v9.5h13V10M9.5 19.5v-6h5v6"/></svg>首页</span><span id="count-unread"></span></button>
       <button class="nav-item" type="button" data-view="liked"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8.8c0 4.2-8.5 10.1-8.5 10.1S3.5 13 3.5 8.8a4.5 4.5 0 0 1 8.5-2.1 4.5 4.5 0 0 1 8.5 2.1Z"/></svg>喜欢</span><span id="count-liked"></span></button>

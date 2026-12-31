@@ -2332,9 +2332,6 @@ async function closeReader() {
   updateRowSelection();
 }
 document.querySelector('#back').addEventListener('click', closeReader);
-document.querySelector('#show-library').addEventListener('click', () => {
-  if (!readerContent.hidden) closeReader();
-});
 async function refreshNotes(itemId) {
   const notes = await invoke('list_reader_notes', { itemId });
   if (!currentItem || currentItem.id !== itemId || readerContent.hidden) return;
