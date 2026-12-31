@@ -45,49 +45,46 @@
         <div class="frame">
           <div class="window-bar">
             <div class="window-name"><img src="icon.png" width="18" height="18" alt=""> PageHub</div>
-            <span class="window-controls" aria-hidden="true">−　□　×</span>
+            <span class="window-controls" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9H6Zm3-5 2 2 4-5"/></svg>−　□　×</span>
           </div>
           <div class="app">
             <aside class="app-sidebar" aria-label="应用导航示意">
-              <span class="app-section-label">资料库</span>
-              <span class="sidebar-active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3Z"/></svg>首页</span>
-              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 9c0 4.4-8.8 10.3-8.8 10.3S3.2 13.4 3.2 9a4.5 4.5 0 0 1 8.8-1 4.5 4.5 0 0 1 8.8 1Z"/></svg>喜欢</span>
-              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9v12h14V9M3 4h18v5H3Zm6 9h6"/></svg>归档</span>
-              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 14.7 9l6.5 3-6.5 2.6L12 21l-2.7-6.4L3 12l6.3-3Z"/></svg>灵感</span>
-              <span class="app-section-label tags-label">标签</span>
-              <span><i class="tag-dot tag-dot-green"></i>人工智能</span>
-              <span><i class="tag-dot tag-dot-gold"></i>心理学</span>
-              <span><i class="tag-dot tag-dot-blue"></i>天文学</span>
-              <span class="demo-local"><span class="status-dot"></span> 本地资料库</span>
+              <span class="sidebar-active"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 3l9 8v10h-6v-7H9v7H3Z"/></svg>首页<small>3</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 9c0 4.4-8.8 10.3-8.8 10.3S3.2 13.4 3.2 9a4.5 4.5 0 0 1 8.8-1 4.5 4.5 0 0 1 8.8 1Z"/></svg>喜欢<small>1</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9v12h14V9M3 4h18v5H3Zm6 9h6"/></svg>归档<small>0</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8 14.7 9l6.5 3-6.5 2.6L12 21l-2.7-6.4L3 12l6.3-3Z"/></svg>灵感<small>3</small></span>
+              <span class="app-section-label tags-label">标签 ﹀<small>⋯</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8l10 10-8 8L3 11ZM8 8h.1"/></svg>人工智能<small>(1)</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8l10 10-8 8L3 11ZM8 8h.1"/></svg>心理学<small>(1)</small></span>
+              <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h8l10 10-8 8L3 11ZM8 8h.1"/></svg>天文学<small>(1)</small></span>
+              <span class="demo-settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m20 10-2-.8-.6-1.5.9-2-2-2-2 .9-1.5-.6L12 2H9l-.8 2-1.5.6-2-.9-2 2 .9 2-.6 1.5-2 .8v3l2 .8.6 1.5-.9 2 2 2 2-.9 1.5.6.8 2h3l.8-2 1.5-.6 2 .9 2-2-.9-2 .6-1.5 2-.8z" transform="translate(1 .5)"/></svg>设置<small>›</small></span>
             </aside>
             <div class="app-list">
               <div class="app-bar">
-                <strong>首页</strong>
+                <strong>首页</strong><span class="list-count" aria-live="polite"></span><span aria-hidden="true">＋　⋯</span>
+              </div>
                 <label class="app-search">
                   <span class="sr-only">搜索示例收藏</span>
                   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg>
                   <input type="search" placeholder="搜索收藏">
                 </label>
-              </div>
-              <p class="list-count" aria-live="polite">3 条收藏</p>
+
               <div class="entries" aria-label="示例收藏"></div>
               <p class="empty-list" hidden>没有找到匹配的收藏。</p>
             </div>
             <div class="app-reader">
-              <div class="app-bar">
-                <strong>阅读区</strong>
-                <span class="reader-status"><span class="status-dot"></span> 已保存</span>
-              </div>
-              <div class="views" role="group" aria-label="切换阅读示例">
-                <button type="button" aria-pressed="true" aria-controls="article" data-view="article">正文</button>
-                <button type="button" aria-pressed="false" aria-controls="notes" data-view="notes">批注</button>
-                <button type="button" aria-pressed="false" aria-controls="saved" data-view="saved">收藏</button>
+              <div class="views" role="group" aria-label="阅读工具栏">
+                <button type="button" data-view="article" aria-label="返回正文" title="返回正文" aria-pressed="true" aria-controls="article"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
+                <span aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v11l-5 5H4z M15 20v-5h5 M8 11h6 M11 8v6"/></svg></span>
+                <button type="button" data-view="notes" aria-label="查看批注" title="查看批注" aria-pressed="false" aria-controls="notes"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4.5h14v11l-5 4H5zM14 19.5v-4h5M8 8h8M8 11h7"/></svg> 1</button>
+                <span aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z M13 7l4 4"/></svg><svg class="expand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4H4v4M4 4l6 6M16 20h4v-4m0 4-6-6"/></svg></span>
+                <button type="button" data-view="saved" aria-label="收藏详情" title="收藏详情" aria-pressed="false" aria-controls="saved">⋯</button>
               </div>
               <p class="reader-empty" role="status" hidden>试试其他关键词，或清空搜索。</p>
               <div class="reading" aria-live="polite">
-                <div class="article-meta" id="reading-meta">文章 · 离线可读</div>
                 <h2></h2>
-                <a target="_blank" rel="noopener noreferrer"></a>
+                <div class="article-meta">waitbutwhy.com　<time></time>　<a target="_blank" rel="noopener noreferrer">在原站打开 ↗</a></div>
+                <div class="demo-summary"><strong>简介</strong><p></p></div>
                 <div id="article"></div>
                 <section id="notes" hidden aria-label="示例批注">
                   <p class="note-label">我的笔记</p>
@@ -98,7 +95,7 @@
             </div>
           </div>
         </div>
-        <p class="preview-hint">试试搜索、切换收藏或查看批注。示例内容为演示摘要。</p>
+        <p class="preview-hint">试试搜索、切换收藏或点击笔记图标查看批注。示例内容为演示摘要。</p>
       </div>
     </section>
 
@@ -106,6 +103,7 @@
       <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 15h18M7 17.5h2"/></svg>本机 SQLite 资料库</span>
       <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6M4 4v16h16"/></svg>离线阅读已存正文与图片</span>
       <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 14.5 9.5 21 12l-6.5 2.5L12 21l-2.5-6.5L3 12l6.5-2.5Z"/></svg>AI 能力按需启用</span>
+      <span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18a5 5 0 0 1-1-10 7 7 0 0 1 13 1 4.5 4.5 0 0 1 0 9H6Zm3-5 2 2 4-5"/></svg>支持 OneDrive、WebDAV 等方式同步</span>
     </div>
 
     <section class="section wrap" id="library" aria-labelledby="library-title">
