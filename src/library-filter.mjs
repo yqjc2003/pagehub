@@ -91,3 +91,52 @@ export function matchPattern(query) {
   const literals = terms.map((term) => term.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'));
   return new RegExp('(' + literals.join('|') + ')', 'gi');
 }
+
+/**
+ * Compute sidebar metadata in one linear pass, rather than filtering and
+ * sorting the entire library for every tag comparison. Date ordering retains
+ * the original distinction between first use and most recent use.
+ * @param {string[]} tags
+ * @param {Array<{tags: string[], created_at?: string, archived?: boolean, liked?: boolean, inspiration?: object, note_count?: number}>} items
+ * @param {string} view
+ * @param {Array<{item: {tags?: string[], created_at?: string}, standalone: boolean, entries: Array<{tags?: string[], created_at?: string}>}>} groups
+ * @param {string} order
+ * @returns {Array<{name: string, count: number, first: string, last: string}>}
+ */
+export function tagCatalog(tags, items, view, groups = [], order = 'name') {
+  const index = new Map();
+  const accumulate = (entry, counted) => {
+    const keys = new Set((entry.tags || []).map(tag => tag.toLowerCase()));
+    const date = entry.created_at || '';
+    for (const key of keys) {
+      let stats = index.get(key);
+      if (!stats) {
+        stats = { count: 0, first: date, last: date };
+        index.set(key, stats);
+      } else {
+        if (date < stats.first) stats.first = date;
+        if (date > stats.last) stats.last = date;
+      }
+      if (counted) stats.count++;
+    }
+  };
+  if (view === 'notes') {
+    for (const { item, standalone, entries } of groups) {
+      if (standalone) accumulate(item, true);
+      for (const note of entries) accumulate(note, true);
+    }
+  } else {
+    for (const item of items) accumulate(item, matchesLibraryView(item, view, []));
+  }
+  const rows = tags.map(name => ({
+    name, ...(index.get(name.toLowerCase()) || { count: 0, first: '', last: '' }),
+  }));
+  return rows.sort((a, b) => {
+    const fallback = () => a.name.localeCompare(b.name);
+    if (order === 'count') return b.count - a.count || fallback();
+    if (order === 'oldest') return a.first.localeCompare(b.first) || fallback();
+    if (order === 'newest') return b.first.localeCompare(a.first) || fallback();
+    if (order === 'recent') return b.last.localeCompare(a.last) || fallback();
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+  });
+}

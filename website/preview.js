@@ -33,8 +33,18 @@ const articles = [
 
 const entries = document.querySelector('.entries');
 const reading = document.querySelector('.reading');
+const search = document.querySelector('.app-search input');
+const listCount = document.querySelector('.list-count');
+const emptyList = document.querySelector('.empty-list');
+const emptyReader = document.querySelector('.reader-empty');
+const readerStatus = document.querySelector('.reader-status');
+const views = document.querySelector('.views');
+const viewButtons = Array.from(views.querySelectorAll('button[data-view]'));
+
+let currentArticle = articles[0];
 
 function selectArticle(article, selected) {
+  currentArticle = article;
   for (const button of entries.children) {
     button.setAttribute('aria-pressed', String(button === selected));
   }
@@ -47,26 +57,50 @@ function selectArticle(article, selected) {
     paragraph.textContent = text;
     return paragraph;
   }));
-  document.querySelector('#notes').textContent = article.note;
+  document.querySelector('#notes .note-text').textContent = article.note;
   document.querySelector('#saved').textContent = '标签 · ' + article.tag + '　来源 · Wait But Why';
   reading.scrollTop = 0;
 }
 
-for (const article of articles) {
-  const button = document.createElement('button');
-  button.type = 'button';
-  button.innerHTML = `<strong>${article.title}</strong><small>Wait But Why · ${article.date}</small><span>${article.summary}</span>`;
-  button.addEventListener('click', () => selectArticle(article, button));
-  entries.append(button);
+function renderEntries(query = '') {
+  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const matching = articles.filter(article => {
+    const haystack = [article.title, article.tag, article.summary, article.body, article.detail, 'Wait But Why'].join(' ').toLocaleLowerCase();
+    return terms.every(term => haystack.includes(term));
+  });
+  const selection = matching.includes(currentArticle) ? currentArticle : matching[0];
+  const rows = matching.map(article => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const title = document.createElement('strong');
+    title.textContent = article.title;
+    const metadata = document.createElement('small');
+    metadata.textContent = 'Wait But Why · ' + article.date;
+    const summary = document.createElement('span');
+    summary.textContent = article.summary;
+    button.append(title, metadata, summary);
+    button.setAttribute('aria-pressed', String(article === selection));
+    button.addEventListener('click', () => selectArticle(article, button));
+    return button;
+  });
+  entries.replaceChildren(...rows);
+  listCount.textContent = matching.length + ' 条收藏';
+  emptyList.hidden = matching.length !== 0;
+  if (selection) selectArticle(selection, rows[matching.indexOf(selection)]);
+  reading.hidden = !selection;
+  emptyReader.hidden = Boolean(selection);
+  readerStatus.hidden = !selection;
+  for (const button of viewButtons) button.disabled = !selection;
 }
-selectArticle(articles[0], entries.firstElementChild);
 
-const views = document.querySelector('.views');
+search.addEventListener('input', () => renderEntries(search.value));
+renderEntries();
+
 views.addEventListener('click', (event) => {
   const selected = event.target.closest('button[data-view]');
   if (!selected) return;
   reading.scrollTop = 0;
-  for (const button of views.querySelectorAll('button')) {
+  for (const button of viewButtons) {
     const active = button === selected;
     button.setAttribute('aria-pressed', String(active));
     document.getElementById(button.dataset.view).hidden = !active;

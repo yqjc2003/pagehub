@@ -1,17 +1,20 @@
 import { bookmarkType, initContentEditor, isLinkOnlyType } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
+import { snapshotPreferences } from './cloud-preferences.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
-import { countTagItems, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
+import { tagCatalog, matchesLibraryView, matchPattern, sortLibraryResults, toggleTag, inspirationGroups, inspirationRows } from './library-filter.mjs';
 import { initialBackupProvider } from './backup-provider.mjs';
 import { createCloudScheduler, createReplicaScheduler, cloudSyncBlocked } from './cloud-scheduler.mjs';
 import { initColumnResize } from './column-resize.mjs';
 import { repeatsReaderTitle } from './reader-title.mjs';
 import { readerNoticePresentation } from './reader-notice.mjs';
-import { repairReaderImage, retryOnOpen } from './image-archive.mjs';
+import { createRepairGate, repairReaderImage, retryOnOpen } from './image-archive.mjs';
 import { updateAiTrace } from './ai-trace.mjs';
 import { decodeBodySource, encodeBodySource } from './html-source.mjs';
+import { initSettingsHub } from './settings-hub.mjs';
+import { noteTime, collectionDate } from './collection-date.mjs';
 
 const appWindow = window.__TAURI__.window.getCurrentWindow();
 document.querySelector('#window-minimize').addEventListener('click', () => appWindow.minimize());
@@ -22,22 +25,16 @@ document.querySelectorAll('[data-resize]').forEach((edge) => edge.addEventListen
 }));
 
 initColumnResize(document.querySelector('.workspace'));
+initSettingsHub(document);
 
-const brand = document.querySelector('.brand-button');
-brand.addEventListener('mousedown', (event) => {
-  if (event.button === 0 && event.detail === 1) appWindow.startDragging();
-});
 const libraryToolbar = document.querySelector('.library-toolbar');
-for (const area of [libraryToolbar, document.querySelector('.reader-actions')]) {
+for (const area of [document.querySelector('.window-drag-area'), libraryToolbar, document.querySelector('.reader-actions')]) {
   area.addEventListener('mousedown', (event) => {
     if (event.button !== 0 || event.target.closest('button, input, select, textarea, a, summary, details')) return;
     if (event.detail === 2) appWindow.toggleMaximize();
     else if (event.detail === 1) appWindow.startDragging();
   });
 }
-new ResizeObserver(() => {
-  libraryToolbar.style.setProperty('--brand-height', `${brand.getBoundingClientRect().height}px`);
-}).observe(brand);
 
 const compactNavigation = window.matchMedia('(max-width: 820px)');
 const sidebar = document.querySelector('#sidebar');
@@ -137,7 +134,33 @@ backupDialog.addEventListener('close', () => {
 let provider = initialBackupProvider(savedBackupProvider, false);
 let editorOpen = false;
 const backupBody = backupDialog.querySelector('.backup-body');
+let syncIssue = '';
+let replicaIssue = false;
+let syncPending = false;
+const syncMarks = {
+  off: 'M5 4l14 17', busy: 'M9 12l3-3 3 3m-3-3v7',
+  pending: 'M12 9v4l2 1', error: 'M12 9v4m0 2.5v.1', ok: 'M8.5 12.5l2.5 2.5 5-5',
+};
+function renderSyncIndicator() {
+  const primary = locations[0];
+  const icon = cloudEl('sync-indicator');
+  const last = primary && localStorage.getItem('sync-success-' + primary.id);
+  const [state, label] = cloudSyncRunning ? ['busy', '正在同步']
+    : cloudConflict ? ['error', '同步冲突']
+    : syncIssue ? ['error', syncIssue]
+    : !primary ? ['off', '未配置云同步']
+    : primary.expired ? ['error', '云同步授权已过期']
+    : replicaIssue || locations.some(item => item.backupPaused) ? ['error', '从库备份异常']
+    : syncPending ? ['pending', '有待同步的修改']
+    : !primary.enabled ? ['off', '自动同步已关闭']
+    : primary.synced != null ? ['ok', '主库已同步'] : ['pending', '等待同步'];
+  icon.dataset.state = state;
+  cloudEl('sync-mark').setAttribute('d', syncMarks[state]);
+  icon.title = label + (last ? ' · 上次主库同步 ' + new Date(Number(last)).toLocaleString() : '');
+  icon.setAttribute('aria-label', icon.title);
+}
 function updateBackupProvider() {
+  renderSyncIndicator();
   const manual = provider === 'manual';
   cloudEl('backup-tabs').hidden = editorOpen;
   cloudEl('tab-cloud').setAttribute('aria-pressed', String(!manual));
@@ -261,13 +284,18 @@ async function runReplicas(target) {
   syncResult.textContent = '正在备份到从库…';
   cloudEl('cloud-progress-text').textContent = '';
   try {
-    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
+    const report = await invoke('cloud_replicas', { localStorage: snapshotPreferences(localStorage), primaryId: primary.id, target });
     updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
-    if (report.pending) scheduler.retry();
+    replicaIssue = report.messages.some(s => s.includes('备份失败'));
+    if (report.pending) {
+      syncPending = true;
+      scheduler.retry();
+    }
     syncResult.textContent = report.messages.join('\n') || (report.pending ? '本地有修改，请先同步主库。' : '从库暂无待备份的修改。');
     if (report.messages.some(s => s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
+    replicaIssue = true;
     syncResult.textContent = libraryMessage.textContent = '从库备份失败：' + error;
     if (!target) replicaScheduler.schedule(/主库同步文件尚未通过校验|本机内容与主库上次确认的版本不一致/.test(String(error)) ? null : Date.now() + 300_000);
   } finally {
@@ -282,6 +310,8 @@ function notifyEditing() {
 new MutationObserver(notifyEditing).observe(contentDialog, { attributes: true, attributeFilter: ['open'] });
 window.__TAURI__.event.listen('sync-clock-changed', ({ payload }) => {
   observedClock = payload;
+  syncPending = payload !== locations[0]?.synced;
+  renderSyncIndicator();
   if (!restoreRunning && !cloudConflict && payload !== locations[0]?.synced) scheduler.changed();
 });
 async function updateMinimized() {
@@ -308,7 +338,12 @@ async function reloadLocations() {
   oneDriveClientId = await invoke('onedrive_client_id');
   const legacy = { selected: savedBackupProvider || '', mode: localStorage.getItem('backup-mode-baidu') || 'bidirectional' };
   for (const k of ['webdav','baidu']) legacy[k] = localStorage.getItem('backup-enabled-'+k) ?? String(savedBackupProvider === k);
+  const previous = locations[0]?.id;
   locations = await invoke('cloud_locations',{legacy});
+  if (previous !== locations[0]?.id) {
+    syncIssue = '';
+    replicaIssue = syncPending = false;
+  }
   cloudConflict = null;
   cloudEl('cloud-conflict').hidden = true;
 
@@ -398,9 +433,9 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
   syncResult.textContent = startup ? '正在检查主库版本…' : '正在同步主库和从库…';
   cloudEl('cloud-progress-text').textContent = '';
   try {
-    const localStorage = snapshotLocalStorage();
-    if (choice) await invoke('baidu_recover_incomplete_snapshot',{localStorage,choice});
-    const report = await invoke('cloud_sync',{localStorage,automatic,startup,resolution});
+    const preferences = snapshotPreferences(localStorage);
+    if (choice) await invoke('baidu_recover_incomplete_snapshot',{localStorage: preferences,choice});
+    const report = await invoke('cloud_sync',{localStorage: preferences,automatic,startup,resolution});
     const primary = locations[0];
     if (report.conflict) {
       replicaScheduler.schedule(null);
@@ -416,7 +451,13 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
       syncResult.textContent = libraryMessage.textContent = '同步冲突，已保留两端数据。请在「备份与同步」中选择要保留的版本。';
       return;
     }
+    syncIssue = '';
+    syncPending = Boolean(report.pending);
+    replicaIssue = report.messages.some(s => s.includes('备份失败'));
     if (report.synced != null) {
+      if (!report.pending) {
+        try { localStorage.setItem('sync-success-' + primary.id, String(Date.now())); } catch { /* Optional display metadata. */ }
+      }
       primary.synced = report.synced;
       updateReplicaStatus(report);
       replicaScheduler.schedule(report.next_replica_ms);
@@ -436,6 +477,7 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
     if (report.pending) syncResult.textContent += primary.enabled ? '\n有待同步的修改，稍后自动重试。' : '\n本地已修改，请再次手动同步。';
     if (report.messages.some(s=>s.includes('备份失败'))) libraryMessage.textContent = syncResult.textContent;
   } catch (error) {
+    syncIssue = '同步失败';
     syncResult.textContent = libraryMessage.textContent = '同步失败：'+error;
     replicaScheduler.schedule(null);
     cloudEl('cloud-recovery').hidden = !String(error).includes('云端数据库和时间文件不完整');
@@ -579,8 +621,6 @@ document.querySelector('#cloud-auth-finish').addEventListener('click', async () 
 const aboutDialog = document.querySelector('#about-dialog');
 const aboutStatus = document.querySelector('#about-status');
 document.querySelector('#open-about').addEventListener('click', async () => {
-  document.querySelector('#settings-menu').open = false;
-  document.querySelector('#settings-menu summary').focus();
   aboutStatus.textContent = '';
   aboutDialog.showModal();
   const version = document.querySelector('#about-version');
@@ -603,7 +643,6 @@ for (const link of aboutDialog.querySelectorAll('a')) {
 
 const extensionStatus = document.querySelector('#extension-status');
 document.querySelector('#open-extension').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   extensionStatus.textContent = '';
   document.querySelector('#extension-dialog details').open = false;
   document.querySelector('#extension-dialog').showModal();
@@ -627,14 +666,6 @@ document.querySelector('#export-extension').addEventListener('click', async () =
   } catch (error) { extensionStatus.textContent = `导出失败：${error}`; }
   if (extensionStatus.textContent) extensionStatus.scrollIntoView({ block: 'nearest' });
 });
-function snapshotLocalStorage() {
-  const snapshot = {};
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key !== 'ai-diagnostics-enabled') snapshot[key] = localStorage.getItem(key);
-  }
-  return snapshot;
-}
 const settingsForm = document.querySelector('#ai-form');
 const items = document.querySelector('#items');
 const libraryScroll = document.querySelector('#library-scroll');
@@ -667,7 +698,6 @@ function positionItemMenu(more, menu) {
 const libraryMessage = document.querySelector('#library-message');
 document.querySelector('#library-notice-dismiss').addEventListener('click', () => { libraryMessage.textContent = ''; });
 document.querySelector('#backup-now').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   document.querySelector('#backup-form').reset();
   document.querySelector('#backup-message').textContent = '';
   document.querySelector('#backup-message').hidden = true;
@@ -684,7 +714,7 @@ document.querySelector('#restore-backup').addEventListener('click', async () => 
   status.hidden = true;
   document.querySelector('#backup-result').hidden = true;
   try {
-    const result = await invoke('restore_backup', { localStorage: snapshotLocalStorage() });
+    const result = await invoke('restore_backup', { localStorage: snapshotPreferences(localStorage, { includePositions: true }) });
     if (!result) return;
     let message = '备份已还原。';
     try {
@@ -838,7 +868,7 @@ const bulkSourceDetails = {
   youtube: ['YouTube 播放列表', '收录公开播放列表中的视频。', '播放列表链接或 ID', 'https://www.youtube.com/playlist?list=…'],
   bilibili: ['哔哩哔哩收藏夹', '收录公开收藏夹中的视频。', '收藏夹链接或 ID', '收藏夹链接，或 fid 后的数字'],
 };
-document.querySelector('#open-bookmark-import').addEventListener('click', () => { document.querySelector('#settings-menu').open = false; bookmarkImportMessage.textContent = ''; bookmarkImportDialog.showModal(); });
+document.querySelector('#open-bookmark-import').addEventListener('click', () => { bookmarkImportMessage.textContent = ''; bookmarkImportDialog.showModal(); });
 document.querySelector('#close-bookmark-import').addEventListener('click', () => bookmarkImportDialog.close());
 bookmarkImportDialog.addEventListener('close', () => { document.querySelector('#youtube-api-key').value = ''; });
 document.querySelectorAll('[data-bulk-source]').forEach((button) => button.addEventListener('click', () => {
@@ -1001,7 +1031,6 @@ async function contentSaved({ mode, item, note, noteId, tags }) {
   }
 }
 document.querySelector('#open-ai').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   showSettingsFeedback('settings');
   aiDialog.showModal();
 });
@@ -1027,7 +1056,6 @@ async function showMcpSettings() {
   showSettingsFeedback('mcp', settings.error || '');
 }
 document.querySelector('#open-mcp').addEventListener('click', async () => {
-  document.querySelector('#settings-menu').open = false;
   mcpDialog.showModal();
   try { await showMcpSettings(); } catch (error) { showSettingsFeedback('mcp', String(error)); }
 });
@@ -1053,7 +1081,6 @@ document.querySelector('#mcp-form').addEventListener('submit', async (event) => 
   finally { submit.disabled = false; }
 });
 document.querySelector('#open-reader-settings').addEventListener('click', () => {
-  document.querySelector('#settings-menu').open = false;
   readerSettingsDialog.showModal();
 });
 document.querySelector('#close-reader-settings').addEventListener('click', () => readerSettingsDialog.close());
@@ -1198,20 +1225,16 @@ async function deleteCollectionItem(item) {
     if (currentItem?.id === item.id) setReaderStatus(error); else libraryMessage.textContent = String(error);
   }
 }
-document.querySelector('#clear-tag-filters').addEventListener('click', () => {
+function clearTagFilters() {
   selectedTags = [];
   selectedUncategorized = false;
   renderItems();
+}
+document.querySelector('#clear-visible-filters').addEventListener('click', () => {
+  clearTagFilters();
+  document.querySelector('#search').focus();
 });
-function noteTime(value) {
-  const date = new Date(`${value.replace(' ', 'T')}Z`);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-function collectionDate(value) {
-  const date = new Date(`${value.replace(' ', 'T')}Z`);
-  if (Number.isNaN(date.getTime())) return value;
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
-}
+document.querySelector('#clear-tag-filters').addEventListener('click', clearTagFilters);
 function bindTagFilter(button, tag) {
   const selected = selectedTags.some(value => value.toLowerCase() === tag.toLowerCase());
   button.classList.toggle('active', selected);
@@ -1219,7 +1242,13 @@ function bindTagFilter(button, tag) {
   button.addEventListener('click', (event) => {
     selectedUncategorized = false;
     selectedTags = selected || event.shiftKey ? toggleTag(selectedTags, tag) : [tag];
+    const fromSidebar = button.classList.contains('tag-filter');
     renderItems();
+    if (fromSidebar && event.detail === 0) {
+      [...document.querySelectorAll('#tag-filters .tag-filter')].find(
+        row => row.querySelector('.tag-name')?.textContent === tag
+      )?.focus();
+    }
   });
 }
 function tagLabels(tags = [], filterable = false) {
@@ -1357,33 +1386,43 @@ function renderItems() {
   document.querySelector('#list-sort-heading').textContent = currentView === 'notes' ? '排序灵感' : '排序文章';
   openAddButton.title = currentView === 'notes' ? '记录灵感' : '新增内容';
   openAddButton.setAttribute('aria-label', openAddButton.title);
-  document.querySelector('#clear-tag-filters').hidden = selectedTags.length === 0 && !selectedUncategorized;
+  const hasFilters = selectedTags.length > 0 || selectedUncategorized;
+  document.querySelector('#clear-tag-filters').hidden = !hasFilters;
+  document.querySelector('#active-filters').hidden = !hasFilters;
+  const chips = document.querySelector('#filter-chips');
+  chips.replaceChildren();
+  for (const tag of selectedUncategorized ? ['无标签'] : selectedTags) {
+    const chip = document.createElement('button');
+    chip.type = 'button'; chip.className = 'filter-chip';
+    chip.textContent = tag + ' ×';
+    chip.setAttribute('aria-label', '移除筛选：' + tag);
+    chip.addEventListener('click', () => {
+      if (selectedUncategorized) selectedUncategorized = false;
+      else selectedTags = toggleTag(selectedTags, tag);
+      renderItems();
+      (chips.querySelector('button') || document.querySelector('#search')).focus();
+    });
+    chips.append(chip);
+  }
   document.querySelector('#count-unread').textContent = allItems.filter((item) => matchesLibraryView(item, 'unread', [])).length;
   document.querySelector('#count-liked').textContent = allItems.filter((item) => item.liked && !item.archived).length;
   document.querySelector('#count-archive').textContent = allItems.filter((item) => item.archived).length;
-  const groupsFor = (tags = [], uncategorized = false) => inspirationGroups(allInspirationItems, allNotes, tags, uncategorized, activeQuery, new Set(allItems.map(item => item.id)));
+  const matchedItemIds = new Set(allItems.map(item => item.id));
+  const groupsFor = (tags = [], uncategorized = false) => inspirationGroups(allInspirationItems, allNotes, tags, uncategorized, activeQuery, matchedItemIds);
   const countGroups = groups => groups.reduce((count, group) => count + Number(group.standalone) + group.entries.length, 0);
-  const countFor = tag => currentView === 'notes' ? countGroups(groupsFor([tag])) : countTagItems(allItems, currentView, tag);
-  document.querySelector('#count-notes').textContent = countGroups(groupsFor());
+  const baseGroups = groupsFor();
+  document.querySelector('#count-notes').textContent = countGroups(baseGroups);
   const tagFilters = document.querySelector('#tag-filters');
   tagFilters.replaceChildren();
-  const tagDates = (tag) => currentView === 'notes'
-    ? groupsFor([tag]).flatMap(group => [...(group.standalone ? [group.item.created_at || ''] : []), ...group.entries.map(note => note.created_at || '')]).sort()
-    : allItems.filter((item) => item.tags.some((value) => value.toLowerCase() === tag.toLowerCase())).map((item) => item.created_at || '').sort();
-  const orderedTags = [...availableTags].sort((a, b) => {
-    if (tagSort === 'count') return countFor(b) - countFor(a) || a.localeCompare(b);
-    if (tagSort === 'oldest') return (tagDates(a)[0] || '').localeCompare(tagDates(b)[0] || '') || a.localeCompare(b);
-    if (tagSort === 'newest') return (tagDates(b)[0] || '').localeCompare(tagDates(a)[0] || '') || a.localeCompare(b);
-    if (tagSort === 'recent') return (tagDates(b).at(-1) || '').localeCompare(tagDates(a).at(-1) || '') || a.localeCompare(b);
-    return a.localeCompare(b, undefined, { sensitivity: 'base' });
-  });
-  for (const tag of orderedTags) {
+  const orderedTags = tagCatalog(availableTags, allItems, currentView, baseGroups, tagSort);
+  for (const { name: tag, count: total } of orderedTags) {
     const row = document.createElement('div');
     row.className = 'tag-row';
     const button = document.createElement('button');
     button.type = 'button'; button.className = 'tag-filter';
     const name = document.createElement('span'); name.className = 'tag-name'; name.textContent = tag;
-    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${countFor(tag)})`;
+    button.title = tag + ' · 点击筛选，按住 Shift 多选';
+    const count = document.createElement('span'); count.className = 'tag-count'; count.textContent = `(${total})`;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('aria-hidden', 'true'); icon.classList.add('tag-row-icon');
     const shape = document.createElementNS('http://www.w3.org/2000/svg', 'path'); shape.setAttribute('d', 'M4 5h7l9 9-6 6-9-9z M8 8h.01'); icon.append(shape);
@@ -1418,7 +1457,12 @@ function renderItems() {
     button.hidden = button.dataset.listSort === 'relevance' && !activeQuery;
     button.dataset.selected = String(button.dataset.listSort === order);
   });
-  document.querySelectorAll('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === currentView));
+  document.querySelectorAll('.nav-item').forEach((button) => {
+    const active = button.dataset.view === currentView;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
   const groups = currentView === 'notes' ? groupsFor(selectedTags, selectedUncategorized) : [];
   const result = currentView === 'notes'
     ? inspirationRows(groups, order)
@@ -1541,7 +1585,7 @@ reloadLocations().then(() => {
   // Leave time to review the restored library before the next scheduled sync.
   if (sessionStorage.getItem('pagehub-restored')) sessionStorage.removeItem('pagehub-restored');
   else if (locations[0]?.enabled) runCloudSync(true, null, true);
-}).catch(error => { libraryMessage.textContent = '读取云备份位置失败：'+error; });
+}).catch(error => { syncIssue = '读取云备份位置失败'; renderSyncIndicator(); libraryMessage.textContent = '读取云备份位置失败：'+error; });
 window.__TAURI__.event.listen('collection-changed', () => {
   refresh().catch((error) => { libraryMessage.textContent = String(error); });
   if (currentReaderData?.capture_pending) void refreshPendingCapture(currentItem, readerVersion);
@@ -1573,11 +1617,10 @@ document.querySelector('#reader-notice-edit').addEventListener('click', () => { 
 const page = document.querySelector('#reading-page');
 const readerBody = document.querySelector('#reader-body');
 let readerImageObserver;
-function renderReaderImages(html, itemId, version, retryMissing) {
+let repairGate;
+function renderReaderImages(html, itemId, version) {
   readerImageObserver?.disconnect();
-  const ready = retryMissing
-    ? invoke('scan_image_archive', { id: itemId }).then(rows => rows[0]?.pending_hashes).catch(() => null)
-    : Promise.resolve(null);
+  const gate = repairGate;
   const data = currentReaderData;
   const isCurrent = () => version === readerVersion && currentReaderData === data && readerImageObserver === observer;
   const template = document.createElement('template');
@@ -1618,7 +1661,7 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     } catch {
       if (!image.isConnected || !isCurrent()) return;
       image.hidden = true;
-      if (retryMissing && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
+      if (await gate?.ready && !readerEditing) await repair(image.dataset.imageKey).catch(() => {});
     } finally {
       pending.delete(hash);
     }
@@ -1645,17 +1688,18 @@ function renderReaderImages(html, itemId, version, retryMissing) {
     });
   }
   readerBody.replaceChildren(template.content);
-  ready.then(missing => {
-    if (!isCurrent()) return;
-    const keys = [];
-    for (const [key, group] of groups) {
-      if (key.startsWith('missing-') || missing?.[key]) {
-        keys.push(key);
-      } else {
-        for (const image of group.images) observe(image, key);
-      }
+  for (const [key, group] of groups) {
+    if (!key.startsWith('missing-')) {
+      for (const image of group.images) observe(image, key);
     }
-    if (retryMissing) return retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
+  }
+  if (!groups.size) return;
+  gate?.ready.then(async allowed => {
+    if (!allowed || !isCurrent() || readerEditing) return;
+    const missing = await invoke('scan_image_archive', { id: itemId })
+      .then(rows => rows[0]?.pending_hashes).catch(() => null);
+    const keys = [...groups.keys()].filter(key => key.startsWith('missing-') || missing?.[key]);
+    await retryOnOpen(keys, () => isCurrent() && !readerEditing, repair);
   });
 }
 const editReaderButton = document.querySelector('#edit-reader-body');
@@ -1873,9 +1917,8 @@ readerBackToTop.addEventListener('click', () => {
 });
 reader.addEventListener('scroll', () => {
   readerBackToTop.hidden = reader.scrollTop <= 300;
-  const extent = reader.scrollHeight - reader.clientHeight;
-  document.querySelector('#reader-progress-fill').style.width = `${extent > 0 ? Math.min(100, reader.scrollTop / extent * 100) : 0}%`;
   scheduleReadingEstimate();
+  if (!restoringPosition && !readerEditing && (readerReady || currentReaderData?.content_type === 'video')) repairGate?.scroll();
   if (!readerReady || restoringPosition) return;
   clearTimeout(positionTimer);
   positionTimer = setTimeout(saveReaderPosition, 200);
@@ -2027,6 +2070,8 @@ async function openReader(item, annotation = null) {
   saveReaderPosition();
   readerReady = false;
   restoringPosition = false;
+  repairGate?.cancel();
+  repairGate = createRepairGate();
   const version = ++readerVersion;
   currentItem = item;
   showReaderItemActions(item);
@@ -2072,12 +2117,13 @@ async function openReader(item, annotation = null) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
     if (version !== readerVersion) return;
-    await showReaderContent(result, item, version, annotation, true);
+    await showReaderContent(result, item, version, annotation);
   } catch (error) {
     if (version === readerVersion) setReaderStatus(error);
   }
 }
-async function loadVideoCover(data, version, retryMissing) {
+async function loadVideoCover(data, version) {
+  const gate = repairGate;
   const current = () => version === readerVersion && data === currentReaderData && !videoCover.hidden;
   const display = async (image) => {
     const src = await invoke('load_reader_image', { id: data.id, hash: image.hash });
@@ -2090,7 +2136,7 @@ async function loadVideoCover(data, version, retryMissing) {
   if (cached) {
     try { return await display(cached); } catch { /* 缓存缺失或无法解码 */ }
   }
-  if (!retryMissing || !current()) return;
+  if (!current() || !(await gate?.ready) || !current() || readerEditing) return;
   try {
     const image = await invoke('repair_video_cover', { id: data.id, failedHash: cached?.hash ?? null });
     if (!current()) return;
@@ -2111,7 +2157,7 @@ async function refreshPendingCapture(item, version) {
   }
 }
 
-async function showReaderContent(result, item, version, annotation = null, retryMissing = false) {
+async function showReaderContent(result, item, version, annotation = null) {
   resolvedAnnotations = [];
   currentReaderData = result;
   editReaderButton.disabled = true;
@@ -2137,7 +2183,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
     await refreshNotes(item.id);
     return;
   }
-  if (!videoCover.hidden) void loadVideoCover(result, version, retryMissing);
+  if (!videoCover.hidden) void loadVideoCover(result, version);
   if (isLinkOnly(item)) {
     readerEmpty.hidden = true;
     await refreshNotes(item.id);
@@ -2155,7 +2201,7 @@ async function showReaderContent(result, item, version, annotation = null, retry
   const html = await invoke('render_markdown', { body: result.body, images: result.images || [], url: result.url });
   if (version !== readerVersion) return;
   // 两种正文格式均由 Rust 白名单清理后再插入。
-  renderReaderImages(html, item.id, version, retryMissing);
+  renderReaderImages(html, item.id, version);
   const firstHeading = readerBody.firstElementChild;
   if (item.inspiration?.url) readerBody.querySelector('p')?.replaceWith(inspirationSource(item));
   readerTitle.hidden = !!item.inspiration || repeatsReaderTitle(item.title, firstHeading?.textContent || '', firstHeading?.tagName);
@@ -2264,6 +2310,8 @@ async function closeReader() {
   saveReaderPosition();
   if (document.body.classList.contains('reader-fullscreen')) setReaderFullscreen(false);
   readerImageObserver?.disconnect();
+  repairGate?.cancel();
+  repairGate = null;
   readerVersion++;
   readerReady = false;
   restoringPosition = false;
@@ -2281,9 +2329,6 @@ async function closeReader() {
   updateRowSelection();
 }
 document.querySelector('#back').addEventListener('click', closeReader);
-document.querySelector('#show-library').addEventListener('click', () => {
-  if (!readerContent.hidden) closeReader();
-});
 async function refreshNotes(itemId) {
   const notes = await invoke('list_reader_notes', { itemId });
   if (!currentItem || currentItem.id !== itemId || readerContent.hidden) return;

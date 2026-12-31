@@ -1,18 +1,21 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PageHub</title><link rel="stylesheet" href="style.css"><script type="module" src="app.js"></script></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PageHub</title><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="workspace.css"><script type="module" src="app.js"></script></head>
 <body>
 <div class="window-resize north" data-resize="North"></div><div class="window-resize south" data-resize="South"></div><div class="window-resize east" data-resize="East"></div><div class="window-resize west" data-resize="West"></div><div class="window-resize north-east" data-resize="NorthEast"></div><div class="window-resize north-west" data-resize="NorthWest"></div><div class="window-resize south-east" data-resize="SouthEast"></div><div class="window-resize south-west" data-resize="SouthWest"></div>
-<div class="window-bar">
+<header class="window-bar">
+  <div class="window-drag-area"><img src="pagehub.svg" alt="" width="17" height="17"><span>PageHub</span></div>
+  <span id="sync-indicator" role="img" aria-label="正在读取云同步状态">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 19a5 5 0 0 1-1-9.9 7 7 0 0 1 13.6 1A4.5 4.5 0 0 1 18 19Z"/><path id="sync-mark"/></svg>
+  </span>
   <div class="window-controls" aria-label="窗口控制">
     <button id="window-minimize" type="button" aria-label="最小化" title="最小化"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8h10"/></svg></button>
     <button id="window-maximize" type="button" aria-label="最大化或还原" title="最大化或还原"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9"/></svg></button>
     <button id="window-close" type="button" aria-label="关闭" title="关闭"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
   </div>
-</div>
+</header>
 <div class="workspace">
   <nav id="sidebar" class="sidebar" aria-label="收藏导航">
-    <button id="show-library" class="brand-button" type="button"><span class="brand-name">PageHub</span><span class="brand-subtitle" lang="en">All You Need Is Calm.</span></button>
     <div class="navigation">
       <button class="nav-item active" type="button" data-view="unread"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5M5.5 10v9.5h13V10M9.5 19.5v-6h5v6"/></svg>首页</span><span id="count-unread"></span></button>
       <button class="nav-item" type="button" data-view="liked"><span class="nav-label"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 8.8c0 4.2-8.5 10.1-8.5 10.1S3.5 13 3.5 8.8a4.5 4.5 0 0 1 8.5-2.1 4.5 4.5 0 0 1 8.5 2.1Z"/></svg>喜欢</span><span id="count-liked"></span></button>
@@ -37,31 +40,15 @@
       </div>
     </div>
     <div class="sidebar-foot">
-      <details id="settings-menu" class="settings-menu">
-        <summary aria-label="打开应用设置" title="设置"><span aria-hidden="true">⚙</span> 设置</summary>
-        <div class="menu-panel">
-          <div class="settings-group-label">内容</div>
-          <button id="open-bookmark-import" type="button">批量收录</button>
-          <div class="settings-group-label">阅读</div>
-          <button id="open-reader-settings" type="button">阅读设置</button>
-          <div class="settings-group-label">连接</div>
-          <button id="open-extension" type="button">浏览器插件</button>
-          <button id="open-mcp" type="button">MCP 设置</button>
-          <button id="open-ai" type="button">AI 设置</button>
-          <div class="settings-group-label">数据</div>
-          <button id="backup-now" type="button">备份与同步</button>
-          <div class="settings-group-label">应用</div>
-          <button id="open-about" type="button">关于</button>
-        </div>
-      </details>
+      <button id="open-settings" class="settings-launch" type="button" aria-haspopup="dialog" title="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"/><path d="m20 10-2-.8-.6-1.5.9-2-2-2-2 .9-1.5-.6L12 2H9l-.8 2-1.5.6-2-.9-2 2 .9 2-.6 1.5-2 .8v3l2 .8.6 1.5-.9 2 2 2 2-.9 1.5.6.8 2h3l.8-2 1.5-.6 2 .9 2-2-.9-2 .6-1.5 2-.8z" transform="translate(1 .5)"/></svg><span>设置</span><span class="settings-launch-arrow" aria-hidden="true">›</span></button>
     </div>
   </nav>
   <div class="column-resizer column-resizer-sidebar" role="separator" aria-label="调整导航栏宽度" aria-orientation="vertical" aria-controls="library" tabindex="0" title="拖动调整导航栏宽度"></div>
   <main id="library" class="library-content" aria-labelledby="list-heading">
     <div class="library-toolbar">
-      <div class="list-title"><button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="list-heading">首页</h1><span id="count"></span></div>
+      <div class="list-title"><button class="sidebar-toggle" type="button" aria-label="打开导航" aria-controls="sidebar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1 id="list-heading">首页</h1><span id="count" aria-live="polite"></span></div>
       <div class="top-actions">
-        <div class="search-drawer"><label class="search-label"><span class="sr-only">搜索收藏</span><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input id="search" type="search" placeholder="全文搜索" title="搜索标题、标签、摘要、网址和正文，多个关键词用空格分隔"></label></div>
+
         <button id="open-add" class="icon-button add-button" type="button" aria-label="新增内容" title="新增内容">＋</button>
         <details id="library-settings-menu" class="library-settings-menu">
           <summary class="icon-button" aria-label="列表设置" title="列表设置"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg></summary>
@@ -77,6 +64,8 @@
         </details>
       </div>
     </div>
+      <div class="library-search-row"><div class="search-drawer"><label class="search-label"><span class="sr-only">搜索收藏</span><svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4 4"/></svg><input id="search" type="search" placeholder="搜索标题、标签或正文" title="搜索标题、标签、摘要、网址和正文，多个关键词用空格分隔"></label></div></div>
+      <div id="active-filters" class="active-filters" hidden><div id="filter-chips" aria-label="当前筛选标签"></div><button id="clear-visible-filters" type="button">清除</button></div>
     <div id="library-scroll" class="library-scroll">
       <div class="library-notice">
         <span class="library-notice-icon" aria-hidden="true">!</span>
@@ -88,7 +77,6 @@
   </main>
   <div class="column-resizer column-resizer-library" role="separator" aria-label="调整列表和阅读区宽度" aria-orientation="vertical" aria-controls="reader" tabindex="0" title="拖动调整列表和阅读区宽度"></div>
   <main id="reader" aria-label="阅读区">
-    <div class="reader-progress" aria-hidden="true"><span id="reader-progress-fill"></span></div>
     <div id="reader-placeholder" class="reader-placeholder"><svg class="placeholder-symbol" viewBox="0 0 40 40" aria-hidden="true"><path d="M10 4.5h13l7 7v24H10z M23 4.5v7h7 M15 18h10 M15 23h10 M15 28h7"/></svg><h2>从目录里选一条收藏</h2><p>选中后会在这里显示正文、简介和你的批注</p></div>
     <div id="reader-content" hidden>
       <div class="reader-actions">
@@ -157,6 +145,24 @@
   </main>
 </div>
 <div id="annotation-context-menu" class="annotation-context-menu" role="menu" aria-label="阅读操作" hidden><button id="context-copy" type="button" role="menuitem">复制 <span>Ctrl+C</span></button><button id="context-annotate" type="button" role="menuitem">新增笔记</button></div>
+<dialog class="preferences settings-hub" id="settings-hub" aria-labelledby="settings-heading">
+  <header class="dialog-head"><div><h2 id="settings-heading">设置</h2><p>管理阅读体验、连接与本地资料</p></div><button id="close-settings" class="text-button" type="button" aria-label="关闭设置">✕</button></header>
+  <div class="settings-hub-content">
+    <section><h3>使用体验</h3><div class="settings-card-grid">
+      <button class="settings-card" id="open-reader-settings" type="button" data-settings-target="reader-settings-dialog"><span class="settings-card-icon" aria-hidden="true">Aa</span><span><strong>阅读设置</strong><small>字体、字号、颜色与主题</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+      <button class="settings-card" id="open-bookmark-import" type="button" data-settings-target="bookmark-import-dialog"><span class="settings-card-icon" aria-hidden="true">↓</span><span><strong>批量收录</strong><small>导入书签、仓库和视频列表</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+    </div></section>
+    <section><h3>连接与智能</h3><div class="settings-card-grid">
+      <button class="settings-card" id="open-extension" type="button" data-settings-target="extension-dialog"><span class="settings-card-icon" aria-hidden="true">↗</span><span><strong>浏览器插件</strong><small>安装插件、导出插件包</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+      <button class="settings-card" id="open-ai" type="button" data-settings-target="ai-dialog"><span class="settings-card-icon" aria-hidden="true">✦</span><span><strong>AI 设置</strong><small>模型、接口及自定义提示词</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+      <button class="settings-card" id="open-mcp" type="button" data-settings-target="mcp-dialog"><span class="settings-card-icon" aria-hidden="true">M</span><span><strong>MCP 设置</strong><small>Agent 连接与访问权限</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+    </div></section>
+    <section><h3>资料与应用</h3><div class="settings-card-grid">
+      <button class="settings-card" id="backup-now" type="button" data-settings-target="backup-dialog"><span class="settings-card-icon" aria-hidden="true">⇅</span><span><strong>备份与同步</strong><small>主库、从库、本地备份及还原</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+      <button class="settings-card" id="open-about" type="button" data-settings-target="about-dialog"><span class="settings-card-icon" aria-hidden="true">i</span><span><strong>关于 PageHub</strong><small>版本、官网与项目主页</small></span><span class="settings-card-arrow" aria-hidden="true">›</span></button>
+    </div></section>
+  </div>
+</dialog>
 <dialog class="preferences" id="bookmark-import-dialog" aria-labelledby="bookmark-import-heading">
   <div class="dialog-head"><div><h2 id="bookmark-import-heading">批量收录</h2><p>将已有的收藏带到 PageHub</p></div><button id="close-bookmark-import" class="text-button" type="button" aria-label="关闭">✕</button></div>
   <div class="bulk-layout">
@@ -187,7 +193,7 @@
 </dialog>
 <template id="editor-tags">
   <div class="editor-tags">
-    <label>标签<input name="tags" placeholder="选择已有标签，或输入新标签，用逗号分隔" autocomplete="off"></label>
+    <label>标签<input name="tags" placeholder="多个标签用逗号分隔" autocomplete="off"></label>
     <div class="tag-choices" role="group" aria-label="选择已有标签"></div>
   </div>
 </template>
@@ -205,13 +211,14 @@
     <form id="add-form" class="stack" data-mode="link" hidden>
       <div id="link-fields">
         <div class="fields">
-          <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off" aria-describedby="content-kind-hint"></label>
-          <button id="analyze" class="backup-secondary" type="button">解析网页</button>
+          <label>网址<input name="url" type="url" placeholder="https://" required autocomplete="off"></label>
+          <button id="analyze" class="editor-action" type="button" title="解析网页" aria-label="解析网页">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 18H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5M2 8h18"/><circle cx="16" cy="15.5" r="4.5"/><path d="m19.2 18.7 3 3"/></svg>
+          </button>
         </div>
-        <p id="content-kind-hint" class="hint" role="status"></p>
       </div>
       <label id="web-format-field" class="format-field" hidden>保存正文为<select name="webFormat"><option value="html">HTML（保留网页结构）</option><option value="md">Markdown（转换后保存）</option></select></label>
-      <label>标题<input name="title" maxlength="500" placeholder="解析网页或手动填写标题" required></label>
+      <label>标题<input name="title" maxlength="500" placeholder="网页标题" required></label>
       <div id="content-type-field" hidden>
         <label class="format-field">收藏类型
           <select name="contentType" aria-describedby="content-type-hint" disabled required>
@@ -224,22 +231,25 @@
         <p id="content-type-hint" class="hint" role="status"></p>
       </div>
       <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
-      <details id="collection-note-field">
-        <summary>收录时添加笔记</summary>
-        <textarea name="collectionNote" aria-label="笔记内容" maxlength="10000" rows="3" placeholder="写下想法，保存后也会出现在「灵感」中"></textarea>
-      </details>
     </form>
     <form id="article-form" class="stack" data-mode="article" hidden>
       <label>标题<input name="title" maxlength="500" placeholder="文章标题" required></label>
       <div class="editor-field">
         <div class="format-field">
           <label for="article-body">正文</label>
-          <select name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
+          <select hidden disabled name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
         </div>
         <textarea id="article-body" name="body" rows="7" placeholder="在这里写作或粘贴正文"></textarea>
-        <p class="hint">保存时会下载新增图片，请使用完整的 HTTP 或 HTTPS 图片地址。</p>
       </div>
-      <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
+      <div class="editor-field">
+        <div class="format-field">
+          <label for="article-summary">摘要</label>
+          <button type="button" class="editor-action" id="analyze-article" title="AI 识别摘要和标签" aria-label="AI 识别">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4c1 6 2 7 8 9-6 1-7 2-8 9-1-7-2-8-8-9 6-2 7-3 8-9ZM19 2v6m-3-3h6"/></svg>
+          </button>
+        </div>
+        <textarea id="article-summary" name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea>
+      </div>
     </form>
     <form id="clip-form" class="stack" data-mode="clip" hidden>
       <label>灵感内容<textarea name="body" id="clip-text" rows="7" placeholder="写下想法或粘贴文字片段…" required></textarea></label>

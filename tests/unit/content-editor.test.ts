@@ -60,10 +60,12 @@ describe('桌面内容编辑器', () => {
   it('手写文章保留标题和格式，文字灵感不带入文章字段或解析结果', async () => {
     const invoke = vi.fn();
     const web = { body: '网页正文' };
-    await saveEditorContent(invoke, 'article', { ...values, format: 'html' }, {}, web);
+    await saveEditorContent(invoke, 'article', { ...values, body: '<p>正文</p>' }, {}, web);
     expect(invoke).toHaveBeenCalledWith('create_note_article', {
-      note: { ...values, body: htmlPrefix + values.body, tags: ['阅读', '设计'] },
+      note: { ...values, body: htmlPrefix + '<p>正文</p>', tags: ['阅读', '设计'] },
     });
+    await saveEditorContent(invoke, 'article', { ...values, body: '# 标题\n<p>示例</p>' }, {}, web);
+    expect(invoke.mock.lastCall![1].note.body).toBe('# 标题\n<p>示例</p>');
     await saveEditorContent(invoke, 'clip', values, {}, web);
     const clip = invoke.mock.lastCall![1].note;
     expect(clip.title).toBe(values.body);
@@ -84,15 +86,14 @@ describe('桌面内容编辑器', () => {
     expect(readInspiration(edited.body)).toEqual({ text: '修改', source });
   });
 
-  it('收录链接时可转换正文并附上笔记，编辑标题时保留原正文', async () => {
+  it('收录链接时可转换正文且不附加笔记，编辑标题时保留原正文', async () => {
     const invoke = vi.fn().mockResolvedValueOnce('转换结果');
-    const fields = { ...values, url: 'https://example.org/', collectionNote: '收录想法', webFormat: 'md' };
+    const fields = { ...values, url: 'https://example.org/', webFormat: 'md' };
     const web = { body: htmlPrefix + '<p>正文</p>' };
     await saveEditorContent(invoke, 'link', fields, {}, web);
     expect(invoke).toHaveBeenCalledWith('convert_to_markdown', { body: web.body, url: fields.url });
     expect(invoke).toHaveBeenLastCalledWith('save_item', {
       item: expect.objectContaining({ body: '转换结果', title: fields.title }),
-      note: fields.collectionNote,
     });
     await saveEditorContent(invoke, 'link', fields, { item }, null);
     expect(invoke).toHaveBeenLastCalledWith('edit_item', { item: expect.objectContaining({ id: 42, body: null }) });

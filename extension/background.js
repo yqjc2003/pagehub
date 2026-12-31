@@ -1,6 +1,23 @@
 // Firefox exposes Promise-based APIs through browser.
 const api = globalThis.browser ?? chrome;
 const message = (key) => api.i18n.getMessage(key);
+const NATIVE_HOST = 'tech.sxyicheng.pagehub';
+const ARTICLE_LIMIT = 2 * 1024 * 1024;
+const MESSAGE_LIMIT = 32 * 1024 * 1024;
+const byteLength = value => new TextEncoder().encode(value).length;
+const errorTitle = error => error?.message || message('failed');
+
+// Match the desktop's UTF-8 byte limits at every browser capture entry point.
+// JavaScript String.length counts UTF-16 code units, not the on-wire body size.
+function validatePageSize(page) {
+  if ([page.html, page.readme].some(value => typeof value === 'string' && byteLength(value) > ARTICLE_LIMIT)) {
+    throw Error(message('articleTooLarge'));
+  }
+  if ((typeof page.metadata === 'string' && byteLength(page.metadata) > 384_000) ||
+      (typeof page.text === 'string' && byteLength(page.text) > 24_000)) {
+    throw Error(message('tooLarge'));
+  }
+}
 
 // X can lose or withhold its temporary activeTab grant. Request only its
 // current HTTPS origin, from the user's explicit capture gesture, so updates
@@ -116,7 +133,6 @@ async function capture(tab) {
     page = capture?.result;
     if (!page || page.url !== url.href) throw Error(message('urlChanged'));
     if (page.error) throw Error(page.error);
-    if (new TextEncoder().encode(page.readme || page.html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
   }
   if (!project || page.ordinary) {
     const readPage = async () => (await executeCaptureScript(url.href, { target: { tabId: tab.id }, files: ['capture-page.js'] }))[0]?.result;
@@ -144,30 +160,40 @@ async function capture(tab) {
 const capturePorts = new Set();
 function sendCapture(payload) {
   return new Promise((resolve, reject) => {
-    const port = api.runtime.connectNative('tech.sxyicheng.pagehub');
-    capturePorts.add(port);
-    port.onMessage.addListener(resolve);
-    port.onDisconnect.addListener(() => {
-      capturePorts.delete(port);
-      reject(api.runtime.lastError || port.error);
-    });
-    try { port.postMessage(payload); }
-    catch (error) {
-      capturePorts.delete(port);
-      port.disconnect();
+    let port;
+    try {
+      port = api.runtime.connectNative(NATIVE_HOST);
+      capturePorts.add(port);
+      port.onMessage.addListener(resolve);
+      port.onDisconnect.addListener(() => {
+        capturePorts.delete(port);
+        reject(api.runtime.lastError || port.error);
+      });
+      port.postMessage(payload);
+    } catch (error) {
+      if (port) {
+        capturePorts.delete(port);
+        try { port.disconnect(); } catch { /* It may already be closed. */ }
+      }
       reject(error);
     }
   });
 }
 
-async function savePage(url, page) {
-  const payload = { url, page };
-  if (new TextEncoder().encode(JSON.stringify(payload)).length > 32 * 1024 * 1024) throw Error(message('tooLarge'));
+async function nativeReceipt(payload, send) {
   let result;
-  try { result = await sendCapture(payload); }
+  try { result = await send(payload); }
   catch { throw Error(message('unavailable')); }
-  if (!result?.ok) throw Error(result?.error || message('failed'));
-  const data = result.data;
+  if (result?.ok !== true) throw Error(result?.error || message('failed'));
+  return result.data;
+}
+
+async function savePage(url, page) {
+  validatePageSize(page);
+  const payload = { url, page };
+  if (byteLength(JSON.stringify(payload)) > MESSAGE_LIMIT) throw Error(message('tooLarge'));
+  const data = await nativeReceipt(payload, sendCapture);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error(message('failed'));
   return data.status === 'exists' ? message('exists') : data.warning || message('saved');
 }
 async function captureInspiration(info, tab) {
@@ -175,34 +201,47 @@ async function captureInspiration(info, tab) {
   if (!/^https?:\/\//i.test(url)) throw Error(message('unsupported'));
   const selection = (info.selectionText || '').trim();
   if (!selection || Array.from(selection).length > 10000) throw Error(message('inspirationEmpty'));
-  let result;
-  try {
-    result = await api.runtime.sendNativeMessage('tech.sxyicheng.pagehub', {
-      kind: 'inspiration', url, title: tab?.title || '', selection,
-    });
-  } catch { throw Error(message('unavailable')); }
-  if (!result?.ok) throw Error(result?.error || message('failed'));
+  await nativeReceipt({ kind: 'inspiration', url, title: tab?.title || '', selection },
+    payload => api.runtime.sendNativeMessage(NATIVE_HOST, payload));
   return message('inspirationSaved');
 }
 
 function badge(tab, text, title, color) {
   const tabId = tab?.id;
   if (tabId === undefined) return;
-  api.action.setBadgeText({ tabId, text });
-  api.action.setBadgeBackgroundColor({ tabId, color });
-  api.action.setTitle({ tabId, title });
+  // A tab can close while a durable capture is processing. Toolbar failures
+  // must not cancel capture or become unhandled Promise rejections.
+  for (const [method, details] of [
+    ['setBadgeText', { tabId, text }],
+    ['setBadgeBackgroundColor', { tabId, color }],
+    ['setTitle', { tabId, title }],
+  ]) {
+    try { Promise.resolve(api.action[method](details)).catch(() => {}); }
+    catch { /* The tab or toolbar is no longer available. */ }
+  }
 }
 
+// Prevent an older, slower page capture from overwriting the latest status
+// when the same tab starts another capture or inspiration.
+const latestCapture = new Map();
 async function captureAndReport(tab, operation = capture) {
-  badge(tab, '…', message('capturing'), '#666666');
+  const tabId = tab?.id;
+  const token = Symbol();
+  if (tabId !== undefined) latestCapture.set(tabId, token);
+  const report = (text, title, color) => {
+    if (latestCapture.get(tabId) === token) badge(tab, text, title, color);
+  };
+  report('…', message('capturing'), '#666666');
   try {
     const title = await operation(tab);
-    badge(tab, '✓', title, '#23834b');
+    report('✓', title, '#23834b');
     return { ok: true, title };
   } catch (error) {
-    const title = error.message || message('failed');
-    badge(tab, '!', title, '#b42318');
+    const title = errorTitle(error);
+    report('!', title, '#b42318');
     return { ok: false, title };
+  } finally {
+    if (latestCapture.get(tabId) === token) latestCapture.delete(tabId);
   }
 }
 
@@ -214,7 +253,7 @@ async function startPicker(tab, frameId) {
       target: { tabId: tab.id }, files: ['capture-element.js', 'pick-element.js'],
     });
   } catch (error) {
-    badge(tab, '!', error.message || message('failed'), '#b42318');
+    badge(tab, '!', errorTitle(error), '#b42318');
   }
 }
 
@@ -226,7 +265,6 @@ api.runtime.onMessage.addListener((request, sender, respond) => {
     const { url, title, html } = request;
     if (!/^https?:\/\//i.test(url) || url !== tab.url || url !== sender.url) throw Error(message('urlChanged'));
     if (!html || !title) throw Error(message('pickerEmpty'));
-    if (new TextEncoder().encode(html).length > 2 * 1024 * 1024) throw Error(message('articleTooLarge'));
     return savePage(url, { url, title, html, text: '', metadata: '', selectedElement: true });
   }).then(respond);
   return true;

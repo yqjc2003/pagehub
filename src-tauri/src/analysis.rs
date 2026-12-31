@@ -1434,52 +1434,9 @@ pub async fn analyze_source(
             source_incomplete: true,
         });
     }
-    let ai_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(45))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "无法创建 AI 网络连接".to_string())?;
-    let mut context = crate::ai_context::effective_context(api_url, model, key).await;
-    let mut prepared = match prepare_ai_request(model, &title, &body, available_tags, system_prompt, content_type == ContentKind::Article, context) {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            if content_type.is_link_only() { body.clear(); }
-            return Ok(Analysis { deleted: false, title, summary: page_intro, tags: vec![], body, content_type, warning: Some(format!("{}{error}；已保留提取的内容，可手工填写摘要和标签。", warning.unwrap_or_default())), images, source_incomplete: incomplete });
-        }
-    };
-    let mut first = call_ai(&ai_client, api_url, key, &prepared.0, app).await;
-    for _ in 0..2 {
-        if !matches!(&first, Err(message) if message == "AI 输入超过模型上下文长度") { break; }
-        context /= 2;
-        if context < 512 { break; }
-        match prepare_ai_request(model, &title, &body, available_tags, system_prompt, content_type == ContentKind::Article, context) {
-            Ok(smaller) => prepared = smaller,
-            Err(_) => break,
-        }
-        first = call_ai(&ai_client, api_url, key, &prepared.0, app).await;
-    }
-    let mut retry_request = prepared.0.clone();
-    if crate::is_local_ai_url(api_url) && matches!(&first, Err(message) if message == "AI 输出额度耗尽") {
-        // Keep the initial trace visible; retry a local compatible service with thinking disabled.
-        retry_request["reasoning_effort"] = json!("none");
-        first = call_ai(&ai_client, api_url, key, &retry_request, app).await;
-    }
-    let mut format_markdown = prepared.1;
-    let first = if format_markdown
-        && matches!(&first, Err(message) if message == "AI 返回的摘要或标签格式无效")
-    {
-        let mut retry = retry_request;
-        retry["messages"][0]["content"] = json!(format!("{system_prompt}\n只返回 JSON：{{\"summary\":\"...\",\"tags\":[],\"markdown\":null}}。"));
-        let mut input: serde_json::Value = serde_json::from_str(retry["messages"][1]["content"].as_str().unwrap_or("{}")).unwrap_or_default();
-        input["format_markdown"] = json!(false);
-        retry["messages"][1]["content"] = json!(input.to_string());
-        format_markdown = false;
-        call_ai(&ai_client, api_url, key, &retry, app).await
-    } else {
-        first
-    };
+    let response = request_analysis(&title, &body, api_url, model, key, available_tags, system_prompt, content_type == ContentKind::Article, app).await;
     if content_type.is_link_only() { body.clear(); }
-    let result = match first {
+    let (result, format_markdown) = match response {
         Ok(result) => result,
         Err(error) => {
             if content_type.is_link_only() { body.clear(); }
@@ -1535,6 +1492,71 @@ pub async fn analyze_source(
         images,
         source_incomplete: incomplete,
     })
+}
+
+async fn request_analysis(
+    title: &str, body: &str, api_url: &str, model: &str, key: &str,
+    available_tags: &[String], system_prompt: &str, is_article: bool,
+    app: Option<&tauri::AppHandle>,
+) -> Result<(ModelResult, bool), String> {
+    let ai_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "无法创建 AI 网络连接".to_string())?;
+    let mut context = crate::ai_context::effective_context(api_url, model, key).await;
+    let mut prepared = prepare_ai_request(model, title, body, available_tags, system_prompt, is_article, context)?;
+    let mut first = call_ai(&ai_client, api_url, key, &prepared.0, app).await;
+    for _ in 0..2 {
+        if !matches!(&first, Err(message) if message == "AI 输入超过模型上下文长度") { break; }
+        context /= 2;
+        if context < 512 { break; }
+        match prepare_ai_request(model, title, body, available_tags, system_prompt, is_article, context) {
+            Ok(smaller) => prepared = smaller,
+            Err(_) => break,
+        }
+        first = call_ai(&ai_client, api_url, key, &prepared.0, app).await;
+    }
+    let mut retry_request = prepared.0.clone();
+    if crate::is_local_ai_url(api_url) && matches!(&first, Err(message) if message == "AI 输出额度耗尽") {
+        // Keep the initial trace visible; retry a local compatible service with thinking disabled.
+        retry_request["reasoning_effort"] = json!("none");
+        first = call_ai(&ai_client, api_url, key, &retry_request, app).await;
+    }
+    let mut format_markdown = prepared.1;
+    let first = if format_markdown
+        && matches!(&first, Err(message) if message == "AI 返回的摘要或标签格式无效")
+    {
+        let mut retry = retry_request;
+        retry["messages"][0]["content"] = json!(format!("{system_prompt}\n只返回 JSON：{{\"summary\":\"...\",\"tags\":[],\"markdown\":null}}。"));
+        let mut input: serde_json::Value = serde_json::from_str(retry["messages"][1]["content"].as_str().unwrap_or("{}")).unwrap_or_default();
+        input["format_markdown"] = json!(false);
+        retry["messages"][1]["content"] = json!(input.to_string());
+        format_markdown = false;
+        call_ai(&ai_client, api_url, key, &retry, app).await
+    } else {
+        first
+    };
+    first.map(|result| (result, format_markdown))
+}
+
+#[tauri::command]
+pub async fn analyze_article_draft(app: tauri::AppHandle, title: String, body: String) -> Result<serde_json::Value, String> {
+    if body.len() > 2 * 1024 * 1024 { return Err("正文过长，不能超过 2 MiB".into()); }
+    if body.trim().is_empty() { return Err("请先填写正文".into()); }
+    let settings = crate::get_ai_settings(app.clone())?;
+    if !crate::ai_is_configured(&settings) { return Err("请先在设置中配置 AI 服务和模型。".into()); }
+    let key = if settings.has_key { crate::read_key(&app)? } else { String::new() };
+    let tags = crate::list_desktop_tags_in_db(&crate::database(&app)?)?;
+    let (result, _) = request_analysis(
+        &title, &body, &settings.api_url, &settings.model, &key, &tags,
+        &settings.system_prompt, false, Some(&app),
+    ).await?;
+    let summary = result.summary.trim();
+    if summary.is_empty() || summary.encode_utf16().count() > 2000 {
+        return Err("AI 返回的摘要为空或超过 2000 字，请重试。".into());
+    }
+    Ok(json!({ "summary": summary, "tags": select_existing_tags(&result.tags, &tags) }))
 }
 
 #[cfg(test)]
