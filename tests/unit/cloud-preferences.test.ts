@@ -15,7 +15,7 @@ it('阅读与滚动不改变云端快照，本机恢复前的安全副本保留�
     for (const progress of ['0', '500']) {
       data.set(key, progress);
       expect(snapshotPreferences(storage)).toEqual(before);
-      expect(snapshotPreferences(storage, { includePositions: true })[key]).toBe(progress);
+      expect(snapshotPreferences(storage, { includePositions: true })).toMatchObject({ [key]: progress });
     }
   }
 });
