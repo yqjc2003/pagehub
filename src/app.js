@@ -1,5 +1,6 @@
 import { bookmarkType, initContentEditor, isLinkOnlyType } from './content-editor.mjs';
 import { parseBookmarks } from './bookmarks.mjs';
+import { snapshotPreferences } from './cloud-preferences.mjs';
 import { captureReadingPosition, readingScrollTop } from './reader-position.mjs';
 import { selectionAnchor, imageAnchor, findAnnotation, annotationsAtPoint } from './annotation-anchor.mjs';
 import { measureReadingText, estimateReadingProgress } from './reading-estimate.mjs';
@@ -283,7 +284,7 @@ async function runReplicas(target) {
   syncResult.textContent = '正在备份到从库…';
   cloudEl('cloud-progress-text').textContent = '';
   try {
-    const report = await invoke('cloud_replicas', { localStorage: snapshotLocalStorage(), primaryId: primary.id, target });
+    const report = await invoke('cloud_replicas', { localStorage: snapshotPreferences(localStorage), primaryId: primary.id, target });
     updateReplicaStatus(report);
     replicaScheduler.schedule(report.next_replica_ms);
     replicaIssue = report.messages.some(s => s.includes('备份失败'));
@@ -432,9 +433,9 @@ async function runCloudSync(automatic = false, choice = null, startup = false, r
   syncResult.textContent = startup ? '正在检查主库版本…' : '正在同步主库和从库…';
   cloudEl('cloud-progress-text').textContent = '';
   try {
-    const localStorage = snapshotLocalStorage();
-    if (choice) await invoke('baidu_recover_incomplete_snapshot',{localStorage,choice});
-    const report = await invoke('cloud_sync',{localStorage,automatic,startup,resolution});
+    const preferences = snapshotPreferences(localStorage);
+    if (choice) await invoke('baidu_recover_incomplete_snapshot',{localStorage: preferences,choice});
+    const report = await invoke('cloud_sync',{localStorage: preferences,automatic,startup,resolution});
     const primary = locations[0];
     if (report.conflict) {
       replicaScheduler.schedule(null);
@@ -665,14 +666,6 @@ document.querySelector('#export-extension').addEventListener('click', async () =
   } catch (error) { extensionStatus.textContent = `导出失败：${error}`; }
   if (extensionStatus.textContent) extensionStatus.scrollIntoView({ block: 'nearest' });
 });
-function snapshotLocalStorage() {
-  const snapshot = {};
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key !== 'ai-diagnostics-enabled' && !key.startsWith('sync-success-')) snapshot[key] = localStorage.getItem(key);
-  }
-  return snapshot;
-}
 const settingsForm = document.querySelector('#ai-form');
 const items = document.querySelector('#items');
 const libraryScroll = document.querySelector('#library-scroll');
@@ -721,7 +714,7 @@ document.querySelector('#restore-backup').addEventListener('click', async () => 
   status.hidden = true;
   document.querySelector('#backup-result').hidden = true;
   try {
-    const result = await invoke('restore_backup', { localStorage: snapshotLocalStorage() });
+    const result = await invoke('restore_backup', { localStorage: snapshotPreferences(localStorage, { includePositions: true }) });
     if (!result) return;
     let message = '备份已还原。';
     try {
@@ -2123,7 +2116,7 @@ async function openReader(item, annotation = null) {
   try {
     const result = await invoke('get_reader_item', { id: item.id });
     if (version !== readerVersion) return;
-    await showReaderContent(result, item, version, annotation, true);
+    await showReaderContent(result, item, version, annotation);
   } catch (error) {
     if (version === readerVersion) setReaderStatus(error);
   }
@@ -2252,7 +2245,8 @@ async function retrieveReaderContent(force) {
       const version = ++readerVersion;
       currentItem.title = result.title;
       readerTitle.textContent = result.title;
-      try { await showReaderContent(result, currentItem, version); }
+      // Only an explicit refresh may add missing image references to the synced library.
+      try { await showReaderContent(result, currentItem, version, null, true); }
       catch (error) { if (version === readerVersion) setReaderStatus(error); }
     } else {
       editReaderButton.disabled = !currentReaderData || linkOnly;
