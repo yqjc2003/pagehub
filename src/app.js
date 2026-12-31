@@ -1917,8 +1917,6 @@ readerBackToTop.addEventListener('click', () => {
 });
 reader.addEventListener('scroll', () => {
   readerBackToTop.hidden = reader.scrollTop <= 300;
-  const extent = reader.scrollHeight - reader.clientHeight;
-  document.querySelector('#reader-progress-fill').style.width = `${extent > 0 ? Math.min(100, reader.scrollTop / extent * 100) : 0}%`;
   scheduleReadingEstimate();
   if (!restoringPosition && !readerEditing && (readerReady || currentReaderData?.content_type === 'video')) repairGate?.scroll();
   if (!readerReady || restoringPosition) return;

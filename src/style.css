@@ -445,9 +445,7 @@ html[data-theme="kindle"] { --page-background: #e4e4e1; }
 
 /* 阅读区：窗口按钮与工具栏共享同一行。 */
 #reader { position: relative; }
-.reader-progress { position: sticky; top: 0; z-index: 4; height: 2px; background: var(--rule-2); }
-.reader-progress span { display: block; width: 0; height: 100%; background: var(--lime); }
-.reader-actions { top: 2px; min-height: 50px; height: 50px; padding: 0 0 0 22px; border-bottom: 1px solid var(--rule-2); background: var(--page-background); }
+.reader-actions { top: 0; min-height: 50px; height: 50px; padding: 0 0 0 22px; border-bottom: 1px solid var(--rule-2); background: var(--page-background); }
 .reader-action-group { gap: 4px; flex-wrap: nowrap; padding: 0; }
 .reader-icon-button, .reader-operations > summary { width: 30px; height: 30px; padding: 6px; }
 .reader-icon-button svg, .reader-operations > summary svg { width: 16px; height: 16px; }
