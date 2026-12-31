@@ -3,6 +3,8 @@ name: Release Windows desktop
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'website/**'
     tags: ['v*']
   workflow_dispatch:
 
