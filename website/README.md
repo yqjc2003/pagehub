@@ -8,6 +8,7 @@
 
 在 `develop` 中同步更新 `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock` 和 `package.json` 的版本号，合入 `main` 即可。GitHub Actions 需要仓库内容写入权限和创建标签的权限。
 
-- 每次推送到 `main` 或手动运行 Windows 工作流都会单独发布。新版本首次在分支顶端发布时自动创建如 `v1.1.0` 的标签。
+- 合入 `main` 的改动全部位于 `website/` 时，Vercel 照常部署网站，GitHub Actions 跳过桌面端发布。无需在提交信息中添加 `[skip actions]`。
+- 推送到 `main` 时只要包含 `website/` 之外的文件，就会触发桌面端发布。推送 `v*` 标签和手动运行 Windows 工作流不受路径过滤影响。新版本首次在分支顶端发布时自动创建如 `v1.1.0` 的标签。
 - 已有版本标签时，使用如 `desktop-v1.1.0-build.20.2` 的独立标签，表示第 20 次工作流运行的第 2 次尝试。重跑旧提交也会独立留档，只有发布时仍位于 `main` 顶端的构建才会标记为 Latest。
 - 手动推送的 `v主版本.次版本.修订版本` 标签必须指向 `main` 上的提交且与 Tauri 版本一致。手动标签、浏览器扩展和 Skill 的发布均不会接管 Latest。
