@@ -863,6 +863,7 @@ button.item-tag:not([aria-pressed="true"]):hover { background: var(--catalog-sea
 .editor .stack { gap: 14px; }
 .editor .segmented button:hover { color: var(--ink); }
 .editor .fields { gap: 8px; }
+.editor #analyze-article { min-height: 28px; padding: 3px 10px; font-size: 12px; }
 .editor #analyze { min-height: 36px; }
 .editor .hint { margin-top: 5px; }
 .editor .settings-foot p {
@@ -883,8 +884,6 @@ button.item-tag:not([aria-pressed="true"]):hover { background: var(--catalog-sea
 #article-body { height: clamp(126px, 18vh, 240px); }
 #clip-text { height: clamp(165px, 28vh, 280px); }
 .editor :is(textarea,input,select):focus-visible { outline: 1px solid var(--ink-3); outline-offset: 0; }
-#collection-note-field summary { width: fit-content; cursor: pointer; color: var(--ink-2); font-size: 12.5px; }
-#collection-note-field[open] textarea { margin-top: 6px; }
 #annotation-source { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .annotation-quote { max-height: min(16vh, 108px); overflow-y: auto; margin: 9px 0 0; padding: 5px 12px; border-left-color: var(--lime); background: var(--band); color: var(--ink-2); }
 .tag-choices { display: flex; flex-wrap: wrap; gap: 6px; max-height: 84px; margin-top: 9px; overflow: auto; scrollbar-width: thin; }

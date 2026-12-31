@@ -231,22 +231,24 @@
         <p id="content-type-hint" class="hint" role="status"></p>
       </div>
       <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
-      <details id="collection-note-field">
-        <summary>收录时添加笔记</summary>
-        <textarea name="collectionNote" aria-label="笔记内容" maxlength="10000" rows="3" placeholder="写下想法，保存后也会出现在「灵感」中"></textarea>
-      </details>
     </form>
     <form id="article-form" class="stack" data-mode="article" hidden>
       <label>标题<input name="title" maxlength="500" placeholder="文章标题" required></label>
       <div class="editor-field">
         <div class="format-field">
           <label for="article-body">正文</label>
-          <select name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
+          <select hidden disabled name="format" aria-label="正文格式"><option value="md">Markdown</option><option value="html">HTML</option></select>
         </div>
         <textarea id="article-body" name="body" rows="7" placeholder="在这里写作或粘贴正文"></textarea>
         <p class="hint">保存时会下载新增图片，请使用完整的 HTTP 或 HTTPS 图片地址。</p>
       </div>
-      <label>摘要<textarea name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea></label>
+      <div class="editor-field">
+        <div class="format-field">
+          <label for="article-summary">摘要</label>
+          <button type="button" class="backup-secondary" id="analyze-article" title="使用已配置的 AI 根据正文生成摘要并匹配已有标签">AI 识别</button>
+        </div>
+        <textarea id="article-summary" name="summary" maxlength="2000" rows="2" placeholder="选填"></textarea>
+      </div>
     </form>
     <form id="clip-form" class="stack" data-mode="clip" hidden>
       <label>灵感内容<textarea name="body" id="clip-text" rows="7" placeholder="写下想法或粘贴文字片段…" required></textarea></label>

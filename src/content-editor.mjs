@@ -1,5 +1,5 @@
 import { readInspiration, writeInspiration } from './inspiration.mjs';
-import { decodeBodySource, encodeBodySource, htmlPrefix } from './html-source.mjs';
+import { decodeBodySource, detectBodyFormat, encodeBodySource, htmlPrefix } from './html-source.mjs';
 import { toggleTag } from './library-filter.mjs';
 
 const linkHint = '按 Enter 解析网页，也可以手动填写标题后保存链接。';
@@ -50,7 +50,6 @@ export async function saveEditorContent(invoke, mode, values, context, result) {
         source_note: result?.warning || '', images: result?.images || [],
         source_incomplete: !!result?.source_incomplete, content_type: result?.content_type || null,
       },
-      note: values.collectionNote,
     });
   }
   let content = { title: values.title, summary: values.summary, body: null };
@@ -59,7 +58,7 @@ export async function saveEditorContent(invoke, mode, values, context, result) {
     if (clip?.source) content.title = data.title;
     if (clip && values.body === clip.text) content = { title: data.title, summary: data.summary, body: null };
   } else if (mode === 'article') {
-    content.body = encodeBodySource(values.body, values.format, marker);
+    content.body = encodeBodySource(values.body, values.format ?? detectBodyFormat(values.body), marker);
   } else if (mode === 'link' && values.contentType && values.contentType !== bookmarkType(item.content_type)) {
     content.content_type = values.contentType;
   }
@@ -84,7 +83,55 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   const source = dialog.querySelector('#clip-attribution');
   const sourceLink = source.querySelector('a');
   const quote = dialog.querySelector('#annotation-quote');
-  const collectionNote = dialog.querySelector('#collection-note-field');
+  const articleAI = dialog.querySelector('#analyze-article');
+  const article = forms.article.elements;
+  let draftRequest;
+  function resetDraftRequest() {
+    draftRequest = null;
+    articleAI.disabled = false;
+    articleAI.textContent = 'AI 识别';
+  }
+  articleAI.addEventListener('click', async () => {
+    if (saving || draftRequest) return;
+    message.classList.remove('error');
+    if (!article.body.value.trim()) {
+      message.textContent = '请先填写正文。';
+      article.body.focus();
+      return;
+    }
+    const request = draftRequest = { snapshot: snapshot(forms.article) };
+    articleAI.disabled = save.disabled = true;
+    articleAI.textContent = '识别中…';
+    message.textContent = '';
+    try {
+      const source = article.body.value;
+      const result = await invoke('analyze_article_draft', {
+        title: article.title.value.trim(),
+        body: encodeBodySource(source, detectBodyFormat(source)),
+      });
+      if (draftRequest !== request) return;
+      if (request.snapshot !== snapshot(forms.article)) {
+        message.textContent = '草稿已修改，请重新识别。';
+        return;
+      }
+      article.summary.value = result.summary;
+      const selected = parsedTags(article.tags.value);
+      for (const tag of result.tags) {
+        if (!selected.some(value => value.toLowerCase() === tag.toLowerCase())) selected.push(tag);
+      }
+      article.tags.value = selected.join(', ');
+      renderTags(forms.article);
+    } catch (error) {
+      if (draftRequest !== request) return;
+      message.textContent = String(error);
+      message.classList.add('error');
+    } finally {
+      if (draftRequest === request) {
+        resetDraftRequest();
+        save.disabled = false;
+      }
+    }
+  });
   const initial = new Map();
   let tags = [];
   let active;
@@ -117,7 +164,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
 
   for (const form of Object.values(forms)) {
     const field = document.querySelector('#editor-tags').content.cloneNode(true);
-    form.insertBefore(field, form === forms.link ? collectionNote : null);
+    form.append(field);
     const input = form.elements.tags;
     input.addEventListener('input', () => renderTags(form));
     form.querySelector('.tag-choices').addEventListener('click', event => {
@@ -130,6 +177,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   }
 
   function showMode(mode) {
+    if (mode !== 'article') resetDraftRequest();
     active = forms[mode];
     for (const form of Object.values(forms)) form.hidden = form !== active;
     for (const button of modes.children) {
@@ -140,7 +188,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
     heading.textContent = editing ? '编辑' + names[mode] : mode === 'note' ? '新增笔记' : '新增内容';
     save.textContent = editing ? '保存修改' : '保存' + names[mode];
     save.setAttribute('form', active.id);
-    save.disabled = mode === 'link' && analysis.loading;
+    save.disabled = mode === 'link' ? analysis.loading : !!draftRequest;
     message.textContent = mode === 'link' ? analysis.status : '';
     message.classList.toggle('error', mode === 'link' && !!analysis.error);
     renderTags(active);
@@ -171,8 +219,9 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
       form.querySelector('.tag-choices').scrollTop = 0;
     }
     modes.hidden = !!item;
-    collectionNote.open = false;
-    link.url.disabled = collectionNote.hidden = dialog.querySelector('#link-fields').hidden = !!item;
+    article.format.hidden = article.format.disabled = !item;
+    articleAI.hidden = !!item;
+    link.url.disabled = dialog.querySelector('#link-fields').hidden = !!item;
     typeField.hidden = link.contentType.disabled = mode !== 'link' || !item;
     if (!typeField.hidden) {
       link.contentType.value = bookmarkType(item.content_type);
@@ -224,6 +273,7 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
   }
   function close() {
     clearTimeout(classificationTimer);
+    resetDraftRequest();
     analysis = null;
     context = null;
     dialog.close();
@@ -248,9 +298,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
       event.preventDefault();
       analyzeUrl();
     }
-  });
-  collectionNote.addEventListener('toggle', () => {
-    if (collectionNote.open) link.collectionNote.focus();
   });
   sourceLink.addEventListener('click', async event => {
     event.preventDefault();
@@ -367,7 +414,6 @@ export function initContentEditor({ invoke, getItems, onSaved }) {
       active.reset();
       if (active === forms.link) {
         resetAnalysis();
-        collectionNote.open = false;
       }
       initial.set(active, snapshot(active));
       showMode(remaining.dataset.mode);

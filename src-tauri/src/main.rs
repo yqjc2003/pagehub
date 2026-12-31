@@ -2207,6 +2207,7 @@ fn main() {
             list_ai_models,
             save_ai_settings,
             analyze_url,
+            analysis::analyze_article_draft,
             classify_url,
             get_reader_item,
             update_reader_body,
