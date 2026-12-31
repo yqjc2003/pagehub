@@ -195,7 +195,7 @@ nav a:hover, .subtle-link:hover { color: var(--ink); text-decoration: underline;
 .connection-card .subtle-link { margin-top: auto; }
 
 .privacy-section { display: grid; grid-template-columns: 1fr 1fr; align-items: center; gap: clamp(30px,6vw,96px); }
-.privacy-image { min-height: clamp(230px,26vw,380px); border-radius: var(--radius); background-image: url("window-reading.jpg"); background-position: center; background-size: cover; }
+.privacy-image { min-height: clamp(230px,26vw,380px); border-radius: var(--radius); background-image: url("assets/window-reading.jpg"); background-position: center; background-size: cover; }
 .privacy-copy > p:not(.eyebrow) { margin-top: 16px; }
 .privacy-copy .subtle-link { margin-top: 20px; }
 .closing { display: flex; align-items: center; justify-content: space-between; gap: 32px; padding: clamp(26px,4vw,48px); background: #233e3b; color: #f5f7ec; border-radius: var(--radius); }

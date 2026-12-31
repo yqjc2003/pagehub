@@ -11,7 +11,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "desktop:dev": "tauri dev",
-    "desktop:build": "tauri build",
+    "desktop:build": "tauri build && node scripts/collect-desktop.mjs",
     "skill:install": "powershell -ExecutionPolicy Bypass -File scripts/install-skill.ps1"
   },
   "devDependencies": {

@@ -61,7 +61,23 @@ pnpm test
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-Windows 安装程序生成在 `src-tauri/target/release/bundle/nsis/`。首次构建可能下载 NSIS 打包工具。安装程序使用系统 WebView2 Runtime；如果电脑尚未安装，可能需要联网安装该运行时。
+### 打包产物与静态资源
+
+本地发布包统一放在 `dist/`，不提交到 Git。桌面版和扩展分别读取自己的版本号。
+
+| 生成方式 | 默认输出 |
+| --- | --- |
+| `pnpm desktop:build`（Windows x64） | `dist/desktop/<版本>/PageHub_<版本>_x64-setup.exe` |
+| `pwsh -File scripts/pack-extension.ps1`（Chrome / Edge） | `dist/extensions/<版本>/pagehub-extension-store.zip` |
+| 同一脚本加 `-Firefox` | `dist/extensions/<版本>/pagehub-firefox-store.zip` |
+| 同一脚本加 `-KeepKey`（保留扩展 ID） | `dist/extensions/<版本>/pagehub-extension.zip` |
+| Skill 发布工作流 | `dist/skills/pagehub.zip` |
+
+扩展脚本可用 `-OutFile` 指定其他位置。旧包和历史检查文件可放入 `dist/archive/`。
+
+桌面前端、浏览器扩展和官网的图片分别放在 `src/assets/`、`extension/assets/`、`website/assets/`。Tauri 原生应用图标放在 `src-tauri/icons/`。新增扩展资源时同步更新 `scripts/pack-extension.ps1` 和 `src-tauri/build.rs` 的文件清单。
+
+Windows 安装程序原件生成在 `src-tauri/target/release/bundle/nsis/`。首次构建可能下载 NSIS 打包工具。安装程序使用系统 WebView2 Runtime；如果电脑尚未安装，可能需要联网安装该运行时。
 
 ## 全文搜索
 

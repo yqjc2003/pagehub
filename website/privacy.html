@@ -16,13 +16,13 @@
     const language = requested || preferences.find(tag => /^(en|zh)(-|$)/i.test(tag));
     if (/^zh(-|$)/i.test(language)) location.replace('privacy.zh-CN.html' + location.hash);
   </script>
-  <link rel="icon" href="icon.png">
+  <link rel="icon" href="assets/icon.png">
   <link rel="stylesheet" href="style.css">
   <link rel="stylesheet" href="privacy.css">
 </head>
 <body id="top">
   <header class="mast wrap">
-    <a class="brand" href="index.html" aria-label="PageHub home"><img src="icon.png" width="36" height="36" alt="">PageHub</a>
+    <a class="brand" href="index.html" aria-label="PageHub home"><img src="assets/icon.png" width="36" height="36" alt="">PageHub</a>
     <nav class="languages" aria-label="Language">
       <span aria-current="page">English</span>
       <a href="privacy.zh-CN.html" hreflang="zh-Hans">Chinese</a>

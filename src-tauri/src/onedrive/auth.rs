@@ -244,7 +244,7 @@ impl CallbackStatus {
                 .replace("{{status}}", status)
                 .replace("{{heading}}", heading)
                 .replace("{{message}}", message)
-                .replace("{{logo}}", include_str!("../../../src/pagehub.svg")),
+                .replace("{{logo}}", include_str!("../../../src/assets/pagehub.svg")),
         )
     }
 }

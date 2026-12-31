@@ -12,9 +12,9 @@ fn main() {
         "capture-element.js",
         "pick-element.js",
         "prepare-page.js",
-        "icon16.png",
-        "icon48.png",
-        "icon128.png",
+        "assets/icon16.png",
+        "assets/icon48.png",
+        "assets/icon128.png",
     ];
     let (mut archive, mut central) = (Vec::new(), Vec::new());
     for name in files {

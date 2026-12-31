@@ -356,7 +356,7 @@ body.reader-editing .reader-editor-actions { bottom: 0; }
 #toggle-notes { white-space: nowrap; }
 
 
-.video-cover { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 9; margin: 14px 0 24px; padding: 0; border: 0; border-radius: 14px; overflow: hidden; background: #e7ebe5 url("./video-placeholder.svg") center / cover; }
+.video-cover { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16 / 9; margin: 14px 0 24px; padding: 0; border: 0; border-radius: 14px; overflow: hidden; background: #e7ebe5 url("./assets/video-placeholder.svg") center / cover; }
 .video-cover img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .video-cover svg { position: relative; width: clamp(42px, 11%, 64px); fill: #fffdf5ec; stroke: #ffffffa6; filter: drop-shadow(0 3px 10px #152d3040); }
 .video-cover path { fill: #254744; stroke: none; }

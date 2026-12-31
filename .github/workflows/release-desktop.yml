@@ -54,9 +54,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $installers = @(Get-ChildItem 'src-tauri/target/release/bundle/nsis/*.exe')
+          $installers = @(Get-ChildItem 'dist/desktop/*/*.exe')
           if ($installers.Count -ne 1) { throw "Expected one NSIS installer, found $($installers.Count)" }
-          $asset = 'PageHub-Windows-Setup.exe'
+          $asset = 'dist/desktop/PageHub-Windows-Setup.exe'
           Copy-Item $installers[0].FullName $asset
           $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
           if ($env:GITHUB_REF_TYPE -eq 'tag') {

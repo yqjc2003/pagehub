@@ -22,7 +22,8 @@ jobs:
           Copy-Item 'skills/pagehub' (Join-Path $dist 'pagehub') -Recurse -Force
           Copy-Item 'LICENSE' (Join-Path $dist 'pagehub/LICENSE') -Force
           Copy-Item 'scripts/install-pagehub.ps1' (Join-Path $dist 'install-pagehub.ps1') -Force
-          $archive = Join-Path $env:GITHUB_WORKSPACE 'pagehub.zip'
+          New-Item -ItemType Directory -Path 'dist/skills' -Force | Out-Null
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'dist/skills/pagehub.zip'
           Compress-Archive -Path (Join-Path $dist '*') -DestinationPath $archive -Force
 
       - name: Publish release asset
@@ -31,4 +32,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
-          gh release create $env:GITHUB_REF_NAME 'pagehub.zip' --title "PageHub Skill $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false
+          gh release create $env:GITHUB_REF_NAME 'dist/skills/pagehub.zip' --title "PageHub Skill $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false

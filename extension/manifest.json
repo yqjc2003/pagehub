@@ -14,7 +14,7 @@
     "https://mobile.twitter.com/*"
   ],
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnbwdBS3KaVW/x9pV2hOHAAyPiOVlDOcaUs76Wps5U4RTeiHPt2SQ9MxcnEUWMSCoJhzRsiTQ/M4qSM4xHRIdFZwbuOQLyFzhaDagQwaY4bN2++qnQibAoW19CZxPxr+n4OEohejDY/D4TsTw+HhHI0E9QwaM0qofl42KA4oUNJ0njTRDxfW/ZfFDnwkYqw4tCHwsv84n2I1rzB4cQZmFVf0Lifj+iuggJN3Aa8Xg4IGE1BD4/lqo886sohWqqSfqc4k/reqz+gIO1P6tdcLNDvQleDMMYYZUF9KlAeEjkW28bznagy0nJbofHudi/mCkM/89KsNS+HQioKbmV3pJ2wIDAQAB",
-  "icons": { "16": "icon16.png", "48": "icon48.png", "128": "icon128.png" },
+  "icons": { "16": "assets/icon16.png", "48": "assets/icon48.png", "128": "assets/icon128.png" },
   "background": { "service_worker": "background.js" },
-  "action": { "default_title": "__MSG_captureTitle__", "default_icon": { "16": "icon16.png", "48": "icon48.png" } }
+  "action": { "default_title": "__MSG_captureTitle__", "default_icon": { "16": "assets/icon16.png", "48": "assets/icon48.png" } }
 }

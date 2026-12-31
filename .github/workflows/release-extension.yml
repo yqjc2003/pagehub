@@ -16,7 +16,7 @@ jobs:
 
       - name: Package browser extension
         shell: pwsh
-        run: ./scripts/pack-extension.ps1 -OutFile pagehub-extension.zip -KeepKey
+        run: ./scripts/pack-extension.ps1 -KeepKey
 
       - name: Publish release asset
         shell: pwsh
@@ -24,4 +24,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $license = "[MIT + NO CLAUDE License (MITNC-1.0)]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/LICENSE)"
-          gh release create $env:GITHUB_REF_NAME 'pagehub-extension.zip' --title "PageHub Browser Extension $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false
+          $version = (Get-Content extension/manifest.json -Raw | ConvertFrom-Json).version
+          gh release create $env:GITHUB_REF_NAME "dist/extensions/$version/pagehub-extension.zip" --title "PageHub Browser Extension $env:GITHUB_REF_NAME" --notes $license --generate-notes --latest=false

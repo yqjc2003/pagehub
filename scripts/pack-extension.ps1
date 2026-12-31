@@ -9,7 +9,7 @@
   sit at the archive root (no wrapping folder), which is what the stores expect.
 
 .PARAMETER OutFile
-  Destination ZIP. Defaults to extension/pagehub-extension-store.zip.
+  Destination ZIP. Defaults to dist/extensions/<version>/ by package type.
 
 .PARAMETER KeepKey
   Keep the manifest "key" field. Do not use for a first store upload.
@@ -17,7 +17,7 @@
 .EXAMPLE
   pwsh -File scripts/pack-extension.ps1
   pwsh -File scripts/pack-extension.ps1 -Firefox
-  pwsh -File scripts/pack-extension.ps1 -OutFile dist/pagehub-cws.zip
+  pwsh -File scripts/pack-extension.ps1 -OutFile dist/extensions/custom/pagehub-cws.zip
 #>
 [CmdletBinding()]
 param(
@@ -42,9 +42,9 @@ $runtime = @(
   'capture-element.js',
   'pick-element.js',
   'prepare-page.js',
-  'icon16.png',
-  'icon48.png',
-  'icon128.png'
+  'assets/icon16.png',
+  'assets/icon48.png',
+  'assets/icon128.png'
 )
 $locales = Get-ChildItem (Join-Path $source '_locales/*/messages.json') -File |
   ForEach-Object { $_.FullName.Substring($source.Length + 1).Replace('\', '/') }
@@ -57,8 +57,8 @@ $manifestPath = Join-Path $source 'manifest.json'
 $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $manifest.version
 if (-not $OutFile) {
-  $filename = if ($Firefox) { "pagehub-firefox-$version.zip" } else { 'pagehub-extension-store.zip' }
-  $OutFile = Join-Path $source $filename
+  $filename = if ($Firefox) { 'pagehub-firefox-store.zip' } elseif ($KeepKey) { 'pagehub-extension.zip' } else { 'pagehub-extension-store.zip' }
+  $OutFile = Join-Path $root "dist/extensions/$version/$filename"
 } elseif (-not [System.IO.Path]::IsPathRooted($OutFile)) { $OutFile = Join-Path $root $OutFile }
 if ($Firefox) {
   $manifest.background = @{ scripts = @($manifest.background.service_worker) }
@@ -128,9 +128,9 @@ try {
 
   # Store icon must be exactly 128x128; the listing preview uses it verbatim.
   $iconCheck = @{
-    'icon16.png'  = 16
-    'icon48.png'  = 48
-    'icon128.png' = 128
+    'assets/icon16.png'  = 16
+    'assets/icon48.png'  = 48
+    'assets/icon128.png' = 128
   }
   Add-Type -AssemblyName System.Drawing
   foreach ($name in $iconCheck.Keys) {
