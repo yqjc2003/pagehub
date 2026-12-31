@@ -111,7 +111,15 @@ body.reader-fullscreen #reader { height: 100%; }
 #clear-visible-filters { flex: none; border: 0; border-radius: 5px; background: transparent; color: var(--secondary-text); font-size: 12px; padding: 4px 5px; }
 #clear-visible-filters:hover { background: var(--control-hover); color: var(--ink); }
 #items { padding: 7px 8px 18px; }
-.item { padding: 14px 13px 11px 15px; border: 1px solid transparent; border-bottom-color: var(--rule-2); border-radius: 9px; }
+.item { padding: 14px 13px 11px 15px; border: 1px solid transparent; border-radius: 9px; }
+.item:not(.selected, :hover) + .item:not(.selected, :hover)::after {
+  content: "";
+  position: absolute;
+  inset: -1px 13px auto 15px;
+  height: 1px;
+  background: var(--rule-2);
+  pointer-events: none;
+}
 .item:hover { background: var(--catalog-hover); border-color: var(--soft-border); }
 .item.selected, .item.selected:hover { background: var(--control-active); border-color: var(--soft-border); }
 .item.selected::before { top: 15px; left: 0; height: 20px; background: var(--focus-ring); }
