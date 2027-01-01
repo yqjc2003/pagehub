@@ -380,20 +380,23 @@ describe('X capture host permission', () => {
         innerText,
         querySelectorAll: (selector: string): unknown[] => selector === 'a[href]'
           ? [{ href, closest: () => article, querySelector: () => null }] : [],
-        cloneNode: () => ({ outerHTML: '<article>' + innerText + '</article>', querySelectorAll: () => [] }),
+        cloneNode: () => ({ tagName: 'DIV', outerHTML: '<div role="article">' + innerText + '</div>', querySelectorAll: () => [] }),
       };
       return article;
     };
     const posts = [post('/reply/status/123/analytics', 'reply'), post(statusUrl, 'mention')];
     const document = {
       readyState: 'complete', title: 'X', querySelector: () => null,
-      querySelectorAll: (selector: string) => selector === 'article[data-testid="tweet"]' ? posts : [],
+      querySelectorAll: (selector: string) => selector === 'article, [role="article"]' ? posts : [],
       body: { innerText: '' },
     };
     const snapshot = () => runInNewContext(read('extension/capture-page.js'), { document, location: new URL(statusUrl), URL });
     expect(snapshot().state).toBe('waiting');
     posts.push(post(new URL(statusUrl).pathname + '/analytics', 'target'));
-    expect(snapshot().text).toBe('target');
+    expect(snapshot()).toMatchObject({
+      text: 'target',
+      html: '<article data-testid="tweet"><div role="article">target</div></article>',
+    });
   });
 
   it('retries while X renders the target post', async () => {

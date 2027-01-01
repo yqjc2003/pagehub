@@ -7,9 +7,9 @@
     };
     const wechatArticle = document.querySelector('#js_content');
     const xStatus = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(location.hostname) && /^\/[^/]+\/status\/(\d+)(?:\/|$)/i.exec(location.pathname);
-    const xPost = xStatus && [...document.querySelectorAll('article[data-testid="tweet"]')].find(post =>
+    const xPost = xStatus && [...document.querySelectorAll('article, [role="article"]')].find(post =>
       [...post.querySelectorAll('a[href]')].some(link => {
-        if (link.closest('article') !== post) return false;
+        if (link.closest('article, [role="article"]') !== post) return false;
         try {
           const target = new URL(link.href, location.href);
           // X may render the view-count link before the timestamp permalink.
@@ -115,7 +115,11 @@
         if (!retained.has(attr.name)) el.removeAttribute(attr.name);
       }
     }
-    const html = clone.outerHTML;
+    // The native reader expects a tweet article even for role-based X markup.
+    if (xPost && clone.tagName === 'ARTICLE') clone.setAttribute('data-testid', 'tweet');
+    const html = xPost && clone.tagName !== 'ARTICLE'
+      ? '<article data-testid="tweet">' + clone.outerHTML + '</article>'
+      : clone.outerHTML;
     if (html.length > 2 * 1024 * 1024) return { error: chrome.i18n.getMessage('articleTooLarge') };
     // A fully loaded article with no pending media can use this first snapshot.
     // Keep the scroll pass for dynamic feeds, lazy content and uncertain roots.

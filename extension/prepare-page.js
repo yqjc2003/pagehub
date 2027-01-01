@@ -12,9 +12,9 @@
     const isXStatus = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(location.hostname) && /^\/[^/]+\/status\/\d+(?:\/|$)/i.test(location.pathname);
     if (isXStatus) {
       const statusId = /^\/[^/]+\/status\/(\d+)/i.exec(location.pathname)[1];
-      const post = [...document.querySelectorAll('article[data-testid="tweet"]')].find(article =>
+      const post = [...document.querySelectorAll('article, [role="article"]')].find(article =>
         [...article.querySelectorAll('a[href]')].some(link => {
-          if (link.closest('article') !== article) return false;
+          if (link.closest('article, [role="article"]') !== article) return false;
           try {
             const target = new URL(link.href, location.href);
             // X may render the view-count link before the timestamp permalink.
