@@ -373,6 +373,35 @@ describe('Project README capture', () => {
 
 
 describe('X capture host permission', () => {
+  const statusUrl = 'https://x.com/zcswl7961/status/2138397329782714693?s=46';
+  it('selects the matching X analytics link without a linked timestamp', () => {
+    const post = (href: string, innerText: string) => {
+      const article = {
+        innerText,
+        querySelectorAll: (selector: string): unknown[] => selector === 'a[href]'
+          ? [{ href, closest: () => article, querySelector: () => null }] : [],
+        cloneNode: () => ({ outerHTML: '<article>' + innerText + '</article>', querySelectorAll: () => [] }),
+      };
+      return article;
+    };
+    const posts = [post('/reply/status/123/analytics', 'reply'), post(statusUrl, 'mention')];
+    const document = {
+      readyState: 'complete', title: 'X', querySelector: () => null,
+      querySelectorAll: (selector: string) => selector === 'article[data-testid="tweet"]' ? posts : [],
+      body: { innerText: '' },
+    };
+    const snapshot = () => runInNewContext(read('extension/capture-page.js'), { document, location: new URL(statusUrl), URL });
+    expect(snapshot().state).toBe('waiting');
+    posts.push(post(new URL(statusUrl).pathname + '/analytics', 'target'));
+    expect(snapshot().text).toBe('target');
+  });
+
+  it('retries while X renders the target post', async () => {
+    const task = setup(statusUrl);
+    task.executeScript.mockResolvedValueOnce([{ result: { url: statusUrl, state: 'waiting' } as { url: string } }]);
+    await expect(task.click()).resolves.toMatchObject({ ok: true });
+    expect(task.executeScript).toHaveBeenCalledTimes(4);
+  });
   const denial = 'Cannot access contents of the page. Extension manifest must request permission to access the respective host.';
   function setup(url: string, grant = true, activeTab = false) {
     let allowed = activeTab;
@@ -392,7 +421,7 @@ describe('X capture host permission', () => {
       action: { onClicked: callbacks.action, setTitle, setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn() },
       contextMenus: { onClicked: callbacks.menu }, scripting: { executeScript },
     };
-    runInNewContext(script, { chrome, URL, TextEncoder });
+    runInNewContext(script, { chrome, URL, TextEncoder, setTimeout });
     return { tab, request, executeScript, sendNativeMessage, setTitle,
       click: () => callbacks.action.addListener.mock.calls[0][0](tab),
       menu: (menuItemId: string, info = {}) => callbacks.menu.addListener.mock.calls[0][0]({ menuItemId, ...info }, tab) };

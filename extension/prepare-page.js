@@ -14,9 +14,11 @@
       const statusId = /^\/[^/]+\/status\/(\d+)/i.exec(location.pathname)[1];
       const post = [...document.querySelectorAll('article[data-testid="tweet"]')].find(article =>
         [...article.querySelectorAll('a[href]')].some(link => {
-          if (!link.querySelector('time') || link.closest('article') !== article) return false;
+          if (link.closest('article') !== article) return false;
           try {
             const target = new URL(link.href, location.href);
+            // X may render the view-count link before the timestamp permalink.
+            if (!link.querySelector('time') && !/^\/[^/]+\/status\/\d+\/analytics\/?$/i.test(target.pathname)) return false;
             const match = /^\/[^/]+\/status\/(\d+)(?:\/|$)/i.exec(target.pathname);
             return /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(target.hostname) && match?.[1] === statusId;
           } catch { return false; }

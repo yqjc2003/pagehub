@@ -9,9 +9,11 @@
     const xStatus = /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(location.hostname) && /^\/[^/]+\/status\/(\d+)(?:\/|$)/i.exec(location.pathname);
     const xPost = xStatus && [...document.querySelectorAll('article[data-testid="tweet"]')].find(post =>
       [...post.querySelectorAll('a[href]')].some(link => {
-        if (!link.querySelector('time') || link.closest('article') !== post) return false;
+        if (link.closest('article') !== post) return false;
         try {
           const target = new URL(link.href, location.href);
+          // X may render the view-count link before the timestamp permalink.
+          if (!link.querySelector('time') && !/^\/[^/]+\/status\/\d+\/analytics\/?$/i.test(target.pathname)) return false;
           const match = /^\/[^/]+\/status\/(\d+)(?:\/|$)/i.exec(target.pathname);
           return /^(?:www\.|mobile\.)?(?:x\.com|twitter\.com)$/i.test(target.hostname) && match?.[1] === xStatus[1];
         } catch { return false; }

@@ -135,7 +135,17 @@ async function capture(tab) {
     if (page.error) throw Error(page.error);
   }
   if (!project || page.ordinary) {
-    const readPage = async () => (await executeCaptureScript(url.href, { target: { tabId: tab.id }, files: ['capture-page.js'] }))[0]?.result;
+    const snapshot = async () => (await executeCaptureScript(url.href, { target: { tabId: tab.id }, files: ['capture-page.js'] }))[0]?.result;
+    const readPage = async () => {
+      let result = await snapshot();
+      if (xOrigin(url.href) && /^\/[^/]+\/status\/\d+(?:\/|$)/i.test(url.pathname)) {
+        for (let attempt = 0; attempt < 12 && ['loading', 'waiting'].includes(result?.state); attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          result = await snapshot();
+        }
+      }
+      return result;
+    };
     page = await readPage();
     if (!page || page.state === 'loading' || page.state === 'waiting') throw Error(message('loading'));
     if (page.state === 'verification') throw Error(message('verification'));
